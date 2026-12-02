@@ -371,80 +371,84 @@ export default Plugin.define({
       }
     })
 
-    const profileHooksById = new Map<string, readonly HookRegistrationLike[]>()
-
-    const registerProfileHooks = async (profileId: string): Promise<void> => {
-      if (profileHooksById.has(profileId)) return
-
-      const regs: HookRegistrationLike[] = []
-      regs.push(
-        await ctx.aisdk.hook(
-          "sdk",
-          (input) => {
-            input.sdk = {
-              languageModel: (id: string) => bridge.createLanguageModel(profileId, id),
-            }
-          },
-          { providerID: profileId },
-        ),
-      )
-      regs.push(
-        await ctx.aisdk.hook(
-          "language",
-          (input) => {
-            const id = String(input.model.modelID ?? input.model.id)
-            input.language = bridge.createLanguageModel(profileId, id)
-          },
-          { providerID: profileId },
-        ),
-      )
-      regs.push(
-        await ctx.session.hook(
-          "model.request",
-          (input) => {
-            input.headers["x-opencode-session-id"] = input.sessionID
-            input.headers["x-opencode-request-kind"] = input.kind
-            input.headers["x-opencode-agent"] = input.agent
-            input.headers["x-opencode-variant"] = input.model.variant ?? ""
-          },
-          { providerID: profileId },
-        ),
-      )
-      regs.push(
-        await ctx.session.hook(
-          "title",
-          (input) => {
-            if (input.result) return
-            const derived = summarizeTitleFromMessages(input.messages ?? [])
-            if (derived) input.result = derived
-          },
-          { providerID: profileId },
-        ),
-      )
-
-      profileHooksById.set(profileId, regs)
-    }
-
-    const disposeProfileHooks = async (profileId: string): Promise<void> => {
-      const regs = profileHooksById.get(profileId)
-      if (!regs) return
-      profileHooksById.delete(profileId)
-      await Promise.allSettled(
-        regs.map((reg) => (reg?.dispose ? Promise.resolve(reg.dispose()) : Promise.resolve())),
-      )
-    }
-
-    for (const profile of bridge.getProfiles()) {
-      await registerProfileHooks(profile.id)
-    }
-
-    const contextHookReg = await ctx.session.hook("context", (input) => {
-      if (bridge.hasProfile(input.model.providerID)) {
-        sanitizeForClaudeModel(input.messages as any[])
-        input.system = []
-        input.tools = {}
+    const ensureProfileLoadedSync = (providerID: string, isOurPackage: boolean): boolean => {
+      if (bridge.hasProfile(providerID)) return true
+      if (!isOurPackage || disposed) return false
+      try {
+        const effective = resolveEffectiveProfiles({
+          homeDir,
+          env: envOpt,
+          registryPath: effectiveRegistryPath,
+          optionProfiles,
+          autoCompactWindow,
+          platform: platformOpt,
+        })
+        if (effective.profiles.some((p) => p.id === providerID)) {
+          lastSyncedRegistryHash = computeRegistryFileHash(effective.registryPath)
+          effectiveClaudePath = configuredClaudePath ?? effective.registry.claudePath
+          bridge.setClaudePath(effectiveClaudePath)
+          bridge.replaceProfiles(effective.profiles, effective.metadataById)
+          nextProfileGeneration(providerID)
+          return true
+        }
+      } catch {
+        // Ignore transient registry read errors
       }
-    })
+      return false
+    }
+
+    // Register unscoped hooks once during setup() so OpenCode always routes dynamically
+    // added profiles (e.g. via /claude-add-profile or CLI fs.watch) without falling back
+    // to npm-installing the virtual aisdk package ID.
+    const hookRegs: HookRegistrationLike[] = []
+    hookRegs.push(
+      await ctx.aisdk.hook("sdk", (input) => {
+        const providerID = input.model?.providerID
+        if (!providerID) return
+        const isOurPackage =
+          input.package === PACKAGE_ID || input.model?.package === PACKAGE_ID
+        if (!ensureProfileLoadedSync(providerID, isOurPackage)) return
+        input.sdk = {
+          languageModel: (id: string) => bridge.createLanguageModel(providerID, id),
+        }
+      }),
+    )
+    hookRegs.push(
+      await ctx.aisdk.hook("language", (input) => {
+        const providerID = input.model?.providerID
+        if (!providerID) return
+        const isOurPackage = input.model?.package === PACKAGE_ID
+        if (!ensureProfileLoadedSync(providerID, isOurPackage)) return
+        const id = String(input.model.modelID ?? input.model.id)
+        input.language = bridge.createLanguageModel(providerID, id)
+      }),
+    )
+    hookRegs.push(
+      await ctx.session.hook("model.request", (input) => {
+        if (!bridge.hasProfile(input.model.providerID)) return
+        input.headers["x-opencode-session-id"] = input.sessionID
+        input.headers["x-opencode-request-kind"] = input.kind
+        input.headers["x-opencode-agent"] = input.agent
+        input.headers["x-opencode-variant"] = input.model.variant ?? ""
+      }),
+    )
+    hookRegs.push(
+      await ctx.session.hook("title", (input) => {
+        if (!bridge.hasProfile(input.model.providerID)) return
+        if (input.result) return
+        const derived = summarizeTitleFromMessages(input.messages ?? [])
+        if (derived) input.result = derived
+      }),
+    )
+    hookRegs.push(
+      await ctx.session.hook("context", (input) => {
+        if (bridge.hasProfile(input.model.providerID)) {
+          sanitizeForClaudeModel(input.messages as any[])
+          input.system = []
+          input.tools = {}
+        }
+      }),
+    )
 
     const getUsage = createClaudeUsageFetcher({
       cwd,
@@ -597,10 +601,7 @@ export default Plugin.define({
       effectiveClaudePath = configuredClaudePath ?? effective.registry.claudePath
       bridge.setClaudePath(effectiveClaudePath)
 
-      const prevIds = new Set<string>([
-        ...bridge.getProfiles().map((p) => p.id),
-        ...profileHooksById.keys(),
-      ])
+      const prevIds = new Set<string>(bridge.getProfiles().map((p) => p.id))
       const nextIds = new Set(effective.profiles.map((p) => p.id))
 
       const removedIds = [...prevIds].filter((id) => !nextIds.has(id))
@@ -636,20 +637,15 @@ export default Plugin.define({
         cachedAuthByProfile.delete(id)
         getUsage.invalidate(id)
         generationByProfile.delete(id)
-        await disposeProfileHooks(id)
       }
 
       bridge.replaceProfiles(effective.profiles, effective.metadataById)
 
       for (const added of addedProfiles) {
         nextProfileGeneration(added.id)
-        await registerProfileHooks(added.id)
       }
       for (const updated of updatedProfiles) {
         nextProfileGeneration(updated.id)
-        if (!profileHooksById.has(updated.id)) {
-          await registerProfileHooks(updated.id)
-        }
       }
 
       await ctx.provider.reload()
@@ -1005,13 +1001,10 @@ export default Plugin.define({
       bridge.disposeAll()
 
       const hookDisposals: Array<Promise<unknown>> = []
-      for (const regs of profileHooksById.values()) {
-        for (const reg of regs) {
-          if (reg?.dispose) hookDisposals.push(Promise.resolve(reg.dispose()))
-        }
+      for (const reg of hookRegs) {
+        if (reg?.dispose) hookDisposals.push(Promise.resolve(reg.dispose()))
       }
-      profileHooksById.clear()
-      if (contextHookReg?.dispose) hookDisposals.push(Promise.resolve(contextHookReg.dispose()))
+      hookRegs.length = 0
       if (transformReg?.dispose) hookDisposals.push(Promise.resolve(transformReg.dispose()))
       if (rpcReg?.dispose) hookDisposals.push(Promise.resolve(rpcReg.dispose()))
       await Promise.allSettled(hookDisposals)

@@ -74,11 +74,11 @@ This repository implements an OpenCode 2.4+ native multiuser plugin + cross-plat
    {
      "$schema": "https://opencode.ai/config.json",
      "plugins": [
-       "file:///D:/coding/claude_opencode_multiuser"
+       "file:///path/to/claude_OCP_multiuser"
      ]
    }
    ```
-   *(On macOS/Linux use `"file:///path/to/claude_OCP_multiuser"`.)*
+   *(On Windows, use e.g. `"file:///C:/path/to/claude_OCP_multiuser"`.)*
 3. Restart OpenCode's background service and reopen OpenCode Desktop:
    ```powershell
    # Windows (bundled OpenCode Desktop CLI)

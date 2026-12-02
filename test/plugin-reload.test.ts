@@ -40,7 +40,10 @@ function createHarness(options: {
   const providers = new Map<string, any>()
   const transforms: Array<(editor: any) => void> = []
   const emittedEvents: Array<{ name: string; data: any }> = []
-  const activeHooks = new Map<string, { kind: string; name: string; providerID?: string }>()
+  const activeHooks = new Map<
+    string,
+    { kind: string; name: string; providerID?: string; fn: (input: any) => any }
+  >()
   let reloadCount = 0
   let hookSeq = 0
   let registeredHandlers: Record<string, (input: any, ctx?: any) => Promise<any>> = {}
@@ -91,9 +94,9 @@ function createHarness(options: {
       },
     },
     aisdk: {
-      hook: async (name: string, _fn: any, opts?: { providerID?: string }) => {
+      hook: async (name: string, fn: any, opts?: { providerID?: string }) => {
         const key = `aisdk:${++hookSeq}:${name}:${opts?.providerID ?? "*"}`
-        activeHooks.set(key, { kind: "aisdk", name, providerID: opts?.providerID })
+        activeHooks.set(key, { kind: "aisdk", name, providerID: opts?.providerID, fn })
         timeline.push(`aisdk.hook:add:${name}:${opts?.providerID ?? "*"}`)
         return {
           dispose: async () => {
@@ -104,9 +107,9 @@ function createHarness(options: {
       },
     },
     session: {
-      hook: async (name: string, _fn: any, opts?: { providerID?: string }) => {
+      hook: async (name: string, fn: any, opts?: { providerID?: string }) => {
         const key = `session:${++hookSeq}:${name}:${opts?.providerID ?? "*"}`
-        activeHooks.set(key, { kind: "session", name, providerID: opts?.providerID })
+        activeHooks.set(key, { kind: "session", name, providerID: opts?.providerID, fn })
         timeline.push(`session.hook:add:${name}:${opts?.providerID ?? "*"}`)
         return {
           dispose: async () => {
@@ -210,23 +213,47 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     expect(addOut.profiles.map((p: any) => p.id)).toEqual(["claude-work", "claude1"])
     expect(existsSync(join(tempRoot, ".claude-work"))).toBe(true)
 
-    // Verify 4 hooks for claude-work were registered BEFORE provider.reload(), and profilesChanged emitted AFTER reload()
+    // Verify provider.reload() ran and profilesChanged emitted AFTER reload()
     const addSegment = harness.timeline.slice(beforeAddTimelineLen)
     const addReloadIdx = addSegment.indexOf("provider.reload")
     const addEventIdx = addSegment.indexOf("event:profilesChanged:added:claude-work")
     expect(addReloadIdx).toBeGreaterThan(-1)
     expect(addEventIdx).toBeGreaterThan(addReloadIdx)
 
-    for (const expectedHook of [
-      "aisdk.hook:add:sdk:claude-work",
-      "aisdk.hook:add:language:claude-work",
-      "session.hook:add:model.request:claude-work",
-      "session.hook:add:title:claude-work",
-    ]) {
-      const idx = addSegment.indexOf(expectedHook)
-      expect(idx).toBeGreaterThan(-1)
-      expect(idx).toBeLessThan(addReloadIdx)
+    // Verify unscoped hooks registered at setup() resolve SDK & LanguageModel for dynamically added claude-work
+    const sdkHook = [...harness.activeHooks.values()].find(
+      (h) => h.kind === "aisdk" && h.name === "sdk" && h.providerID === undefined,
+    )
+    const langHook = [...harness.activeHooks.values()].find(
+      (h) => h.kind === "aisdk" && h.name === "language" && h.providerID === undefined,
+    )
+    expect(sdkHook).toBeDefined()
+    expect(langHook).toBeDefined()
+
+    const workSdkInput: any = {
+      model: { id: "claude-sonnet-5-5", modelID: "claude-sonnet-5-5", providerID: "claude-work", package: "aisdk:claude-multiuser" },
+      package: "aisdk:claude-multiuser",
+      options: {},
     }
+    sdkHook!.fn(workSdkInput)
+    expect(typeof workSdkInput.sdk?.languageModel).toBe("function")
+
+    const workLangInput: any = {
+      model: { id: "claude-sonnet-5-5", modelID: "claude-sonnet-5-5", providerID: "claude-work", package: "aisdk:claude-multiuser" },
+      sdk: workSdkInput.sdk,
+      options: {},
+    }
+    langHook!.fn(workLangInput)
+    expect(workLangInput.language).toBeDefined()
+
+    // Unrelated providers must remain untouched
+    const otherSdkInput: any = {
+      model: { id: "gpt-5", modelID: "gpt-5", providerID: "openai", package: "aisdk:@ai-sdk/openai" },
+      package: "aisdk:@ai-sdk/openai",
+      options: {},
+    }
+    sdkHook!.fn(otherSdkInput)
+    expect(otherSdkInput.sdk).toBeUndefined()
 
     // Verify generation markers: claude-work has a generation marker, claude1 preserved its own
     expect([...harness.providers.keys()].sort()).toEqual(["claude-work", "claude1"])
@@ -260,27 +287,23 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     expect(remOut.profiles.map((p: any) => p.id)).toEqual(["claude1"])
     expect(existsSync(join(tempRoot, ".claude-work"))).toBe(false)
 
-    // Verify 4 hooks for claude-work were disposed BEFORE provider.reload(), and profilesChanged emitted AFTER reload()
+    // Verify provider.reload() ran and profilesChanged emitted AFTER reload()
     const remSegment = harness.timeline.slice(beforeRemoveTimelineLen)
     const remReloadIdx = remSegment.indexOf("provider.reload")
     const remEventIdx = remSegment.indexOf("event:profilesChanged:removed:claude-work")
     expect(remReloadIdx).toBeGreaterThan(-1)
     expect(remEventIdx).toBeGreaterThan(remReloadIdx)
 
-    for (const expectedDispose of [
-      "aisdk.hook:dispose:sdk:claude-work",
-      "aisdk.hook:dispose:language:claude-work",
-      "session.hook:dispose:model.request:claude-work",
-      "session.hook:dispose:title:claude-work",
-    ]) {
-      const idx = remSegment.indexOf(expectedDispose)
-      expect(idx).toBeGreaterThan(-1)
-      expect(idx).toBeLessThan(remReloadIdx)
-    }
-
     expect([...harness.providers.keys()]).toEqual(["claude1"])
-    const remainingHookProviders = [...harness.activeHooks.values()].map((h) => h.providerID)
-    expect(remainingHookProviders).not.toContain("claude-work")
+
+    // Removed profile is no longer handled by the unscoped SDK hook
+    const removedSdkInput: any = {
+      model: { id: "claude-sonnet-5-5", modelID: "claude-sonnet-5-5", providerID: "claude-work", package: "aisdk:claude-multiuser" },
+      package: "aisdk:claude-multiuser",
+      options: {},
+    }
+    sdkHook!.fn(removedSdkInput)
+    expect(removedSdkInput.sdk).toBeUndefined()
 
     // Untouched claude1 session mode is preserved
     const state1 = await handlers.getState({ sessionID: "ses-keep", profileId: "claude1" })
