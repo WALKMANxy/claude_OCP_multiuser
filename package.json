@@ -1,0 +1,46 @@
+{
+  "name": "claude-opencode-multiuser",
+  "version": "0.1.0",
+  "description": "Use multiple isolated Claude Code CLI subscriptions natively in OpenCode 2, with per-profile isolation, live Quota & Resets cards, prompt-cache session resumption, and zero Windows console popups.",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "claude",
+    "claude-code",
+    "multiuser"
+  ],
+  "type": "module",
+  "bin": {
+    "claude-multiuser": "./bin/cli.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "bin",
+    "mcp",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "vite build && vite build --config vite.cli.config.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.3.2"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "^3.0.0",
+    "@opencode/plugin": "2.4.1",
+    "@types/node": "^22.0.0",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.8.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

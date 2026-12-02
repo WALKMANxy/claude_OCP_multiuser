@@ -1,0 +1,171 @@
+# claude-opencode-multiuser
+
+Native OpenCode 2.4+ plugin and cross-platform CLI for running **multiple isolated Claude Code CLI subscriptions** (`claude1`, `claude2`, `claude-work`, ...) side by side inside OpenCode Desktop, CLI, and terminal shells — with strict per-profile isolation, zero automatic cross-account fallback, persistent `--resume` prompt-cache session resumption, zero Windows console popups (`windowsHide: true`), in-app sign-in & live hot-reload, and a custom GUI popover with live **Quota & resets** tracking.
+
+> **Built-in `claude-agent` (`~/.claude`) is never touched.** All multiuser profiles live in isolated directories (e.g. `~/.claude1`, `~/.claude-work`) and `claude` / `claude-agent` / `~/.claude` are always rejected by validation guardrails.
+
+---
+
+## Prerequisites & Installation
+
+1. **OpenCode 2.4+** (`@opencode/plugin` 2.4.1+)
+2. **Official Claude Code CLI** (`claude`) installed
+3. **Node.js ≥ 20** (for running the `claude-multiuser` CLI helper)
+4. Clone or place this repository locally, install dependencies, and build both the GUI bundle and CLI bundle:
+
+```bash
+cd D:\coding\claude_opencode_multiuser
+npm install
+npm run build
+```
+
+`npm run build` compiles:
+- `src/gui.tsx` → `dist/gui-experimental.cjs` (loaded automatically by OpenCode Desktop)
+- `src/cli.ts` → `dist/cli.mjs` (zero-dependency Node ESM bundle exposed via `bin/cli.mjs` as `claude-multiuser`)
+
+To put `claude-multiuser` on your global `PATH`, run `npm link` in the repository directory (or invoke `node ./bin/cli.mjs` directly).
+
+---
+
+## OpenCode Configuration (`opencode.jsonc`)
+
+Add the plugin to `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "file:///D:/coding/claude_opencode_multiuser"
+  ]
+}
+```
+
+### Profile Resolution & Live Hot-Reload
+
+Effective profiles are resolved in 3-tier precedence:
+1. **`opencode.jsonc` `options.profiles`** (optional static overrides; marked read-only in the GUI)
+2. **`~/.config/opencode/claude-multiuser.json`** (single source of truth managed by both the GUI and `claude-multiuser` CLI, respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`)
+3. **Auto-discovery of `~/.claudeN`** directories when `options.profiles` is empty (synthesizing default `claude1` on fresh install; removed auto-discovered profiles are suppressed via `disabledIds` without deleting their folder unless requested)
+
+OpenCode watches the registry directory (`fs.watch`) so profiles added, authenticated, or removed from either the **GUI** or the **`claude-multiuser` CLI** hot-reload into the model selector with **zero restart**.
+
+<details>
+<summary>Optional explicit plugin options in opencode.jsonc</summary>
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "file:///D:/coding/claude_opencode_multiuser",
+      "options": {
+        "autoCompactWindow": 400000,
+        "profiles": [
+          { "id": "claude1", "name": "Claude 1", "configDir": "~/.claude1" },
+          { "id": "claude2", "name": "Claude 2", "configDir": "~/.claude2" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+</details>
+
+---
+
+## In-App GUI Setup & Management
+
+All profile management commands work from **any** OpenCode session (including Codex or built-in `claude-agent`), as well as from the **Claude Controls** popover:
+
+### 1. Create & Sign In (`/claude-add-profile [name]`)
+- Run `/claude-add-profile` (or click **Add profile** in the popover/manager).
+- Enter a **Display Name** (e.g. `Work` or `Claude 2`), review the auto-slugged **Profile ID** (with live duplicate and reserved-ID validation), and choose or browse for an isolated **Config Folder** (defaults to `~/.claude-work` / `~/.claude2`).
+- Toggle **Sign in with Claude in browser** and **Select in current composer** — the new provider appears immediately via live hot-reload and walks you through OAuth sign-in inside the dialog.
+
+### 2. Manage Profiles (`/claude-profiles`)
+- Run `/claude-profiles` (or click **Manage** in the popover) to view every configured/discovered profile, its config folder (with a **Reveal** shortcut on Desktop), and its live auth badge (`Signed in`, `Not signed in`, `Expired`).
+- Click **Use** to switch the active composer to that profile, **Sign in / Re-auth** to authenticate, or **Remove** to open the safe removal dialog (folder deletion on disk is opt-in and unchecked by default).
+
+### 3. Inline Sign-In & Composer Pill
+- Whenever a multiuser Claude profile is selected, the **Composer Pill** (`order: 1000`) shows the active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`) and switches to a warning tone (`Sign in required`) if credentials are missing or expired.
+- Opening the **Claude Controls** popover reveals an inline auth card with **Sign in**, clickable **Open link** + **Copy** buttons, a paste-code input when Claude prompts for an authorization code, **Cancel**, or a copyable terminal command (`claude-multiuser login <id>`) when running in a non-TTY headless environment.
+- Below the auth status bar, the popover provides the 2×2 **Approval mode** selector, live **Quota & resets** card (color-coded bars + `24h`/`7d` activity footer, cached 60s per profile), and **Reset session**.
+
+> **Tip:** Set **Background activity alignment → Right** in OpenCode Desktop Settings to align the pill on the right edge above the composer.
+
+### Slash Commands
+
+| Command | Palette Title | Behavior |
+| --- | --- | --- |
+| `/claude-add-profile [name]` | `Claude Multiuser: Add Profile` | Opens the Add Claude Profile modal from any session and hot-reloads the new provider. |
+| `/claude-profiles` | `Claude Multiuser: Manage Profiles` | Lists profiles with live auth status, Use / Sign in / Remove actions, and folder reveal. |
+| `/claude-usage` | `Claude Multiuser: Show Quota & Resets` | Forces a live `getUsage` refresh for the active profile and displays a summary toast. |
+| `/claude-reset` | `Claude Multiuser: Reset Session` | Resets the underlying Claude CLI `--resume` session for the active OpenCode thread. |
+
+---
+
+## Cross-Platform CLI Helper (`claude-multiuser`)
+
+The `claude-multiuser` CLI works on **Windows**, **macOS**, and **Linux** (including **headless VPS over SSH**) and shares the exact same `claude-multiuser.json` registry as OpenCode Desktop.
+
+### Quick Examples
+
+**Windows (PowerShell):**
+```powershell
+claude-multiuser add claude-work --name "Work" --login --shim
+claude-multiuser status --usage
+```
+
+**macOS / Linux:**
+```bash
+claude-multiuser add claude-work --name "Work" --login --shim
+claude-multiuser list --check-auth
+```
+
+**Headless Linux VPS (over SSH):**
+```bash
+# 1. Create the profile without opening a local browser
+claude-multiuser add claude-work --name "Work" --no-login
+
+# 2. Start interactive SSH login (prints OAuth URL + prompts for verification code)
+claude-multiuser login claude-work --no-browser
+```
+Open the printed `https://claude.ai/...` URL in your local laptop/phone browser, complete sign-in, and paste the verification code back into the SSH terminal. `claude-multiuser` automatically verifies credentials via `claude auth status --json`.
+
+### Subcommands & Flags
+
+| Command | Description | Key Flags |
+| --- | --- | --- |
+| `add [slug]` | Create a profile (interactive TTY wizard if `[slug]` omitted) | `--name`, `--dir`, `--auto-compact`, `--login` / `--no-login`, `--no-browser`, `--email`, `--sso`, `--shim`, `--shim-dir`, `--force` |
+| `login [slug]` | Run isolated `claude auth login --claudeai` (`stdio: "inherit"`) & verify status | `--no-browser`, `--email`, `--sso`, `--timeout` |
+| `list` (`ls`) | Show `ID`, `Name`, `Source`, `Config Dir`, `Auto-Compact` | `--check-auth`, `--json` |
+| `status [slug]` | Verify auth status & resolved `claude` binary path | `--usage`, `--strict` (exit 1 if unauthenticated), `--json` |
+| `remove [slug]` (`rm`) | Remove profile from registry (refuses `claude` / `claude-agent` / `~/.claude`) | `-y` / `--yes`, `--delete-dir` / `--purge`, `--logout`, `--remove-shim`, `--shim-dir`, `--force` |
+| `shim <slug>` | Install or remove standalone `claude-<slug>` wrapper | `--shim-dir`, `--remove`, `--force` |
+
+**Global flags:** `--home <dir>`, `--registry <path>`, `--claude-bin <path>`, `--json`, `-h` / `--help`, `-v` / `--version`.
+
+### Terminal Shims (`claude-<slug>`)
+
+Running `claude-multiuser shim <slug>` (or passing `--shim` to `add`) creates an isolated wrapper outside OpenCode:
+- **Windows:** `%USERPROFILE%\.local\bin\claude-<slug>.cmd`
+- **macOS / Linux:** `~/.local/bin/claude-<slug>` (`chmod 0o755`, `#!/bin/sh`)
+
+Each shim strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN`, exports `CLAUDE_CONFIG_DIR` for that profile, and forwards all CLI arguments to `claude`. Shims include a `Managed by claude-opencode-multiuser` marker so existing user scripts are never overwritten or deleted without `--force`.
+
+---
+
+## Optional MCP Subagent Tool
+
+An optional standalone stdio MCP server is included at [`mcp/claude-delegate.mjs`](./mcp/claude-delegate.mjs), exposing `claude_delegate` for delegating sub-tasks to `claude` (`~/.claude`) or `claude1` (`~/.claude1`) with `readonly` (`plan`) or `edit` (`acceptEdits`) modes and `--resume` support.
+
+---
+
+## Development, Build & Test
+
+```bash
+npm run typecheck   # tsc --noEmit
+npm run build       # compile src/gui.tsx -> dist/gui-experimental.cjs and src/cli.ts -> dist/cli.mjs
+bun test            # run unit, binary, auth, reload & CLI test suites
+```

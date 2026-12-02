@@ -1,0 +1,684 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { PassThrough } from "node:stream"
+import { ClaudeBridgeManager } from "../src/claude-bridge.js"
+import plugin from "../src/index.js"
+import { resolveRegistryPath, writeRegistryAtomic } from "../src/registry.js"
+import { ClaudeMultiuserRpc } from "../src/rpc.js"
+import { createClaudeUsageFetcher } from "../src/usage.js"
+
+function makeFakeProc(pid = 6100) {
+  const proc = new EventEmitter() as any
+  proc.pid = pid
+  proc.exitCode = null
+  proc.signalCode = null
+  proc.killed = false
+  proc.stdinChunks = [] as string[]
+  proc.stdin = new PassThrough()
+  proc.stdin.on("data", (chunk: Buffer | string) => {
+    proc.stdinChunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"))
+  })
+  proc.stdout = new PassThrough()
+  proc.stderr = new PassThrough()
+  proc.kill = (sig = "SIGTERM") => {
+    proc.killed = true
+    proc.signalCode = sig
+    return true
+  }
+  return proc
+}
+
+function createHarness(options: {
+  readonly homeDir: string
+  readonly extraOptions?: Record<string, unknown>
+  readonly omitRpcEvents?: boolean
+}) {
+  const timeline: string[] = []
+  const providers = new Map<string, any>()
+  const transforms: Array<(editor: any) => void> = []
+  const emittedEvents: Array<{ name: string; data: any }> = []
+  const activeHooks = new Map<string, { kind: string; name: string; providerID?: string }>()
+  let reloadCount = 0
+  let hookSeq = 0
+  let registeredHandlers: Record<string, (input: any, ctx?: any) => Promise<any>> = {}
+
+  const editor = {
+    list: () =>
+      [...providers.values()].map((entry) => ({
+        provider: entry.info,
+        models: new Map(entry.models.map((m: any) => [m.id, m])),
+      })),
+    get: (id: string) => {
+      const entry = providers.get(id)
+      if (!entry) return undefined
+      return {
+        provider: entry.info,
+        models: new Map(entry.models.map((m: any) => [m.id, m])),
+      }
+    },
+    add: (entry: any) => {
+      providers.set(entry.info.id, entry)
+    },
+    update: () => {},
+    remove: (id: string) => {
+      providers.delete(id)
+    },
+    models: { set: () => {}, update: () => {}, remove: () => {} },
+  }
+
+  const mockCtx: any = {
+    location: { directory: options.homeDir },
+    options: {
+      homeDir: options.homeDir,
+      ...(options.extraOptions ?? {}),
+    },
+    provider: {
+      transform: async (cb: (e: any) => void) => {
+        transforms.push(cb)
+        cb(editor)
+        return { dispose: async () => {} }
+      },
+      reload: async () => {
+        reloadCount += 1
+        timeline.push("provider.reload")
+        providers.clear()
+        for (const cb of transforms) {
+          cb(editor)
+        }
+      },
+    },
+    aisdk: {
+      hook: async (name: string, _fn: any, opts?: { providerID?: string }) => {
+        const key = `aisdk:${++hookSeq}:${name}:${opts?.providerID ?? "*"}`
+        activeHooks.set(key, { kind: "aisdk", name, providerID: opts?.providerID })
+        timeline.push(`aisdk.hook:add:${name}:${opts?.providerID ?? "*"}`)
+        return {
+          dispose: async () => {
+            activeHooks.delete(key)
+            timeline.push(`aisdk.hook:dispose:${name}:${opts?.providerID ?? "*"}`)
+          },
+        }
+      },
+    },
+    session: {
+      hook: async (name: string, _fn: any, opts?: { providerID?: string }) => {
+        const key = `session:${++hookSeq}:${name}:${opts?.providerID ?? "*"}`
+        activeHooks.set(key, { kind: "session", name, providerID: opts?.providerID })
+        timeline.push(`session.hook:add:${name}:${opts?.providerID ?? "*"}`)
+        return {
+          dispose: async () => {
+            activeHooks.delete(key)
+            timeline.push(`session.hook:dispose:${name}:${opts?.providerID ?? "*"}`)
+          },
+        }
+      },
+    },
+    rpc: {
+      register: async (def: any, handlers: any) => {
+        expect(def).toBe(ClaudeMultiuserRpc)
+        registeredHandlers = handlers
+        if (options.omitRpcEvents) {
+          return { dispose: async () => {} }
+        }
+        return {
+          dispose: async () => {},
+          events: {
+            emit: async (name: string, data: any) => {
+              emittedEvents.push({ name, data })
+              if (name === "profilesChanged") {
+                timeline.push(`event:profilesChanged:${data.reason}:${data.profileId}`)
+              } else {
+                timeline.push(`event:${name}:${data.profileId}`)
+              }
+            },
+          },
+        }
+      },
+    },
+    event: {
+      subscribe: async function* () {},
+    },
+  }
+
+  return {
+    mockCtx,
+    timeline,
+    providers,
+    emittedEvents,
+    activeHooks,
+    getReloadCount: () => reloadCount,
+    getHandlers: () => registeredHandlers,
+  }
+}
+
+let tempRoot: string
+
+beforeEach(() => {
+  tempRoot = mkdtempSync(join(tmpdir(), "claude-multiuser-reload-"))
+})
+
+afterEach(() => {
+  rmSync(tempRoot, { recursive: true, force: true })
+})
+
+describe("plugin hot-reload & RPC lifecycle", () => {
+  test("addProfile and removeProfile register/dispose 4 hooks before reload(), preserve untouched sessions, bump generation, and emit profilesChanged", async () => {
+    mkdirSync(join(tempRoot, ".claude1"))
+
+    const harness = createHarness({
+      homeDir: tempRoot,
+      extraOptions: {
+        spawnFn: ((_cmd: string, args: readonly string[]) => {
+          const proc = makeFakeProc()
+          queueMicrotask(() => {
+            if (args[0] === "auth" && args[1] === "status") {
+              proc.stdout.end(JSON.stringify({ loggedIn: false }))
+              proc.stderr.end()
+              proc.exitCode = 1
+              proc.emit("close", 1)
+            }
+          })
+          return proc
+        }) as any,
+      },
+    })
+
+    const cleanup = await plugin.setup(harness.mockCtx)
+    const handlers = harness.getHandlers()
+
+    // Initial state: claude1 registered with 4 scoped hooks + 1 unscoped context hook
+    expect([...harness.providers.keys()]).toEqual(["claude1"])
+    const gen1Before =
+      harness.providers.get("claude1").models[0].settings.claudeMultiuserBridgeGeneration
+    expect(typeof gen1Before).toBe("string")
+
+    // Mutate session state on claude1 to verify preservation across add/remove
+    await handlers.setMode({ sessionID: "ses-keep", profileId: "claude1", mode: "auto" })
+
+    const beforeAddTimelineLen = harness.timeline.length
+    const addOut = await handlers.addProfile({ name: "Work", autoCompactWindow: 300_000 })
+
+    expect(addOut.profile.id).toBe("claude-work")
+    expect(addOut.profile.name).toBe("Work")
+    expect(addOut.profile.autoCompactWindow).toBe(300_000)
+    expect(addOut.profile.source).toBe("custom")
+    expect(addOut.profile.removable).toBe(true)
+    expect(addOut.auth.status).toBe("unauthenticated")
+    expect(addOut.profiles.map((p: any) => p.id)).toEqual(["claude-work", "claude1"])
+    expect(existsSync(join(tempRoot, ".claude-work"))).toBe(true)
+
+    // Verify 4 hooks for claude-work were registered BEFORE provider.reload(), and profilesChanged emitted AFTER reload()
+    const addSegment = harness.timeline.slice(beforeAddTimelineLen)
+    const addReloadIdx = addSegment.indexOf("provider.reload")
+    const addEventIdx = addSegment.indexOf("event:profilesChanged:added:claude-work")
+    expect(addReloadIdx).toBeGreaterThan(-1)
+    expect(addEventIdx).toBeGreaterThan(addReloadIdx)
+
+    for (const expectedHook of [
+      "aisdk.hook:add:sdk:claude-work",
+      "aisdk.hook:add:language:claude-work",
+      "session.hook:add:model.request:claude-work",
+      "session.hook:add:title:claude-work",
+    ]) {
+      const idx = addSegment.indexOf(expectedHook)
+      expect(idx).toBeGreaterThan(-1)
+      expect(idx).toBeLessThan(addReloadIdx)
+    }
+
+    // Verify generation markers: claude-work has a generation marker, claude1 preserved its own
+    expect([...harness.providers.keys()].sort()).toEqual(["claude-work", "claude1"])
+    const genWork =
+      harness.providers.get("claude-work").models[0].settings.claudeMultiuserBridgeGeneration
+    expect(typeof genWork).toBe("string")
+    expect(genWork).not.toBe(gen1Before)
+    expect(
+      harness.providers.get("claude1").models[0].settings.claudeMultiuserBridgeGeneration,
+    ).toBe(gen1Before)
+
+    // listProfiles returns enriched metadata and fast cached auth
+    const listOut = await handlers.listProfiles({})
+    const workItem = listOut.profiles.find((p: any) => p.id === "claude-work")
+    expect(workItem).toMatchObject({
+      id: "claude-work",
+      source: "custom",
+      removable: true,
+      auth: { status: "unauthenticated" },
+    })
+
+    // Remove claude-work with deleteConfigDir: true
+    const beforeRemoveTimelineLen = harness.timeline.length
+    const remOut = await handlers.removeProfile({
+      profileId: "claude-work",
+      deleteConfigDir: true,
+    })
+
+    expect(remOut.removedId).toBe("claude-work")
+    expect(remOut.deletedConfigDir).toBe(true)
+    expect(remOut.profiles.map((p: any) => p.id)).toEqual(["claude1"])
+    expect(existsSync(join(tempRoot, ".claude-work"))).toBe(false)
+
+    // Verify 4 hooks for claude-work were disposed BEFORE provider.reload(), and profilesChanged emitted AFTER reload()
+    const remSegment = harness.timeline.slice(beforeRemoveTimelineLen)
+    const remReloadIdx = remSegment.indexOf("provider.reload")
+    const remEventIdx = remSegment.indexOf("event:profilesChanged:removed:claude-work")
+    expect(remReloadIdx).toBeGreaterThan(-1)
+    expect(remEventIdx).toBeGreaterThan(remReloadIdx)
+
+    for (const expectedDispose of [
+      "aisdk.hook:dispose:sdk:claude-work",
+      "aisdk.hook:dispose:language:claude-work",
+      "session.hook:dispose:model.request:claude-work",
+      "session.hook:dispose:title:claude-work",
+    ]) {
+      const idx = remSegment.indexOf(expectedDispose)
+      expect(idx).toBeGreaterThan(-1)
+      expect(idx).toBeLessThan(remReloadIdx)
+    }
+
+    expect([...harness.providers.keys()]).toEqual(["claude1"])
+    const remainingHookProviders = [...harness.activeHooks.values()].map((h) => h.providerID)
+    expect(remainingHookProviders).not.toContain("claude-work")
+
+    // Untouched claude1 session mode is preserved
+    const state1 = await handlers.getState({ sessionID: "ses-keep", profileId: "claude1" })
+    expect(state1.mode).toBe("auto")
+
+    if (typeof cleanup === "function") await cleanup()
+  })
+
+  test("handles getAuthStatus, loginProfile + submitLoginCode + authChanged, cancelLogin, and missing rpc.events.emit", async () => {
+    mkdirSync(join(tempRoot, ".claude1"))
+
+    let loggedIn = false
+    let activeLoginProc: any
+    let loginAttempt = 0
+
+    const harness = createHarness({
+      homeDir: tempRoot,
+      extraOptions: {
+        spawnFn: ((_cmd: string, args: readonly string[]) => {
+          const proc = makeFakeProc(7000 + loginAttempt)
+          if (args[0] === "auth" && args[1] === "status") {
+            queueMicrotask(() => {
+              if (loggedIn) {
+                proc.stdout.end(
+                  JSON.stringify({
+                    loggedIn: true,
+                    email: "alice@example.com",
+                    subscriptionType: "max",
+                    loginExpiresAt: "2099-01-01T00:00:00.000Z",
+                  }),
+                )
+                proc.stderr.end()
+                proc.exitCode = 0
+                proc.emit("close", 0)
+              } else {
+                proc.stdout.end(JSON.stringify({ loggedIn: false }))
+                proc.stderr.end()
+                proc.exitCode = 1
+                proc.emit("close", 1)
+              }
+            })
+            return proc
+          }
+          if (args[0] === "auth" && args[1] === "login") {
+            loginAttempt += 1
+            activeLoginProc = proc
+            return proc
+          }
+          return proc
+        }) as any,
+        execFileFn: (() => {}) as any,
+      },
+    })
+
+    const cleanup = await plugin.setup(harness.mockCtx)
+    const handlers = harness.getHandlers()
+
+    const initialStatus = await handlers.getAuthStatus({ profileId: "claude1" })
+    expect(initialStatus.statuses).toEqual([
+      expect.objectContaining({
+        profileId: "claude1",
+        auth: expect.objectContaining({ status: "unauthenticated" }),
+      }),
+    ])
+
+    const genBeforeLogin =
+      harness.providers.get("claude1").models[0].settings.claudeMultiuserBridgeGeneration
+
+    // Start login flow
+    const loginPromise = handlers.loginProfile({
+      profileId: "claude1",
+      email: "alice@example.com",
+    })
+
+    await new Promise((r) => setTimeout(r, 10))
+    activeLoginProc.stdout.write("Open: https://claude.ai/oauth/authorize?code=true&state=abc\r\n")
+    await new Promise((r) => setTimeout(r, 10))
+    activeLoginProc.stdout.write("Paste code here > ")
+    await new Promise((r) => setTimeout(r, 10))
+
+    const submitRes = await handlers.submitLoginCode({
+      profileId: "claude1",
+      code: "code-xyz-123",
+    })
+    expect(submitRes).toEqual({ profileId: "claude1", submitted: true })
+    expect(activeLoginProc.stdinChunks.join("")).toBe("code-xyz-123\n")
+
+    loggedIn = true
+    activeLoginProc.stdout.end()
+    activeLoginProc.stderr.end()
+    activeLoginProc.exitCode = 0
+    activeLoginProc.emit("close", 0)
+
+    const loginRes = await loginPromise
+    expect(loginRes.status).toBe("authenticated")
+    expect(loginRes.auth.status).toBe("authenticated")
+    expect(loginRes.auth.accountEmail).toBe("alice@example.com")
+
+    // Verify generation bumped after auth verification and events emitted
+    const genAfterLogin =
+      harness.providers.get("claude1").models[0].settings.claudeMultiuserBridgeGeneration
+    expect(genAfterLogin).not.toBe(genBeforeLogin)
+
+    const loginPhases = harness.emittedEvents
+      .filter((e) => e.name === "loginProgress")
+      .map((e) => e.data.phase)
+    expect(loginPhases).toContain("starting")
+    expect(loginPhases).toContain("awaiting_browser")
+    expect(loginPhases).toContain("awaiting_code")
+    expect(loginPhases).toContain("verifying")
+    expect(loginPhases).toContain("authenticated")
+
+    const authEvents = harness.emittedEvents.filter((e) => e.name === "authChanged")
+    expect(authEvents.length).toBeGreaterThanOrEqual(1)
+    expect(authEvents.at(-1)?.data).toMatchObject({
+      profileId: "claude1",
+      auth: { status: "authenticated", accountEmail: "alice@example.com" },
+    })
+
+    // listProfiles now has authenticated status cached
+    const listAfterLogin = await handlers.listProfiles({})
+    expect(listAfterLogin.profiles[0].auth?.status).toBe("authenticated")
+
+    // Test cancelLogin on an active login flow
+    const secondLogin = handlers.loginProfile({ profileId: "claude1" })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(await handlers.cancelLogin({ profileId: "claude1" })).toEqual({
+      profileId: "claude1",
+      cancelled: true,
+    })
+    const cancelledResult = await secondLogin
+    expect(cancelledResult.status).toBe("cancelled")
+    expect(await handlers.cancelLogin({ profileId: "claude1" })).toEqual({
+      profileId: "claude1",
+      cancelled: false,
+    })
+    expect(await handlers.submitLoginCode({ profileId: "claude1", code: "abc" })).toEqual({
+      profileId: "claude1",
+      submitted: false,
+    })
+
+    if (typeof cleanup === "function") await cleanup()
+
+    // Minimal mock without events.emit must not throw
+    const minimalHarness = createHarness({
+      homeDir: tempRoot,
+      omitRpcEvents: true,
+      extraOptions: {
+        spawnFn: ((_cmd: string, args: readonly string[]) => {
+          const proc = makeFakeProc()
+          if (args[0] === "auth" && args[1] === "status") {
+            queueMicrotask(() => {
+              proc.stdout.end(JSON.stringify({ loggedIn: false }))
+              proc.emit("close", 1)
+            })
+          }
+          return proc
+        }) as any,
+      },
+    })
+    const minCleanup = await plugin.setup(minimalHarness.mockCtx)
+    const minAdd = await minimalHarness.getHandlers().addProfile({ name: "Minimal" })
+    expect(minAdd.profile.id).toBe("claude-minimal")
+    await minimalHarness.getHandlers().removeProfile({ profileId: "claude-minimal" })
+    if (typeof minCleanup === "function") await minCleanup()
+  })
+
+  test("fs.watch syncs external registry changes, suppresses self-writes, and ignores missing registry directory", async () => {
+    // Missing registry parent directory must never throw during setup()
+    const missingRegPath = join(tempRoot, "does-not-exist", "nested", "claude-multiuser.json")
+    const missingHarness = createHarness({
+      homeDir: tempRoot,
+      extraOptions: { registryPath: missingRegPath },
+    })
+    const missingCleanup = await plugin.setup(missingHarness.mockCtx)
+    if (typeof missingCleanup === "function") await missingCleanup()
+
+    // Existing registry directory with fs.watch active
+    mkdirSync(join(tempRoot, ".claude1"))
+    const regPath = resolveRegistryPath({ homeDir: tempRoot })
+    await writeRegistryAtomic(regPath, { version: 1, profiles: [], disabledIds: [] })
+
+    const harness = createHarness({
+      homeDir: tempRoot,
+      extraOptions: {
+        watchDebounceMs: 40,
+        spawnFn: ((_cmd: string, args: readonly string[]) => {
+          const proc = makeFakeProc()
+          if (args[0] === "auth" && args[1] === "status") {
+            queueMicrotask(() => {
+              proc.stdout.end(JSON.stringify({ loggedIn: false }))
+              proc.emit("close", 1)
+            })
+          }
+          return proc
+        }) as any,
+      },
+    })
+
+    const cleanup = await plugin.setup(harness.mockCtx)
+    const handlers = harness.getHandlers()
+
+    // Self-write via RPC addProfile should reload exactly once (no duplicate fs.watch reload)
+    await handlers.addProfile({ name: "Self Added" })
+    expect(harness.getReloadCount()).toBe(1)
+    await new Promise((r) => setTimeout(r, 150))
+    expect(harness.getReloadCount()).toBe(1)
+
+    // External write simulating CLI modifying claude-multiuser.json
+    const currentReg = await import("../src/registry.js").then((m) => m.readRegistry(regPath))
+    await writeRegistryAtomic(regPath, {
+      ...currentReg,
+      profiles: [
+        ...currentReg.profiles,
+        {
+          id: "claude-cli",
+          name: "CLI Profile",
+          configDir: "~/.claude-cli",
+          source: "custom",
+        },
+      ],
+    })
+
+    // Wait for debounced fs.watch sync
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline && !harness.providers.has("claude-cli")) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+
+    expect(harness.providers.has("claude-cli")).toBe(true)
+    expect(harness.getReloadCount()).toBe(2)
+    expect(
+      harness.emittedEvents.some(
+        (e) =>
+          e.name === "profilesChanged" &&
+          e.data.reason === "added" &&
+          e.data.profileId === "claude-cli",
+      ),
+    ).toBe(true)
+
+    if (typeof cleanup === "function") await cleanup()
+  })
+
+  test("rejects removing config-sourced profiles defined in options", async () => {
+    const harness = createHarness({
+      homeDir: tempRoot,
+      extraOptions: {
+        profiles: [{ id: "pinned-work", name: "Pinned Work", configDir: "~/.claude-pinned" }],
+      },
+    })
+
+    const cleanup = await plugin.setup(harness.mockCtx)
+    const handlers = harness.getHandlers()
+
+    const listed = await handlers.listProfiles({})
+    expect(listed.profiles).toEqual([
+      expect.objectContaining({
+        id: "pinned-work",
+        source: "config",
+        removable: false,
+      }),
+    ])
+
+    await expect(handlers.removeProfile({ profileId: "pinned-work" })).rejects.toThrow(/cannot be removed/i)
+    if (typeof cleanup === "function") await cleanup()
+  })
+})
+
+describe("ClaudeBridgeManager dynamic lifecycle & usage invalidation", () => {
+  test("replaceProfiles preserves untouched ManagedSession + sessionMaps while disposeProfile interrupts active procs", async () => {
+    mkdirSync(join(tempRoot, ".claude1"))
+    mkdirSync(join(tempRoot, ".claude2"))
+
+    const spawnedCmds: string[] = []
+    const bridge = new ClaudeBridgeManager({
+      homeDir: tempRoot,
+      cwd: tempRoot,
+      execFileFn: (() => {}) as any,
+      spawnFn: ((cmd: string) => {
+        spawnedCmds.push(cmd)
+        return makeFakeProc(8000 + spawnedCmds.length)
+      }) as any,
+    })
+
+    expect(bridge.getProfileMetadata("claude1")).toEqual({
+      source: "discovered",
+      removable: true,
+    })
+
+    bridge.setMode("ses-1", "claude1", "plan")
+
+    // Start an active stream on claude2 so disposeProfile interrupts it
+    const lm2 = bridge.createLanguageModel("claude2", "claude-opus-5-5")
+    const { stream } = await lm2.doStream({
+      headers: { "x-opencode-session-id": "ses-2" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Run" }] }],
+    } as any)
+    const reader = stream.getReader()
+    const first = await reader.read()
+    expect(first.value?.type).toBe("stream-start")
+    expect(bridge.getState("ses-2", "claude2").busy).toBe(true)
+
+    // Replace profiles: keep claude1, drop claude2, add claude-new
+    bridge.replaceProfiles(
+      [
+        bridge.getProfile("claude1")!,
+        {
+          id: "claude-new",
+          name: "New Profile",
+          configDir: join(tempRoot, ".claude-new"),
+          autoCompactWindow: 400_000,
+        },
+      ],
+      {
+        claude1: { source: "discovered", removable: true },
+        "claude-new": { source: "custom", removable: true },
+      },
+    )
+
+    // claude2 stream closed cleanly with finish
+    const partsAfterDispose: any[] = []
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      partsAfterDispose.push(value)
+    }
+    expect(partsAfterDispose.at(-1)?.type).toBe("finish")
+    expect(bridge.hasProfile("claude2")).toBe(false)
+    expect(bridge.hasProfile("claude-new")).toBe(true)
+
+    // claude1 session mode preserved
+    expect(bridge.getState("ses-1", "claude1").mode).toBe("plan")
+
+    // Enriched profiles include metadata & optional auth lookup
+    const enriched = bridge.getEnrichedProfiles((id) =>
+      id === "claude1"
+        ? {
+            status: "authenticated",
+            accountEmail: "a@b.com",
+            subscriptionType: "pro",
+            credentialExpiresAt: null,
+            checkedAt: 123,
+            message: null,
+          }
+        : undefined,
+    )
+    expect(enriched[0]?.auth?.status).toBe("authenticated")
+    expect(enriched[1]?.source).toBe("custom")
+    expect(spawnedCmds).toEqual(["claude"])
+
+    bridge.disposeAll()
+  })
+
+  test("usage fetcher invalidate() clears cached entries and resolves binary when resolveBinaryFn is set", async () => {
+    const cmds: string[] = []
+    let calls = 0
+
+    const getUsage = createClaudeUsageFetcher({
+      cwd: tempRoot,
+      profiles: [{ id: "claude1", configDir: join(tempRoot, ".claude1") }],
+      resolveBinaryFn: () => ({
+        command: "/custom/claude-bin",
+        prefixArgs: ["--wrapper"],
+        kind: "posix-bin",
+        resolvedPath: "/custom/claude-bin",
+      }),
+      spawnFn: ((cmd: string, args: readonly string[]) => {
+        calls += 1
+        cmds.push(`${cmd} ${args[0]}`)
+        const proc = makeFakeProc()
+        queueMicrotask(() => {
+          proc.stdout.end(
+            JSON.stringify({
+              is_error: false,
+              result: "Current session: 10% used · resets tomorrow",
+            }),
+          )
+          proc.emit("close", 0)
+        })
+        return proc
+      }) as any,
+    })
+
+    const first = await getUsage("claude1")
+    expect(first.error).toBeNull()
+    expect(cmds).toEqual(["/custom/claude-bin --wrapper"])
+
+    // Cached hit
+    await getUsage("claude1")
+    expect(calls).toBe(1)
+
+    // Invalidate forces re-run without force=true
+    getUsage.invalidate("claude1")
+    await getUsage("claude1")
+    expect(calls).toBe(2)
+
+    getUsage.invalidate()
+    await getUsage("claude1")
+    expect(calls).toBe(3)
+  })
+})

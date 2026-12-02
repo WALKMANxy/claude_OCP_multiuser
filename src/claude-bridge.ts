@@ -1,0 +1,1287 @@
+import type {
+  LanguageModelV3,
+  LanguageModelV3CallOptions,
+  LanguageModelV3Content,
+  LanguageModelV3FinishReason,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
+} from "@ai-sdk/provider"
+import * as childProcess from "node:child_process"
+import type { ChildProcess } from "node:child_process"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
+import { createInterface } from "node:readline"
+import {
+  deleteEnvCaseInsensitive,
+  resolveClaudeBinary,
+  spawnResolvedClaude,
+  type ResolveClaudeBinaryOptions,
+  type ResolvedClaudeBinary,
+} from "./claude-binary.js"
+import {
+  resolveEffectiveProfiles,
+  type ClaudeProfileMetadata,
+} from "./registry.js"
+import type {
+  ClaudeApprovalMode,
+  ClaudeProfileAuthInfo,
+  ClaudeProfileInfo,
+  ClaudeSessionState,
+} from "./rpc.js"
+
+export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
+export const DEFAULT_HANDOFF_MAX_CHARS = 16_000
+
+export const ORCHESTRATOR_PREFIX = [
+  "Act as an orchestrator for this task.",
+  "Break non-trivial work down and delegate to focused subagents/subsessions as needed:",
+  "- research: codebase exploration, docs/API lookup, dependency discovery",
+  "- analysis: architecture trade-offs, root-cause debugging, design specs",
+  "- worker: focused code edits, refactors, test writing",
+  "- reviewer: diff review, edge-case checks, test/lint verification",
+  "Synthesize the results concisely for the user.",
+].join("\n")
+
+export const TEXT_ONLY_HANDOFF_HEADER =
+  "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
+
+const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
+const SESSION_STORE_FILENAME = "opencode-sessions.json"
+
+export interface ClaudeProfileOption {
+  readonly id?: string
+  readonly name?: string
+  readonly configDir: string
+  readonly autoCompactWindow?: number
+}
+
+export interface DiscoverClaudeProfilesOptions {
+  readonly homeDir?: string
+  readonly profiles?: readonly ClaudeProfileOption[]
+  readonly autoCompactWindow?: number
+}
+
+export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOptions {
+  readonly cwd?: string
+  readonly registryPath?: string
+  readonly claudePath?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly platform?: NodeJS.Platform
+  readonly maxHandoffChars?: number
+  readonly spawnFn?: typeof childProcess.spawn
+  readonly execFileFn?: typeof childProcess.execFile
+  readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+}
+
+export type ProfileAuthLookup =
+  | ((profileId: string) => ClaudeProfileAuthInfo | undefined)
+  | ReadonlyMap<string, ClaudeProfileAuthInfo>
+  | Readonly<Record<string, ClaudeProfileAuthInfo | undefined>>
+
+interface ManagedSession {
+  readonly sessionID: string
+  profile: ClaudeProfileInfo
+  mode: ClaudeApprovalMode
+  modeExplicit: boolean
+  lastError: string | null
+  activeProc?: ChildProcess
+}
+
+function normalizeCompactWindow(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : fallback
+}
+
+function expandHomeDir(rawPath: string, home: string): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === "~") return resolve(home)
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(home, trimmed.slice(2))
+  }
+  return resolve(trimmed)
+}
+
+function formatDefaultProfileName(id: string): string {
+  const match = /^claude(\d+)$/i.exec(id)
+  if (match) return `Claude ${match[1]}`
+  return id
+}
+
+function isDirectoryEntry(parentDir: string, entryName: string, isDir: boolean, isSymlink: boolean): boolean {
+  if (isDir) return true
+  if (!isSymlink) return false
+  try {
+    return statSync(join(parentDir, entryName)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Discovers `~/.claude1`, `~/.claude2`, ... directories under `homeDir`
+ * (always including `claude1` at `~/.claude1`), or normalizes explicit `profiles`.
+ */
+export function discoverClaudeProfiles(options?: DiscoverClaudeProfilesOptions): ClaudeProfileInfo[] {
+  const home = options?.homeDir ? resolve(options.homeDir) : homedir()
+  const defaultWindow = normalizeCompactWindow(options?.autoCompactWindow, DEFAULT_AUTO_COMPACT_WINDOW)
+
+  if (Array.isArray(options?.profiles) && options.profiles.length > 0) {
+    const out: ClaudeProfileInfo[] = []
+    const seen = new Set<string>()
+    for (let i = 0; i < options.profiles.length; i++) {
+      const opt = options.profiles[i]
+      if (!opt || typeof opt.configDir !== "string" || !opt.configDir.trim()) continue
+      const id = (typeof opt.id === "string" && opt.id.trim()) || `claude${i + 1}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      const name = (typeof opt.name === "string" && opt.name.trim()) || formatDefaultProfileName(id)
+      out.push({
+        id,
+        name,
+        configDir: expandHomeDir(opt.configDir, home),
+        autoCompactWindow: normalizeCompactWindow(opt.autoCompactWindow, defaultWindow),
+      })
+    }
+    if (out.length > 0) return out
+  }
+
+  const indices = new Set<number>([1])
+  try {
+    const entries = readdirSync(home, { withFileTypes: true })
+    for (const entry of entries) {
+      const match = /^\.claude([1-9]\d*)$/.exec(entry.name)
+      if (!match) continue
+      if (!isDirectoryEntry(home, entry.name, entry.isDirectory(), entry.isSymbolicLink())) continue
+      indices.add(Number(match[1]))
+    }
+  } catch {
+    // Fallback cleanly to default claude1 if homeDir is unreadable
+  }
+
+  return [...indices]
+    .sort((a, b) => a - b)
+    .map((n) => ({
+      id: `claude${n}`,
+      name: `Claude ${n}`,
+      configDir: join(home, `.claude${n}`),
+      autoCompactWindow: defaultWindow,
+    }))
+}
+
+/** Maps OpenCode approval modes to official Claude Code CLI `--permission-mode` flags. */
+export function mapApprovalModeToCliFlag(mode: ClaudeApprovalMode): string {
+  switch (mode) {
+    case "auto":
+      return "bypassPermissions"
+    case "accept-edits":
+      return "acceptEdits"
+    case "default":
+      return "manual"
+    case "plan":
+      return "plan"
+  }
+}
+
+/** Builds an isolated per-profile child environment with subscription auth enforced. */
+export function buildClaudeSpawnEnv(
+  profile: Pick<ClaudeProfileInfo, "configDir" | "autoCompactWindow">,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  deleteEnvCaseInsensitive(env, "ANTHROPIC_API_KEY")
+  deleteEnvCaseInsensitive(env, "ANTHROPIC_AUTH_TOKEN")
+  deleteEnvCaseInsensitive(env, "CLAUDE_CODE_OAUTH_TOKEN")
+  deleteEnvCaseInsensitive(env, "CLAUDE_CONFIG_DIR")
+  deleteEnvCaseInsensitive(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+  deleteEnvCaseInsensitive(env, "DISABLE_TELEMETRY")
+  deleteEnvCaseInsensitive(env, "DISABLE_ERROR_REPORTING")
+  env.CLAUDE_CONFIG_DIR = profile.configDir
+  env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(profile.autoCompactWindow)
+  env.DISABLE_TELEMETRY = "1"
+  env.DISABLE_ERROR_REPORTING = "1"
+  return env
+}
+
+function emptyUsage(): LanguageModelV3Usage {
+  return {
+    inputTokens: {
+      total: undefined,
+      noCache: undefined,
+      cacheRead: undefined,
+      cacheWrite: undefined,
+    },
+    outputTokens: {
+      total: undefined,
+      text: undefined,
+      reasoning: undefined,
+    },
+  }
+}
+
+function loadSessionMap(configDir: string): Record<string, string> {
+  const filePath = join(configDir, SESSION_STORE_FILENAME)
+  try {
+    if (!existsSync(filePath)) return {}
+    const raw = readFileSync(filePath, "utf8")
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string" && v.length > 0) out[k] = v
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveSessionMap(configDir: string, map: Record<string, string>): void {
+  const filePath = join(configDir, SESSION_STORE_FILENAME)
+  try {
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(filePath, JSON.stringify(map, null, 2), "utf8")
+  } catch {
+    // Non-fatal; in-memory map still works for this process
+  }
+}
+
+function killProcessTree(
+  proc: ChildProcess,
+  execFileFn: typeof childProcess.execFile = childProcess.execFile,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (!proc.pid) return
+  if (proc.exitCode !== null || proc.signalCode !== null) return
+  if (platform === "win32") {
+    execFileFn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => {})
+    return
+  }
+  try {
+    proc.kill("SIGTERM")
+  } catch {}
+}
+
+function extractTextOnly(content: unknown): string {
+  if (typeof content === "string") return content.trim()
+  if (!Array.isArray(content)) return ""
+  return content
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim())
+    .map((p: any) => p.text.trim())
+    .join("\n")
+    .trim()
+}
+
+function extractCurrentUserPromptText(content: unknown): string {
+  if (typeof content === "string") return content.trim()
+  if (!Array.isArray(content)) return ""
+  const chunks: string[] = []
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue
+    if (part.type === "text" && typeof part.text === "string") {
+      if (part.text.length > 0) chunks.push(part.text)
+    } else if (part.type === "file") {
+      const label = part.filename ? String(part.filename) : "file"
+      const mediaType = typeof part.mediaType === "string" ? part.mediaType : "application/octet-stream"
+      chunks.push(`[Attached file: ${label} (${mediaType})]`)
+    }
+  }
+  return chunks.join("\n").trim()
+}
+
+function isLocalStatusMessage(msg: LanguageModelV3Prompt[number], profileId: string): boolean {
+  const check = (holder: any): boolean => {
+    if (!holder || typeof holder !== "object") return false
+    const meta = holder.providerMetadata?.[profileId] ?? holder.providerOptions?.[profileId]
+    return Boolean(meta && typeof meta === "object" && meta.localStatus === true)
+  }
+  if (check(msg)) return true
+  if (check((msg as any).providerOptions)) return true
+  if (check((msg as any).providerMetadata)) return true
+  if (!Array.isArray(msg.content)) return false
+  return msg.content.some((part: any) => Boolean(part && typeof part === "object" && check(part)))
+}
+
+function hasProfileMarker(msg: LanguageModelV3Prompt[number], profileId: string): boolean {
+  if (msg.role !== "assistant" || isLocalStatusMessage(msg, profileId)) return false
+  const msgOpts = (msg as any).providerOptions
+  if (msgOpts && profileId in msgOpts) return true
+  const msgMeta = (msg as any).providerMetadata
+  if (msgMeta && profileId in msgMeta) return true
+  if (!Array.isArray(msg.content)) return false
+  return msg.content.some((part: any) => {
+    if (!part || typeof part !== "object") return false
+    const partOpts = part.providerOptions
+    if (partOpts && profileId in partOpts) return true
+    const partMeta = part.providerMetadata
+    return Boolean(partMeta && profileId in partMeta)
+  })
+}
+
+/**
+ * Returns true if the prompt contains assistant turns after this profile's last turn
+ * (i.e. the user switched to another model or profile and switched back).
+ */
+export function hasUnseenForeignAssistantHistory(
+  prompt: LanguageModelV3Prompt,
+  profileId: string,
+): boolean {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  if (nonSystem.length === 0) return false
+
+  let lastOwnIdx = -1
+  for (let i = nonSystem.length - 1; i >= 0; i--) {
+    if (isLocalStatusMessage(nonSystem[i], profileId)) continue
+    if (hasProfileMarker(nonSystem[i], profileId)) {
+      lastOwnIdx = i
+      break
+    }
+  }
+
+  const unseen = nonSystem.slice(lastOwnIdx + 1)
+  for (const msg of unseen) {
+    if (isLocalStatusMessage(msg, profileId)) continue
+    if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
+    if (msg.content.length === 0) continue
+    if (!hasProfileMarker(msg, profileId)) return true
+  }
+  return false
+}
+
+/**
+ * Builds the CLI prompt string for `claude -p`.
+ * - Resumed same-profile sessions send only the latest user request.
+ * - New sessions (or cross-model handoffs) prepend the orchestrator prefix and, when prior
+ *   turns exist, a plain-text-only historical summary capped at `maxHandoffChars`.
+ */
+export function buildClaudePrompt(
+  prompt: LanguageModelV3Prompt,
+  options: {
+    readonly isResuming: boolean
+    readonly maxHandoffChars?: number
+    readonly profileId?: string
+  },
+): string {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  if (nonSystem.length === 0) {
+    return options.isResuming ? "Continue." : `${ORCHESTRATOR_PREFIX}\n\nUser request:\nHello.`
+  }
+
+  let lastUserIdx = -1
+  for (let i = nonSystem.length - 1; i >= 0; i--) {
+    if (nonSystem[i]?.role === "user") {
+      lastUserIdx = i
+      break
+    }
+  }
+
+  const latestUserText =
+    lastUserIdx >= 0 ? extractCurrentUserPromptText(nonSystem[lastUserIdx].content) : ""
+
+  if (options.isResuming) {
+    return latestUserText || "Continue."
+  }
+
+  const maxChars = options.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
+  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const lines: string[] = []
+  for (const msg of priorMsgs) {
+    if (msg.role !== "user" && msg.role !== "assistant") continue
+    if (options.profileId && isLocalStatusMessage(msg, options.profileId)) continue
+    const text = extractTextOnly(msg.content)
+    if (!text) continue
+    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
+  }
+
+  const budget = Math.max(0, maxChars - TEXT_ONLY_HANDOFF_HEADER.length)
+  let total = lines.reduce((sum, line) => sum + line.length + 2, 0)
+  while (lines.length > 1 && total > budget) {
+    const dropped = lines.shift()!
+    total -= dropped.length + 2
+  }
+  if (lines.length === 1 && lines[0].length + 2 > budget) {
+    if (budget <= HANDOFF_TRUNCATION_MARKER.length + 2) {
+      lines.length = 0
+    } else {
+      lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
+    }
+  }
+
+  const parts = [ORCHESTRATOR_PREFIX]
+  if (lines.length > 0) {
+    parts.push(`${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}`)
+  }
+  parts.push(`User request:\n${latestUserText || "Hello."}`)
+  return parts.join("\n\n")
+}
+
+function mergeAdjacentTextParts(parts: any[]): any[] {
+  const out: any[] = []
+  for (const part of parts) {
+    const prev = out[out.length - 1]
+    if (
+      part?.type === "text" &&
+      prev?.type === "text" &&
+      !part.providerMetadata &&
+      !prev.providerMetadata
+    ) {
+      out[out.length - 1] = {
+        ...prev,
+        text: `${prev.text}\n${part.text}`,
+      }
+    } else {
+      out.push(part)
+    }
+  }
+  return out
+}
+
+/**
+ * Rewrites internal OpenCode message parts (`compaction`, `effort`, provider `media` refs)
+ * into plain text before AI SDK prompt serialization.
+ */
+export function sanitizeForClaudeModel(messages: any[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]
+    if (!msg || !Array.isArray(msg.content)) continue
+
+    let changed = false
+    const nextContent: any[] = []
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") {
+        nextContent.push(part)
+        continue
+      }
+      if (part.type === "compaction") {
+        changed = true
+        nextContent.push({
+          type: "text",
+          text: part.text
+            ? `[Prior conversation summary]\n${String(part.text)}`
+            : "[Prior conversation checkpoint]",
+        })
+        continue
+      }
+      if (part.type === "effort") {
+        changed = true
+        continue
+      }
+      if (part.type === "media" && part.media?.source?.type === "ref") {
+        changed = true
+        nextContent.push({
+          type: "text",
+          text: `[Provider media ref ${String(part.media.source.provider ?? "")}:${String(part.media.source.id ?? "")}]`,
+        })
+        continue
+      }
+      nextContent.push(part)
+    }
+
+    if (changed) {
+      const merged = mergeAdjacentTextParts(nextContent)
+      messages[i] =
+        msg.role === "assistant" && merged.length === 0
+          ? { ...msg, content: [{ type: "text", text: "[Prior assistant step]" }] }
+          : { ...msg, content: merged }
+    }
+  }
+}
+
+export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  for (const msg of messages) {
+    if (msg?.role !== "user") continue
+    const text = extractTextOnly(msg.content).replace(/\s+/g, " ").trim()
+    if (!text) continue
+    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+  }
+  return undefined
+}
+
+/**
+ * Multi-profile manager for isolated Claude Code CLI subscriptions.
+ * Each profile owns its own `CLAUDE_CONFIG_DIR` and `<configDir>/opencode-sessions.json`.
+ */
+export class ClaudeBridgeManager {
+  private readonly cwd: string
+  private readonly homeDir?: string
+  private readonly registryPath: string
+  private readonly env?: NodeJS.ProcessEnv
+  private readonly platform?: NodeJS.Platform
+  private readonly maxHandoffChars: number
+  private readonly spawnFn?: typeof childProcess.spawn
+  private readonly execFileFn?: typeof childProcess.execFile
+  private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+  private readonly explicitClaudePath?: string
+  private effectiveClaudePath?: string
+  private profileList: ClaudeProfileInfo[] = []
+  private readonly profiles = new Map<string, ClaudeProfileInfo>()
+  private readonly metadataById = new Map<string, ClaudeProfileMetadata>()
+  private readonly sessionMaps = new Map<string, Record<string, string>>()
+  private readonly sessions = new Map<string, ManagedSession>()
+  private readonly activeProcs = new Set<ChildProcess>()
+  private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
+  private disposed = false
+
+  constructor(options?: ClaudeBridgeManagerOptions) {
+    this.cwd = options?.cwd ?? process.cwd()
+    this.homeDir = options?.homeDir
+    this.env = options?.env
+    this.platform = options?.platform
+    this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
+    this.spawnFn = options?.spawnFn
+    this.execFileFn = options?.execFileFn
+    this.resolveBinaryFn = options?.resolveBinaryFn
+    this.explicitClaudePath = options?.claudePath
+
+    const effective = resolveEffectiveProfiles({
+      homeDir: options?.homeDir,
+      env: options?.env,
+      registryPath: options?.registryPath,
+      optionProfiles: options?.profiles,
+      autoCompactWindow: options?.autoCompactWindow,
+      platform: options?.platform,
+    })
+
+    this.registryPath = effective.registryPath
+    this.effectiveClaudePath = this.explicitClaudePath ?? effective.registry.claudePath
+    this.replaceProfiles(effective.profiles, effective.metadataById)
+  }
+
+  getRegistryPath(): string {
+    return this.registryPath
+  }
+
+  getClaudePath(): string | undefined {
+    return this.effectiveClaudePath
+  }
+
+  setClaudePath(claudePath?: string): void {
+    this.effectiveClaudePath = this.explicitClaudePath ?? claudePath
+  }
+
+  getProfiles(): readonly ClaudeProfileInfo[] {
+    return this.profileList
+  }
+
+  getProfile(profileId: string): ClaudeProfileInfo | undefined {
+    return this.profiles.get(profileId)
+  }
+
+  getProfileMetadata(profileId: string): ClaudeProfileMetadata | undefined {
+    return this.metadataById.get(profileId)
+  }
+
+  getEnrichedProfiles(authLookup?: ProfileAuthLookup): ClaudeProfileInfo[] {
+    const resolveAuth = (profileId: string): ClaudeProfileAuthInfo | undefined => {
+      if (!authLookup) return undefined
+      if (typeof authLookup === "function") return authLookup(profileId)
+      if (authLookup instanceof Map) return authLookup.get(profileId)
+      return (authLookup as Readonly<Record<string, ClaudeProfileAuthInfo | undefined>>)[profileId]
+    }
+
+    return this.profileList.map((profile) => {
+      const meta = this.metadataById.get(profile.id)
+      const auth = resolveAuth(profile.id)
+      return {
+        ...profile,
+        ...(meta ? { source: meta.source, removable: meta.removable } : {}),
+        ...(auth ? { auth } : {}),
+      }
+    })
+  }
+
+  hasProfile(profileId: string): boolean {
+    return this.profiles.has(profileId)
+  }
+
+  replaceProfiles(
+    nextProfiles: readonly ClaudeProfileInfo[],
+    metadataById?: Readonly<Record<string, ClaudeProfileMetadata>>,
+  ): void {
+    const nextIds = new Set(nextProfiles.map((p) => p.id))
+    for (const existingId of [...this.profiles.keys()]) {
+      if (!nextIds.has(existingId)) {
+        this.disposeProfile(existingId)
+      }
+    }
+
+    const rebuilt: ClaudeProfileInfo[] = []
+    const seen = new Set<string>()
+    for (const profile of nextProfiles) {
+      if (seen.has(profile.id)) continue
+      seen.add(profile.id)
+
+      const prev = this.profiles.get(profile.id)
+      if (prev && prev.configDir !== profile.configDir) {
+        this.disposeProfileSessionsAndProcs(profile.id)
+        this.sessionMaps.set(profile.id, loadSessionMap(profile.configDir))
+      } else if (!this.sessionMaps.has(profile.id)) {
+        this.sessionMaps.set(profile.id, loadSessionMap(profile.configDir))
+      }
+
+      this.profiles.set(profile.id, profile)
+      rebuilt.push(profile)
+
+      const prefix = `${profile.id}\0`
+      for (const [key, session] of this.sessions.entries()) {
+        if (key.startsWith(prefix)) {
+          session.profile = profile
+        }
+      }
+
+      if (metadataById !== undefined) {
+        const meta = metadataById[profile.id]
+        if (meta) {
+          this.metadataById.set(profile.id, meta)
+        } else {
+          this.metadataById.delete(profile.id)
+        }
+      }
+    }
+
+    this.profileList = rebuilt
+  }
+
+  private disposeProfileSessionsAndProcs(profileId: string): void {
+    const prefix = `${profileId}\0`
+    for (const [key, session] of [...this.sessions.entries()]) {
+      if (!key.startsWith(prefix)) continue
+      if (session.activeProc) {
+        const proc = session.activeProc
+        session.activeProc = undefined
+        this.activeProcs.delete(proc)
+        const teardown = this.procTeardown.get(proc)
+        if (teardown) {
+          teardown("disposed")
+        } else {
+          this.killProc(proc)
+        }
+      }
+      this.sessions.delete(key)
+    }
+  }
+
+  disposeProfile(profileId: string): void {
+    this.disposeProfileSessionsAndProcs(profileId)
+    this.sessionMaps.delete(profileId)
+    this.profiles.delete(profileId)
+    this.metadataById.delete(profileId)
+    this.profileList = this.profileList.filter((p) => p.id !== profileId)
+  }
+
+  private requireProfile(profileId: string): ClaudeProfileInfo {
+    const profile = this.profiles.get(profileId)
+    if (!profile) {
+      throw new Error(`Unknown Claude profile: ${profileId}`)
+    }
+    return profile
+  }
+
+  private sessionKey(profileId: string, sessionID: string): string {
+    return `${profileId}\0${sessionID}`
+  }
+
+  private getOrCreateSession(sessionID: string, profile: ClaudeProfileInfo): ManagedSession {
+    const key = this.sessionKey(profile.id, sessionID)
+    let session = this.sessions.get(key)
+    if (!session) {
+      session = {
+        sessionID,
+        profile,
+        mode: "accept-edits",
+        modeExplicit: false,
+        lastError: null,
+      }
+      this.sessions.set(key, session)
+    } else {
+      session.profile = profile
+    }
+    return session
+  }
+
+  private getSessionMap(profileId: string): Record<string, string> {
+    let map = this.sessionMaps.get(profileId)
+    if (!map) {
+      map = {}
+      this.sessionMaps.set(profileId, map)
+    }
+    return map
+  }
+
+  private getStoredClaudeSessionId(profileId: string, sessionID: string): string | null {
+    const map = this.sessionMaps.get(profileId)
+    const id = map?.[sessionID]
+    return typeof id === "string" && id.length > 0 ? id : null
+  }
+
+  private setStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): void {
+    const map = this.getSessionMap(profile.id)
+    if (map[sessionID] === claudeSessionId) return
+    map[sessionID] = claudeSessionId
+    saveSessionMap(profile.configDir, map)
+  }
+
+  private clearStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string): void {
+    const map = this.getSessionMap(profile.id)
+    if (!(sessionID in map)) return
+    delete map[sessionID]
+    saveSessionMap(profile.configDir, map)
+  }
+
+  private spawnClaude(
+    args: readonly string[],
+    env: NodeJS.ProcessEnv,
+  ): ChildProcess {
+    if (this.spawnFn && !this.effectiveClaudePath && !this.resolveBinaryFn) {
+      return this.spawnFn("claude", [...args], {
+        cwd: this.cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      })
+    }
+
+    const resolveFn = this.resolveBinaryFn ?? resolveClaudeBinary
+    const resolved = resolveFn({
+      claudePath: this.effectiveClaudePath,
+      env: this.env,
+      platform: this.platform,
+      homeDir: this.homeDir,
+    })
+
+    return spawnResolvedClaude(
+      resolved,
+      args,
+      {
+        cwd: this.cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+      this.spawnFn,
+    )
+  }
+
+  private killProc(proc: ChildProcess): void {
+    killProcessTree(proc, this.execFileFn ?? childProcess.execFile, this.platform ?? process.platform)
+  }
+
+  hasSession(sessionID: string): boolean {
+    for (const profile of this.profileList) {
+      if (this.sessions.has(this.sessionKey(profile.id, sessionID))) return true
+      if (this.getStoredClaudeSessionId(profile.id, sessionID)) return true
+    }
+    return false
+  }
+
+  getState(sessionID: string, profileId: string): ClaudeSessionState {
+    const profile = this.requireProfile(profileId)
+    const session = this.getOrCreateSession(sessionID, profile)
+    const claudeSessionId = this.getStoredClaudeSessionId(profile.id, sessionID)
+    const busy = Boolean(session.activeProc)
+    return {
+      sessionID,
+      profileId: profile.id,
+      profileName: profile.name,
+      mode: session.mode,
+      busy,
+      connected: busy || Boolean(claudeSessionId),
+      claudeSessionId,
+      autoCompactWindow: profile.autoCompactWindow,
+      lastError: session.lastError,
+    }
+  }
+
+  setMode(sessionID: string, profileId: string, mode: ClaudeApprovalMode): ClaudeSessionState {
+    const profile = this.requireProfile(profileId)
+    const session = this.getOrCreateSession(sessionID, profile)
+    session.mode = mode
+    session.modeExplicit = true
+    return this.getState(sessionID, profileId)
+  }
+
+  interruptSession(sessionID: string, profileId?: string): void {
+    const targets = profileId ? [this.requireProfile(profileId)] : this.profileList
+    for (const profile of targets) {
+      const session = this.sessions.get(this.sessionKey(profile.id, sessionID))
+      if (!session?.activeProc) continue
+      const proc = session.activeProc
+      session.activeProc = undefined
+      this.activeProcs.delete(proc)
+      const teardown = this.procTeardown.get(proc)
+      if (teardown) {
+        teardown("interrupted")
+      } else {
+        this.killProc(proc)
+      }
+    }
+  }
+
+  resetSession(sessionID: string, profileId: string): ClaudeSessionState {
+    const profile = this.requireProfile(profileId)
+    this.interruptSession(sessionID, profile.id)
+    const session = this.getOrCreateSession(sessionID, profile)
+    session.lastError = null
+    this.clearStoredClaudeSessionId(profile, sessionID)
+    return this.getState(sessionID, profile.id)
+  }
+
+  deleteSession(sessionID: string): void {
+    for (const profile of this.profileList) {
+      this.interruptSession(sessionID, profile.id)
+      this.clearStoredClaudeSessionId(profile, sessionID)
+      this.sessions.delete(this.sessionKey(profile.id, sessionID))
+    }
+  }
+
+  disposeAll(): void {
+    this.disposed = true
+    const procs = [...this.activeProcs]
+    this.activeProcs.clear()
+    for (const session of this.sessions.values()) {
+      session.activeProc = undefined
+    }
+    for (const proc of procs) {
+      const teardown = this.procTeardown.get(proc)
+      if (teardown) {
+        teardown("disposed")
+      } else {
+        this.killProc(proc)
+      }
+    }
+  }
+
+  createLanguageModel(profileId: string, modelID: string): LanguageModelV3 {
+    this.requireProfile(profileId)
+    const bridge = this
+    const profileMeta = { [profileId]: { claudeMultiuser: true } } as const
+    const localStatusMeta = { [profileId]: { localStatus: true } } as const
+
+    const lm: LanguageModelV3 = {
+      specificationVersion: "v3",
+      provider: profileId,
+      modelId: modelID,
+      supportedUrls: {},
+
+      async doStream(options: LanguageModelV3CallOptions) {
+        options.abortSignal?.throwIfAborted()
+
+        const activeProfile = bridge.getProfile(profileId)
+        if (bridge.disposed || !activeProfile) {
+          const stream = new ReadableStream<LanguageModelV3StreamPart>({
+            start(controller) {
+              const textId = "text-disposed"
+              controller.enqueue({ type: "stream-start", warnings: [] })
+              controller.enqueue({ type: "text-start", id: textId, providerMetadata: localStatusMeta })
+              controller.enqueue({
+                type: "text-delta",
+                id: textId,
+                delta: !activeProfile
+                  ? `Claude profile "${profileId}" was removed or reloaded. Send a new message to continue.`
+                  : "Claude multiuser plugin was disabled or reloaded. Send a new message to continue.",
+                providerMetadata: localStatusMeta,
+              })
+              controller.enqueue({ type: "text-end", id: textId, providerMetadata: localStatusMeta })
+              controller.enqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: "plugin_disposed" },
+                usage: emptyUsage(),
+                providerMetadata: localStatusMeta,
+              })
+              controller.close()
+            },
+          })
+          return { stream }
+        }
+
+        const headers: Record<string, string | undefined> = options.headers ?? {}
+        const sessionID = headers["x-opencode-session-id"]?.trim() || `anon-${Date.now()}`
+        const variant = headers["x-opencode-variant"]?.trim() || "medium"
+        const agent = headers["x-opencode-agent"]?.trim() || "build"
+
+        const session = bridge.getOrCreateSession(sessionID, activeProfile)
+        if (session.activeProc) {
+          bridge.interruptSession(sessionID, activeProfile.id)
+        }
+
+        const promptMessages = options.prompt ?? []
+        const needsHandoff = hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id)
+        let resumeSessionId = bridge.getStoredClaudeSessionId(activeProfile.id, sessionID)
+
+        if (resumeSessionId && needsHandoff) {
+          bridge.clearStoredClaudeSessionId(activeProfile, sessionID)
+          resumeSessionId = null
+        }
+
+        const effectiveMode: ClaudeApprovalMode = session.modeExplicit
+          ? session.mode
+          : agent === "plan"
+            ? "plan"
+            : session.mode
+
+        const promptText = buildClaudePrompt(promptMessages, {
+          isResuming: Boolean(resumeSessionId),
+          maxHandoffChars: bridge.maxHandoffChars,
+          profileId: activeProfile.id,
+        })
+
+        const cliArgs = [
+          "-p",
+          promptText,
+          "--output-format",
+          "stream-json",
+          "--verbose",
+          "--include-partial-messages",
+          "--model",
+          modelID,
+          "--effort",
+          variant,
+          "--permission-mode",
+          mapApprovalModeToCliFlag(effectiveMode),
+        ]
+
+        if (resumeSessionId) {
+          cliArgs.push("--resume", resumeSessionId)
+        }
+
+        const env = buildClaudeSpawnEnv(activeProfile, bridge.env)
+
+        let activeCancel: (() => void) | undefined
+
+        const stream = new ReadableStream<LanguageModelV3StreamPart>({
+          start(controller) {
+            let child: ChildProcess
+            try {
+              child = bridge.spawnClaude(cliArgs, env)
+            } catch (err) {
+              const errObj = err instanceof Error ? err : new Error(String(err))
+              session.lastError = errObj.message
+              controller.enqueue({ type: "stream-start", warnings: [] })
+              controller.enqueue({ type: "error", error: errObj })
+              controller.close()
+              return
+            }
+            session.activeProc = child
+            session.lastError = null
+            bridge.activeProcs.add(child)
+
+            let closed = false
+            let finished = false
+            let terminatedExternally = false
+            let emittedAnyText = false
+            let openTextId: string | null = null
+            let openReasoningId: string | null = null
+            let blockCounter = 0
+            let stderrBuf = ""
+            let rl: ReturnType<typeof createInterface> | undefined
+
+            const safeEnqueue = (part: LanguageModelV3StreamPart) => {
+              if (closed) return
+              try {
+                controller.enqueue(part)
+              } catch {
+                closed = true
+              }
+            }
+
+            const closeOpenBlocks = () => {
+              if (openTextId) {
+                safeEnqueue({ type: "text-end", id: openTextId, providerMetadata: profileMeta })
+                openTextId = null
+              }
+              if (openReasoningId) {
+                safeEnqueue({
+                  type: "reasoning-end",
+                  id: openReasoningId,
+                  providerMetadata: profileMeta,
+                })
+                openReasoningId = null
+              }
+            }
+
+            const cleanupProc = () => {
+              if (session.activeProc === child) {
+                session.activeProc = undefined
+              }
+              bridge.activeProcs.delete(child)
+              bridge.procTeardown.delete(child)
+              if (options.abortSignal) {
+                options.abortSignal.removeEventListener("abort", onAbort)
+              }
+              try {
+                rl?.close()
+              } catch {}
+            }
+
+            const safeClose = () => {
+              if (closed) return
+              closed = true
+              cleanupProc()
+              try {
+                controller.close()
+              } catch {}
+            }
+
+            const teardownTurn = (reason: "interrupted" | "disposed") => {
+              if (closed) return
+              terminatedExternally = true
+              bridge.killProc(child)
+              closeOpenBlocks()
+              if (reason === "disposed") {
+                safeEnqueue({
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "plugin_unloaded" },
+                  usage: emptyUsage(),
+                  providerMetadata: localStatusMeta,
+                })
+              }
+              safeClose()
+            }
+
+            bridge.procTeardown.set(child, teardownTurn)
+
+            const onAbort = () => {
+              teardownTurn("interrupted")
+            }
+
+            activeCancel = () => {
+              terminatedExternally = true
+              closed = true
+              cleanupProc()
+              bridge.killProc(child)
+            }
+
+            safeEnqueue({ type: "stream-start", warnings: [] })
+
+            if (options.abortSignal) {
+              if (options.abortSignal.aborted) {
+                onAbort()
+                return
+              }
+              options.abortSignal.addEventListener("abort", onAbort, { once: true })
+            }
+
+            child.stderr?.on("data", (chunk: Buffer | string) => {
+              stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8")
+            })
+
+            if (child.stdout) {
+              rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+              rl.on("line", (line) => {
+                if (closed || terminatedExternally) return
+                const trimmed = line.trim()
+                if (!trimmed) return
+
+                let msg: any
+                try {
+                  msg = JSON.parse(trimmed)
+                } catch {
+                  return
+                }
+
+                if (typeof msg?.session_id === "string" && msg.session_id.length > 0) {
+                  bridge.setStoredClaudeSessionId(activeProfile, sessionID, msg.session_id)
+                }
+
+                if (msg?.type === "stream_event" && msg.event) {
+                  const ev = msg.event
+                  if (ev.type === "content_block_start") {
+                    const blockType = ev.content_block?.type
+                    if (blockType === "text") {
+                      closeOpenBlocks()
+                      openTextId = `text-${++blockCounter}`
+                      safeEnqueue({
+                        type: "text-start",
+                        id: openTextId,
+                        providerMetadata: profileMeta,
+                      })
+                    } else if (blockType === "thinking") {
+                      closeOpenBlocks()
+                      openReasoningId = `reasoning-${++blockCounter}`
+                      safeEnqueue({
+                        type: "reasoning-start",
+                        id: openReasoningId,
+                        providerMetadata: profileMeta,
+                      })
+                    }
+                  } else if (ev.type === "content_block_delta" && ev.delta) {
+                    if (ev.delta.type === "text_delta" && typeof ev.delta.text === "string") {
+                      if (!openTextId) {
+                        openTextId = `text-${++blockCounter}`
+                        safeEnqueue({
+                          type: "text-start",
+                          id: openTextId,
+                          providerMetadata: profileMeta,
+                        })
+                      }
+                      emittedAnyText = true
+                      safeEnqueue({
+                        type: "text-delta",
+                        id: openTextId,
+                        delta: ev.delta.text,
+                        providerMetadata: profileMeta,
+                      })
+                    } else if (
+                      ev.delta.type === "thinking_delta" &&
+                      typeof ev.delta.thinking === "string"
+                    ) {
+                      if (!openReasoningId) {
+                        openReasoningId = `reasoning-${++blockCounter}`
+                        safeEnqueue({
+                          type: "reasoning-start",
+                          id: openReasoningId,
+                          providerMetadata: profileMeta,
+                        })
+                      }
+                      safeEnqueue({
+                        type: "reasoning-delta",
+                        id: openReasoningId,
+                        delta: ev.delta.thinking,
+                        providerMetadata: profileMeta,
+                      })
+                    }
+                  } else if (ev.type === "content_block_stop") {
+                    closeOpenBlocks()
+                  }
+                  return
+                }
+
+                if (msg?.type === "result") {
+                  finished = true
+                  closeOpenBlocks()
+
+                  if (msg.is_error) {
+                    const errText = String(msg.result || stderrBuf || `${activeProfile.name} session failed`)
+                    session.lastError = errText
+                    safeEnqueue({
+                      type: "error",
+                      error: new Error(errText),
+                    })
+                    safeClose()
+                    return
+                  }
+
+                  if (!emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+                    const id = `text-${++blockCounter}`
+                    safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
+                    safeEnqueue({
+                      type: "text-delta",
+                      id,
+                      delta: msg.result,
+                      providerMetadata: profileMeta,
+                    })
+                    safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
+                  }
+
+                  const u = msg.usage ?? {}
+                  const inputTotal =
+                    (u.input_tokens ?? 0) +
+                    (u.cache_read_input_tokens ?? 0) +
+                    (u.cache_creation_input_tokens ?? 0)
+
+                  session.lastError = null
+                  const finishReason: LanguageModelV3FinishReason = {
+                    unified: "stop",
+                    raw: typeof msg.subtype === "string" ? msg.subtype : "success",
+                  }
+                  const usage: LanguageModelV3Usage = {
+                    inputTokens: {
+                      total: inputTotal || undefined,
+                      noCache: u.input_tokens,
+                      cacheRead: u.cache_read_input_tokens,
+                      cacheWrite: u.cache_creation_input_tokens,
+                    },
+                    outputTokens: {
+                      total: u.output_tokens,
+                      text: u.output_tokens,
+                      reasoning: undefined,
+                    },
+                  }
+
+                  safeEnqueue({
+                    type: "finish",
+                    finishReason,
+                    usage,
+                    providerMetadata: profileMeta,
+                  })
+                  safeClose()
+                }
+              })
+            }
+
+            child.on("error", (err) => {
+              if (closed || terminatedExternally) {
+                cleanupProc()
+                return
+              }
+              session.lastError = err instanceof Error ? err.message : String(err)
+              closeOpenBlocks()
+              safeEnqueue({ type: "error", error: err })
+              safeClose()
+            })
+
+            child.on("close", (code) => {
+              if (!finished && !closed && !terminatedExternally) {
+                closeOpenBlocks()
+                if (code && code !== 0) {
+                  const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
+                  session.lastError = errMsg
+                  safeEnqueue({
+                    type: "error",
+                    error: new Error(errMsg),
+                  })
+                } else {
+                  safeEnqueue({
+                    type: "finish",
+                    finishReason: { unified: "stop", raw: "eof" },
+                    usage: emptyUsage(),
+                    providerMetadata: profileMeta,
+                  })
+                }
+                safeClose()
+              } else {
+                cleanupProc()
+              }
+            })
+          },
+          cancel() {
+            activeCancel?.()
+          },
+        })
+
+        return { stream }
+      },
+
+      async doGenerate(options: LanguageModelV3CallOptions) {
+        const { stream } = await lm.doStream(options)
+        const reader = stream.getReader()
+        let text = ""
+        let reasoning = ""
+        let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: "stop" }
+        let usage: LanguageModelV3Usage = emptyUsage()
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value.type === "text-delta") text += value.delta
+          else if (value.type === "reasoning-delta") reasoning += value.delta
+          else if (value.type === "finish") {
+            finishReason = value.finishReason
+            usage = value.usage
+          } else if (value.type === "error") {
+            throw value.error
+          }
+        }
+
+        const content: LanguageModelV3Content[] = []
+        if (reasoning) content.push({ type: "reasoning", text: reasoning })
+        if (text) content.push({ type: "text", text })
+        return { content, finishReason, usage, warnings: [] }
+      },
+    }
+
+    return lm
+  }
+}

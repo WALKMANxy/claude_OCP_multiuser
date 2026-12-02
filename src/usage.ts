@@ -1,0 +1,381 @@
+import * as childProcess from "node:child_process"
+import type { ChildProcess } from "node:child_process"
+import {
+  deleteEnvCaseInsensitive,
+  resolveClaudeBinary,
+  spawnResolvedClaude,
+  type ResolveClaudeBinaryOptions,
+  type ResolvedClaudeBinary,
+} from "./claude-binary.js"
+import type {
+  ClaudeActivityWindow,
+  ClaudeQuotaBucket,
+  ClaudeUsageSummary,
+} from "./rpc.js"
+
+const USAGE_CACHE_TTL_MS = 60_000
+const USAGE_TIMEOUT_MS = 20_000
+
+const QUOTA_LINE_RE = /^(.+?):\s*(\d+)%\s*used\s*·\s*resets\s*(.+)$/gm
+const ACTIVITY_LINE_RE = /^Last (24h|7d)\s*·\s*(\d+)\s*requests\s*·\s*(\d+)\s*sessions$/gm
+
+export interface ClaudeUsageProfileInput {
+  readonly id: string
+  readonly configDir: string
+}
+
+export interface ClaudeUsageRunInput {
+  readonly profileId: string
+  readonly configDir: string
+  readonly cwd: string
+  readonly env: NodeJS.ProcessEnv
+}
+
+export interface ClaudeUsageRunResult {
+  readonly stdout: string
+  readonly stderr: string
+  readonly code: number | null
+}
+
+export type ClaudeUsageRunner = (input: ClaudeUsageRunInput) => Promise<ClaudeUsageRunResult>
+
+export interface ClaudeUsageFetcherOptions {
+  readonly cwd?: string
+  readonly ttlMs?: number
+  readonly timeoutMs?: number
+  readonly claudePath?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly platform?: NodeJS.Platform
+  readonly homeDir?: string
+  readonly profiles?: readonly ClaudeUsageProfileInput[]
+  readonly resolveProfile?: (profileId: string) => ClaudeUsageProfileInput | undefined
+  readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+  readonly runner?: ClaudeUsageRunner
+  readonly spawnFn?: typeof childProcess.spawn
+  readonly now?: () => number
+}
+
+export interface ClaudeUsageFetcher {
+  (profileId: string, force?: boolean): Promise<ClaudeUsageSummary>
+  invalidate(profileId?: string): void
+}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function makeBucketId(label: string, seenIds: Set<string>): string {
+  const base =
+    label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "bucket"
+  let id = base
+  let suffix = 2
+  while (seenIds.has(id)) {
+    id = `${base}-${suffix++}`
+  }
+  seenIds.add(id)
+  return id
+}
+
+function makeErrorSummary(
+  profileId: string,
+  fetchedAt: number,
+  error: string,
+  credentialExpiresAt: string | null = null,
+): ClaudeUsageSummary {
+  return {
+    profileId,
+    fetchedAt,
+    buckets: [],
+    activity: [],
+    credentialExpiresAt,
+    error,
+  }
+}
+
+function killUsageChild(proc: ChildProcess, platform: NodeJS.Platform = process.platform): void {
+  if (!proc.pid) return
+  if (platform === "win32") {
+    childProcess.execFile(
+      "taskkill",
+      ["/PID", String(proc.pid), "/T", "/F"],
+      { windowsHide: true },
+      () => {},
+    )
+    return
+  }
+  try {
+    proc.kill("SIGTERM")
+  } catch {}
+}
+
+/** Builds an isolated environment for `claude -p /usage` without API key fallback. */
+export function buildClaudeUsageEnv(
+  configDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  deleteEnvCaseInsensitive(env, "ANTHROPIC_API_KEY")
+  deleteEnvCaseInsensitive(env, "ANTHROPIC_AUTH_TOKEN")
+  deleteEnvCaseInsensitive(env, "CLAUDE_CODE_OAUTH_TOKEN")
+  deleteEnvCaseInsensitive(env, "CLAUDE_CONFIG_DIR")
+  deleteEnvCaseInsensitive(env, "DISABLE_TELEMETRY")
+  deleteEnvCaseInsensitive(env, "DISABLE_ERROR_REPORTING")
+  env.CLAUDE_CONFIG_DIR = configDir
+  env.DISABLE_TELEMETRY = "1"
+  env.DISABLE_ERROR_REPORTING = "1"
+  return env
+}
+
+/** Parses stdout from `claude -p /usage --output-format json` into a structured summary. */
+export function parseClaudeUsageOutput(
+  stdout: string,
+  profileId: string,
+  fetchedAt = Date.now(),
+): ClaudeUsageSummary {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return makeErrorSummary(profileId, fetchedAt, "Empty output from claude /usage")
+  }
+
+  let parsed: any
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return makeErrorSummary(profileId, fetchedAt, "Invalid JSON from claude /usage")
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    return makeErrorSummary(profileId, fetchedAt, "Invalid payload from claude /usage")
+  }
+
+  const credentialExpiresAt =
+    typeof parsed.credential_expires_at === "string" && parsed.credential_expires_at.trim()
+      ? parsed.credential_expires_at.trim()
+      : null
+
+  const rawResult = typeof parsed.result === "string" ? parsed.result.replace(/\r\n/g, "\n") : ""
+
+  if (parsed.is_error === true) {
+    return makeErrorSummary(
+      profileId,
+      fetchedAt,
+      rawResult.trim() || "claude /usage reported an error",
+      credentialExpiresAt,
+    )
+  }
+
+  const buckets: ClaudeQuotaBucket[] = []
+  const seenIds = new Set<string>()
+  const quotaRe = new RegExp(QUOTA_LINE_RE.source, QUOTA_LINE_RE.flags)
+  let match: RegExpExecArray | null
+  while ((match = quotaRe.exec(rawResult)) !== null) {
+    const label = match[1].trim()
+    const usedPercent = clampPercent(Number(match[2]))
+    const resetLabel = match[3].trim()
+    buckets.push({
+      id: makeBucketId(label, seenIds),
+      label,
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      resetLabel,
+    })
+  }
+
+  const activity: ClaudeActivityWindow[] = []
+  const activityRe = new RegExp(ACTIVITY_LINE_RE.source, ACTIVITY_LINE_RE.flags)
+  while ((match = activityRe.exec(rawResult)) !== null) {
+    activity.push({
+      window: match[1],
+      requests: Number(match[2]),
+      sessions: Number(match[3]),
+    })
+  }
+
+  if (buckets.length === 0) {
+    return makeErrorSummary(
+      profileId,
+      fetchedAt,
+      rawResult.trim() || "No quota buckets returned by claude /usage",
+      credentialExpiresAt,
+    )
+  }
+
+  return {
+    profileId,
+    fetchedAt,
+    buckets,
+    activity,
+    credentialExpiresAt,
+    error: null,
+  }
+}
+
+function runClaudeUsageProcess(
+  input: ClaudeUsageRunInput,
+  timeoutMs: number,
+  options: {
+    readonly spawnFn?: typeof childProcess.spawn
+    readonly claudePath?: string
+    readonly env?: NodeJS.ProcessEnv
+    readonly platform?: NodeJS.Platform
+    readonly homeDir?: string
+    readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+  },
+): Promise<ClaudeUsageRunResult> {
+  return new Promise((resolve, reject) => {
+    const args = ["-p", "/usage", "--output-format", "json"]
+    const spawnOpts = {
+      cwd: input.cwd,
+      env: input.env,
+      stdio: ["ignore", "pipe", "pipe"] as ("ignore" | "pipe")[],
+      windowsHide: true,
+    }
+
+    let child: ChildProcess
+    try {
+      if (options.spawnFn && !options.claudePath && !options.resolveBinaryFn) {
+        child = options.spawnFn("claude", args, spawnOpts)
+      } else {
+        const resolveFn = options.resolveBinaryFn ?? resolveClaudeBinary
+        const resolved = resolveFn({
+          claudePath: options.claudePath,
+          env: options.env ?? process.env,
+          platform: options.platform,
+          homeDir: options.homeDir,
+        })
+        child = spawnResolvedClaude(resolved, args, spawnOpts, options.spawnFn)
+      }
+    } catch (err) {
+      reject(err)
+      return
+    }
+
+    let stdout = ""
+    let stderr = ""
+    let settled = false
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      killUsageChild(child, options.platform ?? process.platform)
+      reject(new Error(`claude /usage timed out after ${Math.round(timeoutMs / 1000)}s`))
+    }, timeoutMs)
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8")
+    })
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8")
+    })
+    child.on("error", (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on("close", (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ stdout, stderr, code })
+    })
+  })
+}
+
+/** Creates a per-profile usage fetcher with 60s caching and in-flight deduplication. */
+export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): ClaudeUsageFetcher {
+  const cwd = options?.cwd ?? process.cwd()
+  const ttlMs = options?.ttlMs ?? USAGE_CACHE_TTL_MS
+  const timeoutMs = options?.timeoutMs ?? USAGE_TIMEOUT_MS
+  const now = options?.now ?? (() => Date.now())
+
+  const profileMap = new Map<string, ClaudeUsageProfileInput>()
+  for (const p of options?.profiles ?? []) {
+    profileMap.set(p.id, p)
+  }
+
+  const resolveProfile = (profileId: string): ClaudeUsageProfileInput | undefined =>
+    options?.resolveProfile?.(profileId) ?? profileMap.get(profileId)
+
+  const runUsage: ClaudeUsageRunner =
+    options?.runner ??
+    ((input) =>
+      runClaudeUsageProcess(input, timeoutMs, {
+        spawnFn: options?.spawnFn,
+        claudePath: options?.claudePath,
+        env: options?.env,
+        platform: options?.platform,
+        homeDir: options?.homeDir,
+        resolveBinaryFn: options?.resolveBinaryFn,
+      }))
+
+  const cache = new Map<string, ClaudeUsageSummary>()
+  const inFlight = new Map<string, Promise<ClaudeUsageSummary>>()
+
+  const getUsage = async function getUsage(profileId: string, force = false): Promise<ClaudeUsageSummary> {
+    const profile = resolveProfile(profileId)
+    if (!profile) {
+      return makeErrorSummary(profileId, now(), `Unknown Claude profile: ${profileId}`)
+    }
+
+    const cached = cache.get(profileId)
+    if (!force && cached && !cached.error && now() - cached.fetchedAt < ttlMs) {
+      return cached
+    }
+
+    const existingInFlight = inFlight.get(profileId)
+    if (existingInFlight) {
+      return existingInFlight
+    }
+
+    let promise!: Promise<ClaudeUsageSummary>
+    promise = (async (): Promise<ClaudeUsageSummary> => {
+      try {
+        const env = buildClaudeUsageEnv(profile.configDir, options?.env)
+        const { stdout, stderr, code } = await runUsage({
+          profileId,
+          configDir: profile.configDir,
+          cwd,
+          env,
+        })
+
+        if (code !== 0) {
+          const msg = stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`
+          return makeErrorSummary(profileId, now(), msg)
+        }
+
+        const summary = parseClaudeUsageOutput(stdout, profileId, now())
+        if (!summary.error) {
+          cache.set(profileId, summary)
+        }
+        return summary
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return makeErrorSummary(profileId, now(), msg)
+      } finally {
+        if (inFlight.get(profileId) === promise) {
+          inFlight.delete(profileId)
+        }
+      }
+    })()
+
+    inFlight.set(profileId, promise)
+    return promise
+  }
+
+  const invalidate = (profileId?: string): void => {
+    if (profileId) {
+      cache.delete(profileId)
+      inFlight.delete(profileId)
+    } else {
+      cache.clear()
+      inFlight.clear()
+    }
+  }
+
+  return Object.assign(getUsage, { invalidate })
+}

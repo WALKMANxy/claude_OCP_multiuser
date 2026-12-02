@@ -1,0 +1,1020 @@
+import * as childProcess from "node:child_process"
+import { createHash } from "node:crypto"
+import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
+import { basename, dirname } from "node:path"
+import { Plugin } from "@opencode/plugin"
+import {
+  AuthLoginManager,
+  DEFAULT_AUTH_STATUS_TTL_MS,
+  buildClaudeAuthEnv,
+  createAuthStatusCache,
+  type AuthProfileTarget,
+  type ClaudeProfileAuthInfo as AuthModuleProfileAuthInfo,
+  type LoginJobStatus,
+  type LoginProgressEvent,
+} from "./auth.js"
+import {
+  resolveClaudeBinary,
+  spawnResolvedClaude,
+  type ResolveClaudeBinaryOptions,
+  type ResolvedClaudeBinary,
+} from "./claude-binary.js"
+import {
+  ClaudeBridgeManager,
+  sanitizeForClaudeModel,
+  summarizeTitleFromMessages,
+  type ClaudeProfileOption,
+} from "./claude-bridge.js"
+import {
+  addProfileToRegistry,
+  removeProfileFromRegistry,
+  resolveEffectiveProfiles,
+} from "./registry.js"
+import {
+  ClaudeMultiuserRpc,
+  type ClaudeAddProfileInput,
+  type ClaudeAddProfileOutput,
+  type ClaudeApprovalMode,
+  type ClaudeAuthChangedEvent,
+  type ClaudeCancelLoginInput,
+  type ClaudeCancelLoginOutput,
+  type ClaudeGetAuthStatusInput,
+  type ClaudeGetAuthStatusOutput,
+  type ClaudeLoginPhase,
+  type ClaudeLoginProfileInput,
+  type ClaudeLoginProgressEvent,
+  type ClaudeLoginResult,
+  type ClaudeProfileAuthInfo,
+  type ClaudeProfileInfo,
+  type ClaudeProfilesChangedEvent,
+  type ClaudeRemoveProfileInput,
+  type ClaudeRemoveProfileOutput,
+  type ClaudeSubmitLoginCodeInput,
+  type ClaudeSubmitLoginCodeOutput,
+} from "./rpc.js"
+import { createClaudeUsageFetcher, type ClaudeUsageRunner } from "./usage.js"
+
+const PACKAGE_ID = "aisdk:claude-multiuser"
+const DEFAULT_WATCH_DEBOUNCE_MS = 150
+
+const MODELS = [
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1_000_000, output: 64_000 },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1_000_000, output: 64_000 },
+] as const
+
+const VARIANTS = [
+  { id: "medium" },
+  { id: "low" },
+  { id: "high" },
+  { id: "xhigh" },
+  { id: "max" },
+] as const
+
+interface HookRegistrationLike {
+  readonly dispose?: () => Promise<void> | void
+}
+
+function buildModelEntries(providerID: string, bridgeGeneration: string): any[] {
+  return MODELS.map((m) => ({
+    id: m.id,
+    modelID: m.id,
+    providerID,
+    type: "chat",
+    family: m.id,
+    name: m.name,
+    package: PACKAGE_ID,
+    // Per-profile-generation marker busts OpenCode's LanguageModelV3 cache on plugin reload.
+    settings: { claudeMultiuserBridgeGeneration: bridgeGeneration },
+    capabilities: {
+      tools: true,
+      input: ["text", "image"],
+      output: ["text"],
+    },
+    variants: VARIANTS.map((v) => ({ id: v.id })),
+    time: { released: 0 },
+    cost: [],
+    status: "active",
+    enabled: true,
+    limit: {
+      context: m.context,
+      output: m.output,
+    },
+  }))
+}
+
+function computeRegistryFileHash(filePath: string): string | null {
+  try {
+    const content = readFileSync(filePath)
+    return createHash("sha256").update(content).digest("hex")
+  } catch {
+    return null
+  }
+}
+
+function mapLoginPhase(status: LoginJobStatus, message: string | null): ClaudeLoginPhase {
+  switch (status) {
+    case "starting":
+      return "starting"
+    case "awaiting_browser":
+      return "awaiting_browser"
+    case "awaiting_code":
+      return "awaiting_code"
+    case "tty_required":
+      return "tty_required"
+    case "verifying":
+      return "verifying"
+    case "succeeded":
+      return "authenticated"
+    case "cancelled":
+      return "cancelled"
+    case "failed":
+      return message && /\btimed?\s*out\b/i.test(message) ? "timeout" : "error"
+  }
+}
+
+function mapLoginResultStatus(
+  status: LoginJobStatus,
+  message: string | null,
+): ClaudeLoginResult["status"] {
+  switch (status) {
+    case "succeeded":
+      return "authenticated"
+    case "cancelled":
+      return "cancelled"
+    case "tty_required":
+      return "tty_required"
+    case "failed":
+      return message && /\btimed?\s*out\b/i.test(message) ? "timeout" : "error"
+    default:
+      return "error"
+  }
+}
+
+function mapLoginProgressEvent(event: LoginProgressEvent): ClaudeLoginProgressEvent {
+  return {
+    profileId: event.profileId,
+    phase: mapLoginPhase(event.status, event.message),
+    authUrl: event.authUrl,
+    commandHint: event.cliCommand || null,
+    message: event.message,
+  }
+}
+
+function hasAuthChanged(
+  prev: ClaudeProfileAuthInfo,
+  next: ClaudeProfileAuthInfo,
+): boolean {
+  return (
+    prev.status !== next.status ||
+    prev.accountEmail !== next.accountEmail ||
+    prev.subscriptionType !== next.subscriptionType ||
+    prev.credentialExpiresAt !== next.credentialExpiresAt
+  )
+}
+
+async function bestEffortClaudeLogout(
+  profile: { readonly configDir: string },
+  opts: {
+    readonly cwd: string
+    readonly env?: NodeJS.ProcessEnv
+    readonly platform?: NodeJS.Platform
+    readonly homeDir?: string
+    readonly claudePath?: string
+    readonly spawnFn?: typeof childProcess.spawn
+    readonly execFileFn?: typeof childProcess.execFile
+    readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+  },
+): Promise<void> {
+  if (!existsSync(profile.configDir)) return
+  const authEnv = buildClaudeAuthEnv(profile.configDir, opts.env ?? process.env)
+
+  await new Promise<void>((resolvePromise) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise()
+    }
+
+    let child: childProcess.ChildProcess
+    try {
+      const args = ["auth", "logout"]
+      const spawnOpts = {
+        cwd: opts.cwd,
+        env: authEnv,
+        stdio: ["ignore", "ignore", "ignore"] as ("ignore")[],
+        windowsHide: true,
+      }
+      if (opts.spawnFn && !opts.claudePath && !opts.resolveBinaryFn) {
+        child = opts.spawnFn("claude", args, spawnOpts)
+      } else {
+        const resolveFn = opts.resolveBinaryFn ?? resolveClaudeBinary
+        const resolved = resolveFn({
+          claudePath: opts.claudePath,
+          env: opts.env ?? process.env,
+          platform: opts.platform,
+          homeDir: opts.homeDir,
+        })
+        child = spawnResolvedClaude(resolved, args, spawnOpts, opts.spawnFn)
+      }
+    } catch {
+      resolvePromise()
+      return
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        if ((opts.platform ?? process.platform) === "win32" && child.pid) {
+          ;(opts.execFileFn ?? childProcess.execFile)(
+            "taskkill",
+            ["/PID", String(child.pid), "/T", "/F"],
+            { windowsHide: true },
+            () => {},
+          )
+        } else {
+          child.kill("SIGTERM")
+        }
+      } catch {}
+      finish()
+    }, 5_000)
+
+    child.on("error", finish)
+    child.on("close", finish)
+  })
+}
+
+export default Plugin.define({
+  id: "claude-multiuser",
+  async setup(ctx) {
+    let disposed = false
+    const cwd = ctx.location?.directory || process.cwd()
+    const rawOptions = ctx.options ?? {}
+
+    const homeDir = typeof rawOptions.homeDir === "string" ? rawOptions.homeDir : undefined
+    const registryPathOption =
+      typeof rawOptions.registryPath === "string" ? rawOptions.registryPath : undefined
+    const optionProfiles = Array.isArray(rawOptions.profiles)
+      ? (rawOptions.profiles as readonly ClaudeProfileOption[])
+      : undefined
+    const autoCompactWindow =
+      typeof rawOptions.autoCompactWindow === "number" ? rawOptions.autoCompactWindow : undefined
+    const configuredClaudePath =
+      typeof rawOptions.claudePath === "string" && rawOptions.claudePath.trim()
+        ? rawOptions.claudePath.trim()
+        : undefined
+    const envOpt =
+      rawOptions.env && typeof rawOptions.env === "object"
+        ? (rawOptions.env as NodeJS.ProcessEnv)
+        : undefined
+    const platformOpt =
+      typeof rawOptions.platform === "string"
+        ? (rawOptions.platform as NodeJS.Platform)
+        : undefined
+    const spawnFnOpt =
+      typeof rawOptions.spawnFn === "function"
+        ? (rawOptions.spawnFn as typeof childProcess.spawn)
+        : undefined
+    const execFileFnOpt =
+      typeof rawOptions.execFileFn === "function"
+        ? (rawOptions.execFileFn as typeof childProcess.execFile)
+        : undefined
+    const resolveBinaryFnOpt =
+      typeof rawOptions.resolveBinaryFn === "function"
+        ? (rawOptions.resolveBinaryFn as (
+            options?: ResolveClaudeBinaryOptions,
+          ) => ResolvedClaudeBinary)
+        : undefined
+    const usageRunnerOpt =
+      typeof rawOptions.usageRunner === "function"
+        ? (rawOptions.usageRunner as ClaudeUsageRunner)
+        : undefined
+    const ptyAvailableOpt =
+      typeof rawOptions.ptyAvailable === "boolean" ? rawOptions.ptyAvailable : undefined
+    const authTimeoutMsOpt =
+      typeof rawOptions.authTimeoutMs === "number" ? rawOptions.authTimeoutMs : undefined
+    const loginTimeoutMsOpt =
+      typeof rawOptions.loginTimeoutMs === "number" ? rawOptions.loginTimeoutMs : undefined
+    const watchDebounceMs =
+      typeof rawOptions.watchDebounceMs === "number" &&
+      Number.isFinite(rawOptions.watchDebounceMs) &&
+      rawOptions.watchDebounceMs >= 0
+        ? rawOptions.watchDebounceMs
+        : DEFAULT_WATCH_DEBOUNCE_MS
+
+    const bridge = new ClaudeBridgeManager({
+      cwd,
+      homeDir,
+      registryPath: registryPathOption,
+      profiles: optionProfiles,
+      autoCompactWindow,
+      claudePath: configuredClaudePath,
+      env: envOpt,
+      platform: platformOpt,
+      spawnFn: spawnFnOpt,
+      execFileFn: execFileFnOpt,
+      resolveBinaryFn: resolveBinaryFnOpt,
+    })
+
+    const effectiveRegistryPath = bridge.getRegistryPath()
+    let effectiveClaudePath = bridge.getClaudePath()
+    let lastSyncedRegistryHash = computeRegistryFileHash(effectiveRegistryPath)
+
+    const generationSalt = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    let generationSeq = 0
+    const generationByProfile = new Map<string, string>()
+
+    const nextProfileGeneration = (profileId: string): string => {
+      const token = `${generationSalt}-${++generationSeq}`
+      generationByProfile.set(profileId, token)
+      return token
+    }
+
+    const getProfileGeneration = (profileId: string): string => {
+      let token = generationByProfile.get(profileId)
+      if (!token) {
+        token = nextProfileGeneration(profileId)
+      }
+      return token
+    }
+
+    for (const profile of bridge.getProfiles()) {
+      nextProfileGeneration(profile.id)
+    }
+
+    const managedProviderIds = new Set<string>()
+    const transformReg = await ctx.provider.transform((editor) => {
+      const currentProfiles = bridge.getProfiles()
+      const currentIds = new Set(currentProfiles.map((p) => p.id))
+
+      for (const oldId of managedProviderIds) {
+        if (!currentIds.has(oldId) && editor.get(oldId)) {
+          editor.remove(oldId)
+        }
+      }
+      managedProviderIds.clear()
+
+      for (const profile of currentProfiles) {
+        managedProviderIds.add(profile.id)
+        if (editor.get(profile.id)) {
+          editor.remove(profile.id)
+        }
+        editor.add({
+          info: {
+            id: profile.id as any,
+            name: profile.name,
+            activation: "enabled",
+            package: PACKAGE_ID,
+          } as any,
+          models: buildModelEntries(profile.id, getProfileGeneration(profile.id)) as any,
+        })
+      }
+    })
+
+    const profileHooksById = new Map<string, readonly HookRegistrationLike[]>()
+
+    const registerProfileHooks = async (profileId: string): Promise<void> => {
+      if (profileHooksById.has(profileId)) return
+
+      const regs: HookRegistrationLike[] = []
+      regs.push(
+        await ctx.aisdk.hook(
+          "sdk",
+          (input) => {
+            input.sdk = {
+              languageModel: (id: string) => bridge.createLanguageModel(profileId, id),
+            }
+          },
+          { providerID: profileId },
+        ),
+      )
+      regs.push(
+        await ctx.aisdk.hook(
+          "language",
+          (input) => {
+            const id = String(input.model.modelID ?? input.model.id)
+            input.language = bridge.createLanguageModel(profileId, id)
+          },
+          { providerID: profileId },
+        ),
+      )
+      regs.push(
+        await ctx.session.hook(
+          "model.request",
+          (input) => {
+            input.headers["x-opencode-session-id"] = input.sessionID
+            input.headers["x-opencode-request-kind"] = input.kind
+            input.headers["x-opencode-agent"] = input.agent
+            input.headers["x-opencode-variant"] = input.model.variant ?? ""
+          },
+          { providerID: profileId },
+        ),
+      )
+      regs.push(
+        await ctx.session.hook(
+          "title",
+          (input) => {
+            if (input.result) return
+            const derived = summarizeTitleFromMessages(input.messages ?? [])
+            if (derived) input.result = derived
+          },
+          { providerID: profileId },
+        ),
+      )
+
+      profileHooksById.set(profileId, regs)
+    }
+
+    const disposeProfileHooks = async (profileId: string): Promise<void> => {
+      const regs = profileHooksById.get(profileId)
+      if (!regs) return
+      profileHooksById.delete(profileId)
+      await Promise.allSettled(
+        regs.map((reg) => (reg?.dispose ? Promise.resolve(reg.dispose()) : Promise.resolve())),
+      )
+    }
+
+    for (const profile of bridge.getProfiles()) {
+      await registerProfileHooks(profile.id)
+    }
+
+    const contextHookReg = await ctx.session.hook("context", (input) => {
+      if (bridge.hasProfile(input.model.providerID)) {
+        sanitizeForClaudeModel(input.messages as any[])
+        input.system = []
+        input.tools = {}
+      }
+    })
+
+    const getUsage = createClaudeUsageFetcher({
+      cwd,
+      claudePath: effectiveClaudePath,
+      env: envOpt,
+      platform: platformOpt,
+      homeDir,
+      resolveBinaryFn: resolveBinaryFnOpt,
+      runner: usageRunnerOpt,
+      spawnFn: spawnFnOpt,
+      resolveProfile: (profileId) => bridge.getProfile(profileId),
+    })
+
+    const fallbackMockedBinary: ResolvedClaudeBinary | undefined =
+      spawnFnOpt && !effectiveClaudePath && !resolveBinaryFnOpt
+        ? { command: "claude", prefixArgs: [], kind: "fallback", resolvedPath: null }
+        : undefined
+
+    const resolvedBinaryForAuth: ResolvedClaudeBinary | undefined = resolveBinaryFnOpt
+      ? resolveBinaryFnOpt({
+          claudePath: effectiveClaudePath,
+          env: envOpt,
+          platform: platformOpt,
+          homeDir,
+        })
+      : fallbackMockedBinary
+
+    const authCache = createAuthStatusCache({
+      cwd,
+      env: envOpt,
+      claudePath: effectiveClaudePath,
+      platform: platformOpt,
+      homeDir,
+      timeoutMs: authTimeoutMsOpt,
+      spawnFn: spawnFnOpt,
+      execFileFn: execFileFnOpt,
+      resolvedBinary: resolvedBinaryForAuth,
+    })
+
+    const cachedAuthByProfile = new Map<string, ClaudeProfileAuthInfo>()
+    const getCachedAuth = (profileId: string): ClaudeProfileAuthInfo | undefined => {
+      const entry = cachedAuthByProfile.get(profileId)
+      if (!entry) return undefined
+      if (
+        typeof entry.checkedAt === "number" &&
+        Date.now() - entry.checkedAt >= DEFAULT_AUTH_STATUS_TTL_MS
+      ) {
+        return undefined
+      }
+      return entry
+    }
+
+    let rpcReg: Awaited<ReturnType<typeof ctx.rpc.register<typeof ClaudeMultiuserRpc>>> | undefined
+
+    const emitRpcEvent = async (
+      name: "profilesChanged" | "loginProgress" | "authChanged",
+      data: Record<string, unknown>,
+    ): Promise<void> => {
+      const emit = rpcReg?.events?.emit as
+        | ((eventName: string, payload: Record<string, unknown>) => Promise<void>)
+        | undefined
+      if (typeof emit !== "function") return
+      try {
+        await emit(name, data)
+      } catch {
+        // Ignore event emission errors in minimal mocks or teardown
+      }
+    }
+
+    const emitProfilesChanged = (data: ClaudeProfilesChangedEvent): Promise<void> =>
+      emitRpcEvent("profilesChanged", { ...data })
+
+    const emitLoginProgress = (data: ClaudeLoginProgressEvent): Promise<void> =>
+      emitRpcEvent("loginProgress", { ...data })
+
+    const emitAuthChanged = (data: ClaudeAuthChangedEvent): Promise<void> =>
+      emitRpcEvent("authChanged", { ...data })
+
+    const getAndCacheAuth = async (
+      profile: AuthProfileTarget,
+      force = false,
+      emitOnChange = true,
+    ): Promise<AuthModuleProfileAuthInfo> => {
+      const prev = cachedAuthByProfile.get(profile.id)
+      const auth = await authCache.getStatus(profile, force)
+      if (auth.status !== "unknown") {
+        cachedAuthByProfile.set(profile.id, auth)
+      }
+      if (emitOnChange && prev && hasAuthChanged(prev, auth)) {
+        await emitAuthChanged({ profileId: profile.id, auth })
+      }
+      return auth
+    }
+
+    let syncChain: Promise<unknown> = Promise.resolve()
+    const enqueueSync = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = syncChain.then(fn, fn)
+      syncChain = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    }
+
+    const loginManager = new AuthLoginManager({
+      cwd,
+      env: envOpt,
+      claudePath: effectiveClaudePath,
+      platform: platformOpt,
+      homeDir,
+      timeoutMs: loginTimeoutMsOpt,
+      spawnFn: spawnFnOpt,
+      execFileFn: execFileFnOpt,
+      resolvedBinary: resolvedBinaryForAuth,
+      ptyAvailable: ptyAvailableOpt,
+      onProgress: (event) => {
+        if (disposed) return
+        void emitLoginProgress(mapLoginProgressEvent(event))
+      },
+      checkAuthStatus: (profile) => getAndCacheAuth(profile, true, false),
+      onAuthVerified: async (profileId, authInfo) => {
+        await enqueueSync(async () => {
+          if (disposed || !bridge.hasProfile(profileId)) return
+          cachedAuthByProfile.set(profileId, authInfo)
+          getUsage.invalidate(profileId)
+          nextProfileGeneration(profileId)
+          await ctx.provider.reload()
+          await emitAuthChanged({ profileId, auth: authInfo })
+        })
+      },
+    })
+
+    const syncProfilesInternal = async (
+      reason: "added" | "removed" | "updated",
+      changedProfileId: string,
+      opts?: { readonly skipIfNoDiff?: boolean },
+    ): Promise<void> => {
+      if (disposed) return
+
+      const effective = resolveEffectiveProfiles({
+        homeDir,
+        env: envOpt,
+        registryPath: effectiveRegistryPath,
+        optionProfiles,
+        autoCompactWindow,
+        platform: platformOpt,
+      })
+
+      lastSyncedRegistryHash = computeRegistryFileHash(effective.registryPath)
+      effectiveClaudePath = configuredClaudePath ?? effective.registry.claudePath
+      bridge.setClaudePath(effectiveClaudePath)
+
+      const prevIds = new Set<string>([
+        ...bridge.getProfiles().map((p) => p.id),
+        ...profileHooksById.keys(),
+      ])
+      const nextIds = new Set(effective.profiles.map((p) => p.id))
+
+      const removedIds = [...prevIds].filter((id) => !nextIds.has(id))
+      const addedProfiles = effective.profiles.filter((p) => !prevIds.has(p.id))
+      const updatedProfiles = effective.profiles.filter((nextP) => {
+        if (!prevIds.has(nextP.id)) return false
+        const prevP = bridge.getProfile(nextP.id)
+        if (!prevP) return true
+        const prevMeta = bridge.getProfileMetadata(nextP.id)
+        const nextMeta = effective.metadataById[nextP.id]
+        return (
+          prevP.name !== nextP.name ||
+          prevP.configDir !== nextP.configDir ||
+          prevP.autoCompactWindow !== nextP.autoCompactWindow ||
+          prevMeta?.source !== nextMeta?.source ||
+          prevMeta?.removable !== nextMeta?.removable
+        )
+      })
+
+      if (
+        opts?.skipIfNoDiff &&
+        removedIds.length === 0 &&
+        addedProfiles.length === 0 &&
+        updatedProfiles.length === 0
+      ) {
+        return
+      }
+
+      for (const id of removedIds) {
+        loginManager.cancelLogin(id)
+        bridge.disposeProfile(id)
+        authCache.invalidate(id)
+        cachedAuthByProfile.delete(id)
+        getUsage.invalidate(id)
+        generationByProfile.delete(id)
+        await disposeProfileHooks(id)
+      }
+
+      bridge.replaceProfiles(effective.profiles, effective.metadataById)
+
+      for (const added of addedProfiles) {
+        nextProfileGeneration(added.id)
+        await registerProfileHooks(added.id)
+      }
+      for (const updated of updatedProfiles) {
+        nextProfileGeneration(updated.id)
+        if (!profileHooksById.has(updated.id)) {
+          await registerProfileHooks(updated.id)
+        }
+      }
+
+      await ctx.provider.reload()
+
+      let eventReason: "added" | "removed" | "updated" = reason
+      let eventProfileId = changedProfileId
+      if (!eventProfileId) {
+        if (addedProfiles.length === 1 && removedIds.length === 0 && updatedProfiles.length === 0) {
+          eventReason = "added"
+          eventProfileId = addedProfiles[0]!.id
+        } else if (
+          removedIds.length === 1 &&
+          addedProfiles.length === 0 &&
+          updatedProfiles.length === 0
+        ) {
+          eventReason = "removed"
+          eventProfileId = removedIds[0]!
+        } else {
+          eventReason = "updated"
+          eventProfileId =
+            updatedProfiles[0]?.id ?? addedProfiles[0]?.id ?? removedIds[0] ?? ""
+        }
+      }
+
+      const enriched = bridge.getEnrichedProfiles((id) => getCachedAuth(id))
+      await emitProfilesChanged({
+        profiles: enriched,
+        reason: eventReason,
+        profileId: eventProfileId,
+      })
+    }
+
+    const syncRuntimeProfiles = (
+      reason: "added" | "removed" | "updated",
+      changedProfileId: string,
+      opts?: { readonly onlyIfHashChanged?: boolean; readonly skipIfNoDiff?: boolean },
+    ): Promise<void> =>
+      enqueueSync(async () => {
+        if (disposed) return
+        if (opts?.onlyIfHashChanged) {
+          const currentHash = computeRegistryFileHash(effectiveRegistryPath)
+          if (currentHash === lastSyncedRegistryHash) {
+            return
+          }
+        }
+        await syncProfilesInternal(reason, changedProfileId, opts)
+      })
+
+    const registryDir = dirname(effectiveRegistryPath)
+    const registryBasename = basename(effectiveRegistryPath)
+    const isCaseInsensitiveFs =
+      (platformOpt ?? process.platform) === "win32" ||
+      (platformOpt ?? process.platform) === "darwin"
+
+    let watcher: FSWatcher | undefined
+    let watchTimer: ReturnType<typeof setTimeout> | undefined
+
+    const matchesRegistryFile = (filename: string | Buffer | null | undefined): boolean => {
+      if (!filename) return true
+      const name = typeof filename === "string" ? filename : filename.toString("utf8")
+      if (!name) return true
+      return isCaseInsensitiveFs
+        ? name.toLowerCase() === registryBasename.toLowerCase()
+        : name === registryBasename
+    }
+
+    const ensureRegistryWatcher = (): void => {
+      if (disposed || watcher) return
+      try {
+        watcher = watch(registryDir, (_eventType, filename) => {
+          if (disposed) return
+          if (!matchesRegistryFile(filename)) return
+          if (watchTimer !== undefined) {
+            clearTimeout(watchTimer)
+          }
+          watchTimer = setTimeout(() => {
+            watchTimer = undefined
+            if (disposed) return
+            void syncRuntimeProfiles("updated", "", {
+              onlyIfHashChanged: true,
+              skipIfNoDiff: true,
+            }).catch(() => {
+              // Ignore transient or malformed edits until the registry file is valid again
+            })
+          }, watchDebounceMs)
+          watchTimer.unref?.()
+        })
+        watcher.on("error", () => {
+          // Ignore OS watcher errors (e.g., if directory is deleted while running)
+        })
+      } catch {
+        watcher = undefined
+      }
+    }
+
+    ensureRegistryWatcher()
+
+    rpcReg = await ctx.rpc.register(ClaudeMultiuserRpc, {
+      listProfiles: async () => ({
+        profiles: bridge.getEnrichedProfiles((id) => getCachedAuth(id)),
+      }),
+
+      getState: async (input) => {
+        const { sessionID, profileId } = input as { sessionID: string; profileId: string }
+        return bridge.getState(sessionID, profileId)
+      },
+
+      setMode: async (input) => {
+        const { sessionID, profileId, mode } = input as {
+          sessionID: string
+          profileId: string
+          mode: ClaudeApprovalMode
+        }
+        return bridge.setMode(sessionID, profileId, mode)
+      },
+
+      resetSession: async (input) => {
+        const { sessionID, profileId } = input as { sessionID: string; profileId: string }
+        return bridge.resetSession(sessionID, profileId)
+      },
+
+      getUsage: async (input) => {
+        const { profileId, force } = input as { profileId: string; force?: boolean }
+        return getUsage(profileId, Boolean(force))
+      },
+
+      addProfile: async (input): Promise<ClaudeAddProfileOutput> => {
+        const { name, id, configDir, autoCompactWindow: profileWindow } =
+          (input ?? {}) as ClaudeAddProfileInput
+
+        const added = await enqueueSync(async () => {
+          const res = await addProfileToRegistry({
+            name,
+            id,
+            configDir,
+            autoCompactWindow: profileWindow,
+            homeDir,
+            env: envOpt,
+            registryPath: effectiveRegistryPath,
+            optionProfiles,
+            platform: platformOpt,
+          })
+          await syncProfilesInternal("added", res.profile.id)
+          ensureRegistryWatcher()
+          return res
+        })
+
+        const auth = await getAndCacheAuth(added.profile, true, false)
+        const enrichedProfiles = bridge.getEnrichedProfiles((pid) => getCachedAuth(pid))
+        const enrichedProfile =
+          enrichedProfiles.find((p) => p.id === added.profile.id) ?? {
+            ...added.profile,
+            source: "custom" as const,
+            removable: true,
+            auth,
+          }
+
+        return {
+          profile: enrichedProfile,
+          profiles: enrichedProfiles,
+          auth,
+        }
+      },
+
+      removeProfile: async (input): Promise<ClaudeRemoveProfileOutput> => {
+        const { profileId, deleteConfigDir, logout } = (input ?? {}) as ClaudeRemoveProfileInput
+
+        return enqueueSync(async () => {
+          const meta = bridge.getProfileMetadata(profileId)
+          if (meta && !meta.removable) {
+            throw new Error(
+              `Profile "${profileId}" is defined in opencode.jsonc and cannot be removed`,
+            )
+          }
+
+          const existingProfile = bridge.getProfile(profileId)
+          let disposedEarly = false
+          if (existingProfile) {
+            loginManager.cancelLogin(profileId)
+            if (logout) {
+              await bestEffortClaudeLogout(existingProfile, {
+                cwd,
+                env: envOpt,
+                platform: platformOpt,
+                homeDir,
+                claudePath: effectiveClaudePath,
+                spawnFn: spawnFnOpt,
+                execFileFn: execFileFnOpt,
+                resolveBinaryFn: resolveBinaryFnOpt,
+              })
+            }
+            if (deleteConfigDir) {
+              bridge.disposeProfile(profileId)
+              disposedEarly = true
+            }
+          }
+
+          let removed
+          try {
+            removed = await removeProfileFromRegistry({
+              profileId,
+              deleteConfigDir: Boolean(deleteConfigDir),
+              homeDir,
+              env: envOpt,
+              registryPath: effectiveRegistryPath,
+              optionProfiles,
+              platform: platformOpt,
+            })
+          } catch (err) {
+            if (disposedEarly) {
+              try {
+                await syncProfilesInternal("updated", profileId, { skipIfNoDiff: false })
+              } catch {}
+            }
+            throw err
+          }
+
+          await syncProfilesInternal("removed", removed.removedId)
+          ensureRegistryWatcher()
+
+          return {
+            removedId: removed.removedId,
+            deletedConfigDir: removed.deletedConfigDir,
+            profiles: bridge.getEnrichedProfiles((pid) => getCachedAuth(pid)),
+          }
+        })
+      },
+
+      getAuthStatus: async (input): Promise<ClaudeGetAuthStatusOutput> => {
+        const { profileId, force } = (input ?? {}) as ClaudeGetAuthStatusInput
+        const trimmedId = typeof profileId === "string" ? profileId.trim() : ""
+        if (trimmedId) {
+          const profile = bridge.getProfile(trimmedId)
+          if (!profile) {
+            throw new Error(`Unknown Claude profile: ${trimmedId}`)
+          }
+          const auth = await getAndCacheAuth(profile, Boolean(force))
+          return {
+            statuses: [{ profileId: profile.id, auth }],
+          }
+        }
+
+        const profiles = bridge.getProfiles()
+        const statuses = await Promise.all(
+          profiles.map(async (profile) => ({
+            profileId: profile.id,
+            auth: await getAndCacheAuth(profile, Boolean(force)),
+          })),
+        )
+        return { statuses }
+      },
+
+      loginProfile: async (input): Promise<ClaudeLoginResult> => {
+        const { profileId, email, sso, noBrowser, timeoutMs } = (input ?? {}) as ClaudeLoginProfileInput
+        const profile = bridge.getProfile(profileId)
+        if (!profile) {
+          throw new Error(`Unknown Claude profile: ${profileId}`)
+        }
+
+        const job = loginManager.startLogin({
+          profile,
+          email,
+          sso,
+          noBrowser,
+          timeoutMs,
+        })
+
+        const finalEvent = await job.completion
+        const resultStatus = mapLoginResultStatus(finalEvent.status, finalEvent.message)
+        const auth: ClaudeProfileAuthInfo =
+          finalEvent.authInfo ??
+          getCachedAuth(profileId) ?? {
+            status:
+              resultStatus === "authenticated"
+                ? "authenticated"
+                : existsSync(profile.configDir)
+                  ? "unknown"
+                  : "unauthenticated",
+            accountEmail: null,
+            subscriptionType: null,
+            credentialExpiresAt: null,
+            checkedAt: Date.now(),
+            message: finalEvent.message,
+          }
+
+        return {
+          profileId: finalEvent.profileId,
+          status: resultStatus,
+          auth,
+          authUrl: finalEvent.authUrl,
+          commandHint: finalEvent.cliCommand || null,
+          message: finalEvent.message,
+        }
+      },
+
+      submitLoginCode: async (input): Promise<ClaudeSubmitLoginCodeOutput> => {
+        const { profileId, code } = (input ?? {}) as ClaudeSubmitLoginCodeInput
+        const activeJob = loginManager.getJob(profileId)
+        if (!activeJob) {
+          return { profileId, submitted: false }
+        }
+        try {
+          loginManager.submitLoginCode(profileId, code)
+          return { profileId, submitted: true }
+        } catch {
+          return { profileId, submitted: false }
+        }
+      },
+
+      cancelLogin: async (input): Promise<ClaudeCancelLoginOutput> => {
+        const { profileId } = (input ?? {}) as ClaudeCancelLoginInput
+        const cancelled = loginManager.cancelLogin(profileId)
+        return { profileId, cancelled }
+      },
+    })
+
+    const eventAbort = new AbortController()
+    if (ctx.event?.subscribe) {
+      void (async () => {
+        try {
+          for await (const evt of ctx.event.subscribe({
+            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            signal: eventAbort.signal,
+          })) {
+            const sid = (evt as any)?.data?.sessionID
+            if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
+              continue
+            }
+            if (evt.type === "session.deleted") {
+              bridge.deleteSession(sid)
+            } else {
+              bridge.interruptSession(sid)
+            }
+          }
+        } catch {
+          // Ignore abort / teardown errors
+        }
+      })()
+    }
+
+    return async () => {
+      disposed = true
+      if (watchTimer !== undefined) {
+        clearTimeout(watchTimer)
+        watchTimer = undefined
+      }
+      try {
+        watcher?.close()
+      } catch {}
+      watcher = undefined
+      eventAbort.abort()
+      loginManager.disposeAll()
+      bridge.disposeAll()
+
+      const hookDisposals: Array<Promise<unknown>> = []
+      for (const regs of profileHooksById.values()) {
+        for (const reg of regs) {
+          if (reg?.dispose) hookDisposals.push(Promise.resolve(reg.dispose()))
+        }
+      }
+      profileHooksById.clear()
+      if (contextHookReg?.dispose) hookDisposals.push(Promise.resolve(contextHookReg.dispose()))
+      if (transformReg?.dispose) hookDisposals.push(Promise.resolve(transformReg.dispose()))
+      if (rpcReg?.dispose) hookDisposals.push(Promise.resolve(rpcReg.dispose()))
+      await Promise.allSettled(hookDisposals)
+    }
+  },
+})

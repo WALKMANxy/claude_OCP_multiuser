@@ -1,0 +1,270 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
+import { PassThrough } from "node:stream"
+import {
+  buildClaudeUsageEnv,
+  createClaudeUsageFetcher,
+  parseClaudeUsageOutput,
+} from "../src/usage.js"
+
+const REAL_CLAUDE_USAGE_JSON = JSON.stringify({
+  is_error: false,
+  local_command: "usage",
+  subtype: "success",
+  result: [
+    "You are currently using your subscription to power your Claude Code usage",
+    "",
+    "Current session: 74% used · resets Dec 2, 3:39am (Europe/Rome)",
+    "Current week (all models): 12% used · resets Dec 8, 3:59pm (Europe/Rome)",
+    "Current week (Fable): 0% used · resets Dec 8, 3:59pm (Europe/Rome)",
+    "",
+    "What's contributing to your usage?",
+    "Last 24h · 2337 requests · 29 sessions",
+    "Last 7d · 15273 requests · 178 sessions",
+  ].join("\n"),
+  credential_expires_at: "2026-12-31T13:55:23.099Z",
+})
+
+let prevApiKey: string | undefined
+
+beforeEach(() => {
+  prevApiKey = process.env.ANTHROPIC_API_KEY
+  process.env.ANTHROPIC_API_KEY = "sk-ant-should-be-stripped"
+})
+
+afterEach(() => {
+  if (prevApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
+  else process.env.ANTHROPIC_API_KEY = prevApiKey
+})
+
+describe("parseClaudeUsageOutput", () => {
+  test("parses buckets, reset labels, 24h/7d activity, and credential expiry", () => {
+    const summary = parseClaudeUsageOutput(REAL_CLAUDE_USAGE_JSON, "claude1", 1700000000000)
+
+    expect(summary.error).toBeNull()
+    expect(summary.profileId).toBe("claude1")
+    expect(summary.fetchedAt).toBe(1700000000000)
+    expect(summary.credentialExpiresAt).toBe("2026-12-31T13:55:23.099Z")
+
+    expect(summary.buckets).toEqual([
+      {
+        id: "current-session",
+        label: "Current session",
+        usedPercent: 74,
+        remainingPercent: 26,
+        resetLabel: "Dec 2, 3:39am (Europe/Rome)",
+      },
+      {
+        id: "current-week-all-models",
+        label: "Current week (all models)",
+        usedPercent: 12,
+        remainingPercent: 88,
+        resetLabel: "Dec 8, 3:59pm (Europe/Rome)",
+      },
+      {
+        id: "current-week-fable",
+        label: "Current week (Fable)",
+        usedPercent: 0,
+        remainingPercent: 100,
+        resetLabel: "Dec 8, 3:59pm (Europe/Rome)",
+      },
+    ])
+
+    expect(summary.activity).toEqual([
+      { window: "24h", requests: 2337, sessions: 29 },
+      { window: "7d", requests: 15273, sessions: 178 },
+    ])
+  })
+
+  test("handles CRLF line endings and clamps percentages", () => {
+    const crlfJson = JSON.stringify({
+      is_error: false,
+      result: "Current session: 105% used · resets Dec 2, 4:00am (UTC)\r\nLast 24h · 5 requests · 1 sessions",
+      credential_expires_at: null,
+    })
+
+    const summary = parseClaudeUsageOutput(crlfJson, "claude2", 42)
+    expect(summary.error).toBeNull()
+    expect(summary.buckets).toHaveLength(1)
+    expect(summary.buckets[0]?.usedPercent).toBe(100)
+    expect(summary.buckets[0]?.remainingPercent).toBe(0)
+    expect(summary.buckets[0]?.resetLabel).toBe("Dec 2, 4:00am (UTC)")
+    expect(summary.activity).toEqual([{ window: "24h", requests: 5, sessions: 1 }])
+    expect(summary.credentialExpiresAt).toBeNull()
+  })
+
+  test("returns error summary for empty, invalid JSON, or is_error payloads", () => {
+    expect(parseClaudeUsageOutput("", "claude1").error).toBe("Empty output from claude /usage")
+    expect(parseClaudeUsageOutput("not json", "claude1").error).toBe("Invalid JSON from claude /usage")
+    expect(
+      parseClaudeUsageOutput(
+        JSON.stringify({
+          is_error: true,
+          result: "Please run /login first",
+          credential_expires_at: "2026-12-31T00:00:00Z",
+        }),
+        "claude1",
+      ),
+    ).toEqual({
+      profileId: "claude1",
+      fetchedAt: expect.any(Number),
+      buckets: [],
+      activity: [],
+      credentialExpiresAt: "2026-12-31T00:00:00Z",
+      error: "Please run /login first",
+    })
+  })
+})
+
+describe("buildClaudeUsageEnv", () => {
+  test("sets CLAUDE_CONFIG_DIR, disables telemetry/errors, and deletes ANTHROPIC_API_KEY", () => {
+    const env = buildClaudeUsageEnv("/tmp/claude2", {
+      PATH: "/usr/bin",
+      ANTHROPIC_API_KEY: "sk-ant-leak",
+    })
+
+    expect(env.CLAUDE_CONFIG_DIR).toBe("/tmp/claude2")
+    expect(env.DISABLE_TELEMETRY).toBe("1")
+    expect(env.DISABLE_ERROR_REPORTING).toBe("1")
+    expect("ANTHROPIC_API_KEY" in env).toBe(false)
+    expect(env.PATH).toBe("/usr/bin")
+  })
+})
+
+describe("createClaudeUsageFetcher", () => {
+  test("spawns unmodified claude with windowsHide: true and isolated env", async () => {
+    const spawnCalls: Array<{ cmd: string; args: readonly string[]; opts: any }> = []
+
+    const getUsage = createClaudeUsageFetcher({
+      cwd: "/tmp/workspace",
+      profiles: [{ id: "claude1", configDir: "/tmp/home/.claude1" }],
+      spawnFn: ((cmd: string, args: readonly string[], opts: any) => {
+        spawnCalls.push({ cmd, args, opts })
+        const proc = new EventEmitter() as any
+        proc.stdout = new PassThrough()
+        proc.stderr = new PassThrough()
+        proc.pid = 1234
+        queueMicrotask(() => {
+          proc.stdout.end(REAL_CLAUDE_USAGE_JSON)
+          proc.stderr.end()
+          proc.emit("close", 0)
+        })
+        return proc
+      }) as any,
+    })
+
+    const summary = await getUsage("claude1")
+    expect(summary.error).toBeNull()
+    expect(summary.buckets).toHaveLength(3)
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0]?.cmd).toBe("claude")
+    expect(spawnCalls[0]?.args).toEqual(["-p", "/usage", "--output-format", "json"])
+    expect(spawnCalls[0]?.opts.cwd).toBe("/tmp/workspace")
+    expect(spawnCalls[0]?.opts.stdio).toEqual(["ignore", "pipe", "pipe"])
+    expect(spawnCalls[0]?.opts.windowsHide).toBe(true)
+    expect(spawnCalls[0]?.opts.env.CLAUDE_CONFIG_DIR).toBe("/tmp/home/.claude1")
+    expect(spawnCalls[0]?.opts.env.DISABLE_TELEMETRY).toBe("1")
+    expect(spawnCalls[0]?.opts.env.DISABLE_ERROR_REPORTING).toBe("1")
+    expect("ANTHROPIC_API_KEY" in spawnCalls[0]!.opts.env).toBe(false)
+  })
+
+  test("caches 60s per profileId, deduplicates in-flight calls, and bypasses cache with force", async () => {
+    const calls: string[] = []
+    let clock = 10_000
+
+    const getUsage = createClaudeUsageFetcher({
+      ttlMs: 60_000,
+      now: () => clock,
+      profiles: [
+        { id: "claude1", configDir: "/tmp/.claude1" },
+        { id: "claude2", configDir: "/tmp/.claude2" },
+      ],
+      runner: async ({ profileId, env }) => {
+        calls.push(profileId)
+        expect(env.CLAUDE_CONFIG_DIR).toBe(`/tmp/.${profileId}`)
+        expect("ANTHROPIC_API_KEY" in env).toBe(false)
+        await new Promise((r) => setTimeout(r, 10))
+        return { stdout: REAL_CLAUDE_USAGE_JSON, stderr: "", code: 0 }
+      },
+    })
+
+    // Concurrent calls for same profile deduplicate, while different profiles run independently
+    const [p1a, p1b, p2a] = await Promise.all([
+      getUsage("claude1", false),
+      getUsage("claude1", false),
+      getUsage("claude2", false),
+    ])
+    expect(p1a.error).toBeNull()
+    expect(p1b.fetchedAt).toBe(p1a.fetchedAt)
+    expect(p2a.profileId).toBe("claude2")
+    expect(calls).toEqual(["claude1", "claude2"])
+
+    // Within 60s TTL -> cached
+    clock += 30_000
+    const p1Cached = await getUsage("claude1", false)
+    expect(p1Cached.fetchedAt).toBe(p1a.fetchedAt)
+    expect(calls).toEqual(["claude1", "claude2"])
+
+    // force=true bypasses cache for claude1 only
+    const p1Forced = await getUsage("claude1", true)
+    expect(p1Forced.fetchedAt).toBe(40_000)
+    expect(calls).toEqual(["claude1", "claude2", "claude1"])
+
+    // claude2 still cached within 60s
+    const p2Cached = await getUsage("claude2", false)
+    expect(p2Cached.fetchedAt).toBe(p2a.fetchedAt)
+    expect(calls).toEqual(["claude1", "claude2", "claude1"])
+
+    // Past 60s TTL -> refetches
+    clock += 61_000
+    const p1Expired = await getUsage("claude1", false)
+    expect(p1Expired.fetchedAt).toBe(101_000)
+    expect(calls).toEqual(["claude1", "claude2", "claude1", "claude1"])
+  })
+
+  test("never caches non-zero exit codes, invalid JSON, or runner errors", async () => {
+    let attempt = 0
+    const getUsage = createClaudeUsageFetcher({
+      profiles: [{ id: "claude1", configDir: "/tmp/.claude1" }],
+      runner: async () => {
+        attempt += 1
+        if (attempt === 1) return { stdout: "", stderr: "claude auth expired", code: 1 }
+        if (attempt === 2) return { stdout: "{bad-json", stderr: "", code: 0 }
+        return { stdout: REAL_CLAUDE_USAGE_JSON, stderr: "", code: 0 }
+      },
+    })
+
+    const err1 = await getUsage("claude1")
+    expect(err1.error).toBe("claude auth expired")
+    expect(err1.buckets).toHaveLength(0)
+
+    const err2 = await getUsage("claude1")
+    expect(err2.error).toBe("Invalid JSON from claude /usage")
+
+    const ok = await getUsage("claude1")
+    expect(ok.error).toBeNull()
+    expect(ok.buckets).toHaveLength(3)
+    expect(attempt).toBe(3)
+  })
+
+  test("returns error when process exceeds timeout and unknown profile fails cleanly", async () => {
+    const getUsage = createClaudeUsageFetcher({
+      timeoutMs: 30,
+      profiles: [{ id: "claude1", configDir: "/tmp/.claude1" }],
+      spawnFn: (() => {
+        const proc = new EventEmitter() as any
+        proc.stdout = new PassThrough()
+        proc.stderr = new PassThrough()
+        proc.pid = undefined
+        proc.kill = () => true
+        return proc
+      }) as any,
+    })
+
+    const timeoutRes = await getUsage("claude1")
+    expect(timeoutRes.error).toContain("timed out")
+
+    const unknownRes = await getUsage("claude99")
+    expect(unknownRes.error).toBe("Unknown Claude profile: claude99")
+  })
+})
