@@ -2,7 +2,19 @@
   "name": "claude-opencode-multiuser",
   "version": "0.1.0",
   "description": "Use multiple isolated Claude Code CLI subscriptions natively in OpenCode 2, with per-profile isolation, live Quota & Resets cards, and prompt-cache session resumption.",
+  "author": "WALKMANxy",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WALKMANxy/claude_OCP_multiuser.git"
+  },
+  "homepage": "https://github.com/WALKMANxy/claude_OCP_multiuser#readme",
+  "bugs": {
+    "url": "https://github.com/WALKMANxy/claude_OCP_multiuser/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -28,6 +40,7 @@
   ],
   "scripts": {
     "build": "vite build && vite build --config vite.cli.config.ts",
+    "prepublishOnly": "npm run typecheck && npm run build",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

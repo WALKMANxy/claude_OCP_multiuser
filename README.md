@@ -30,12 +30,14 @@ To put `claude-multiuser` on your global `PATH`, run `npm link` in the repositor
 
 ## OpenCode Configuration (`opencode.jsonc`)
 
-### Option A: Quick Install from GitHub (OpenCode CLI)
+### Option A: Quick Install from npm (OpenCode CLI)
 
 ```bash
-opencode plugin add github:WALKMANxy/claude_OCP_multiuser
+opencode plugin add claude-opencode-multiuser
 opencode service restart
 ```
+
+You can also install directly from GitHub (`opencode plugin add github:WALKMANxy/claude_OCP_multiuser`) or run the standalone CLI via `npx -p claude-opencode-multiuser claude-multiuser --help` (or `npm install -g claude-opencode-multiuser`).
 
 ### Option B: Local Checkout (`opencode.jsonc`)
 
