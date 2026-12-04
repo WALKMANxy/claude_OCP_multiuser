@@ -421,6 +421,67 @@ describe("ClaudeBridgeManager", () => {
     bridge.disposeAll()
   })
 
+  test("handles /chrome, /chrome on and /chrome off locally without spawning Claude", async () => {
+    mkdirSync(join(tempRoot, ".claude1"))
+    let spawns = 0
+    const bridge = new ClaudeBridgeManager({
+      homeDir: tempRoot,
+      cwd: tempRoot,
+      spawnFn: (() => {
+        spawns++
+        throw new Error("should not spawn")
+      }) as any,
+    })
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const send = async (text: string) => {
+      const { stream } = await lm.doStream({
+        headers: { "x-opencode-session-id": "ses-cmd" },
+        prompt: [{ role: "user", content: [{ type: "text", text }] }],
+      } as any)
+      return readAllParts(stream)
+    }
+
+    const onParts = await send("  /Chrome ON ")
+    expect(bridge.getState("ses-cmd", "claude1").chrome).toBe(true)
+    expect(onParts.map((p) => p.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"])
+    expect(onParts[2].delta).toContain("Claude in Chrome is now on")
+    for (const part of onParts.slice(1)) {
+      expect(part.providerMetadata).toEqual({ claude1: { localStatus: true } })
+    }
+
+    const toggled = await send("/chrome")
+    expect(bridge.getState("ses-cmd", "claude1").chrome).toBe(false)
+    expect(toggled[2].delta).toContain("now off")
+
+    await send("/chrome")
+    expect(bridge.getState("ses-cmd", "claude1").chrome).toBe(true)
+    await send("/chrome off")
+    expect(bridge.getState("ses-cmd", "claude1").chrome).toBe(false)
+
+    expect(spawns).toBe(0)
+    bridge.disposeAll()
+  })
+
+  test("excludes /chrome commands and their local replies from handoff history", () => {
+    const built = buildClaudePrompt(
+      [
+        { role: "user", content: [{ type: "text", text: "/chrome on" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Claude in Chrome is now on for this session." }],
+          providerOptions: { claude1: { localStatus: true } },
+        },
+        { role: "user", content: [{ type: "text", text: "Earlier question" }] },
+        { role: "assistant", content: [{ type: "text", text: "Earlier answer" }] },
+        { role: "user", content: [{ type: "text", text: "Now test the login page" }] },
+      ] as any,
+      { isResuming: false, profileId: "claude1" },
+    )
+    expect(built).toContain("[Historical user]: Earlier question")
+    expect(built).not.toContain("/chrome")
+    expect(built).not.toContain("Claude in Chrome is now on")
+  })
+
   test("performs plain-text cross-model handoff when switching back after foreign turns", async () => {
     mkdirSync(join(tempRoot, ".claude1"))
 
