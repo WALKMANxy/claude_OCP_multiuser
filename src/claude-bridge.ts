@@ -33,6 +33,7 @@ import type {
   ClaudeSessionState,
 } from "./rpc.js"
 import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
+import { openStreamDebugLog } from "./debug-stream.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 export const DEFAULT_HANDOFF_MAX_CHARS = 16_000
@@ -1615,6 +1616,13 @@ export class ClaudeBridgeManager {
         }
 
         const env = buildClaudeSpawnEnv(activeProfile, bridge.env)
+        if (ephemeral && !Object.keys(env).some((k) => k.toUpperCase() === "CLAUDE_CODE_PROMPT_CACHE_TTL")) {
+          // A throwaway title/generate run is never resumed: don't pay the one-hour cache-write
+          // rate for it (Claude Code treats every -p run as the main conversation).
+          env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m"
+        }
+        const debugLog = openStreamDebugLog(sessionID, bridge.env ?? process.env)
+        debugLog?.spawn(cliArgs)
 
         let activeCancel: (() => void) | undefined
 
@@ -1691,6 +1699,18 @@ export class ClaudeBridgeManager {
               bridge.killProc(child)
               translator.finalize("interrupted")
               if (reason === "disposed") {
+                // Say why the turn stopped (a silent stop looks like Claude gave up). Local status:
+                // never part of the conversation or a handoff.
+                const noticeId = `text-unloaded-${++blockCounter}`
+                safeEnqueue({ type: "text-start", id: noticeId, providerMetadata: localStatusMeta })
+                safeEnqueue({
+                  type: "text-delta",
+                  id: noticeId,
+                  delta:
+                    "Interrupted: the Claude multiuser plugin was reloaded (for example after a file change or an update). Your Claude session is kept; send a message to continue.",
+                  providerMetadata: localStatusMeta,
+                })
+                safeEnqueue({ type: "text-end", id: noticeId, providerMetadata: localStatusMeta })
                 safeEnqueue({
                   type: "finish",
                   finishReason: { unified: "stop", raw: "plugin_unloaded" },
@@ -1734,6 +1754,7 @@ export class ClaudeBridgeManager {
                 if (closed || terminatedExternally) return
                 const trimmed = line.trim()
                 if (!trimmed) return
+                debugLog?.line(trimmed)
 
                 let msg: any
                 try {
@@ -1826,6 +1847,7 @@ export class ClaudeBridgeManager {
             })
 
             child.on("close", (code) => {
+              debugLog?.exit(code)
               if (finished || closed || terminatedExternally) {
                 cleanupProc()
                 return
