@@ -670,3 +670,69 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
     if (typeof cleanup === "function") await cleanup()
   })
 })
+
+describe("ClaudeBridgeManager tool and subagent visibility", () => {
+  test("streams provider-executed tool parts and subagent progress through doStream", async () => {
+    const bridge = new ClaudeBridgeManager({
+      homeDir: tempRoot,
+      cwd: tempRoot,
+      spawnFn: ((_cmd: string, _args: string[], _opts: any) => {
+        const proc = makeFakeProc()
+        const lines = [
+          { type: "system", subtype: "init", session_id: "cs-tools" },
+          {
+            type: "stream_event",
+            parent_tool_use_id: null,
+            event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_a", name: "Agent", input: {} } },
+          },
+          {
+            type: "stream_event",
+            parent_tool_use_id: null,
+            event: { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"subagent_type":"Explore","description":"Look"}' } },
+          },
+          { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } },
+          { type: "system", subtype: "task_started", tool_use_id: "toolu_a", subagent_type: "Explore", description: "Look" },
+          {
+            type: "assistant",
+            parent_tool_use_id: "toolu_a",
+            message: { content: [{ type: "tool_use", id: "toolu_g", name: "Grep", input: { pattern: "needle" } }] },
+          },
+          {
+            type: "user",
+            parent_tool_use_id: null,
+            message: { content: [{ type: "tool_result", tool_use_id: "toolu_a", content: [{ type: "text", text: "found it" }] }] },
+          },
+          { type: "result", subtype: "success", is_error: false, result: "found it", session_id: "cs-tools", usage: {} },
+        ]
+        queueMicrotask(() => {
+          for (const line of lines) proc.stdout.write(`${JSON.stringify(line)}\n`)
+          proc.stdout.end()
+          proc.stderr.end()
+          proc.exitCode = 0
+          proc.emit("close", 0)
+        })
+        return proc
+      }) as any,
+    })
+
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const { stream } = await lm.doStream({
+      headers: { "x-opencode-session-id": "ses-tools" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+    } as any)
+    const parts = await readAllParts(stream)
+    const types = parts.map((p) => p.type)
+
+    expect(types).toContain("tool-input-start")
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({ toolCallId: "toolu_a", toolName: "Agent", providerExecuted: true })
+    expect(parts.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "toolu_a", result: "found it" })
+    const progress = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
+    expect(progress).toContain("▸ Subagent Explore started: Look")
+    expect(progress).toContain("[Explore] Grep: needle")
+    // No streamed text: the final result text is still emitted once as the reply.
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["found it"])
+    expect(types.at(-1)).toBe("finish")
+    bridge.disposeAll()
+  })
+})

@@ -30,6 +30,7 @@ import type {
   ClaudeProfileInfo,
   ClaudeSessionState,
 } from "./rpc.js"
+import { ClaudeStreamTranslator } from "./stream-translator.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 export const DEFAULT_HANDOFF_MAX_CHARS = 16_000
@@ -970,9 +971,6 @@ export class ClaudeBridgeManager {
             let closed = false
             let finished = false
             let terminatedExternally = false
-            let emittedAnyText = false
-            let openTextId: string | null = null
-            let openReasoningId: string | null = null
             let blockCounter = 0
             let stderrBuf = ""
             let rl: ReturnType<typeof createInterface> | undefined
@@ -986,20 +984,7 @@ export class ClaudeBridgeManager {
               }
             }
 
-            const closeOpenBlocks = () => {
-              if (openTextId) {
-                safeEnqueue({ type: "text-end", id: openTextId, providerMetadata: profileMeta })
-                openTextId = null
-              }
-              if (openReasoningId) {
-                safeEnqueue({
-                  type: "reasoning-end",
-                  id: openReasoningId,
-                  providerMetadata: profileMeta,
-                })
-                openReasoningId = null
-              }
-            }
+            const translator = new ClaudeStreamTranslator(safeEnqueue, profileMeta)
 
             const cleanupProc = () => {
               if (session.activeProc === child) {
@@ -1028,7 +1013,7 @@ export class ClaudeBridgeManager {
               if (closed) return
               terminatedExternally = true
               bridge.killProc(child)
-              closeOpenBlocks()
+              translator.finalize("interrupted")
               if (reason === "disposed") {
                 safeEnqueue({
                   type: "finish",
@@ -1085,72 +1070,14 @@ export class ClaudeBridgeManager {
                   bridge.setStoredClaudeSessionId(activeProfile, sessionID, msg.session_id)
                 }
 
-                if (msg?.type === "stream_event" && msg.event) {
-                  const ev = msg.event
-                  if (ev.type === "content_block_start") {
-                    const blockType = ev.content_block?.type
-                    if (blockType === "text") {
-                      closeOpenBlocks()
-                      openTextId = `text-${++blockCounter}`
-                      safeEnqueue({
-                        type: "text-start",
-                        id: openTextId,
-                        providerMetadata: profileMeta,
-                      })
-                    } else if (blockType === "thinking") {
-                      closeOpenBlocks()
-                      openReasoningId = `reasoning-${++blockCounter}`
-                      safeEnqueue({
-                        type: "reasoning-start",
-                        id: openReasoningId,
-                        providerMetadata: profileMeta,
-                      })
-                    }
-                  } else if (ev.type === "content_block_delta" && ev.delta) {
-                    if (ev.delta.type === "text_delta" && typeof ev.delta.text === "string") {
-                      if (!openTextId) {
-                        openTextId = `text-${++blockCounter}`
-                        safeEnqueue({
-                          type: "text-start",
-                          id: openTextId,
-                          providerMetadata: profileMeta,
-                        })
-                      }
-                      emittedAnyText = true
-                      safeEnqueue({
-                        type: "text-delta",
-                        id: openTextId,
-                        delta: ev.delta.text,
-                        providerMetadata: profileMeta,
-                      })
-                    } else if (
-                      ev.delta.type === "thinking_delta" &&
-                      typeof ev.delta.thinking === "string"
-                    ) {
-                      if (!openReasoningId) {
-                        openReasoningId = `reasoning-${++blockCounter}`
-                        safeEnqueue({
-                          type: "reasoning-start",
-                          id: openReasoningId,
-                          providerMetadata: profileMeta,
-                        })
-                      }
-                      safeEnqueue({
-                        type: "reasoning-delta",
-                        id: openReasoningId,
-                        delta: ev.delta.thinking,
-                        providerMetadata: profileMeta,
-                      })
-                    }
-                  } else if (ev.type === "content_block_stop") {
-                    closeOpenBlocks()
-                  }
+                if (msg?.type !== "result") {
+                  translator.handle(msg)
                   return
                 }
 
                 if (msg?.type === "result") {
                   finished = true
-                  closeOpenBlocks()
+                  translator.finalize(msg.is_error ? "failed" : "completed")
 
                   if (msg.is_error) {
                     const errText = String(msg.result || stderrBuf || `${activeProfile.name} session failed`)
@@ -1163,8 +1090,8 @@ export class ClaudeBridgeManager {
                     return
                   }
 
-                  if (!emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
-                    const id = `text-${++blockCounter}`
+                  if (!translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+                    const id = `text-result-${++blockCounter}`
                     safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
                     safeEnqueue({
                       type: "text-delta",
@@ -1217,14 +1144,14 @@ export class ClaudeBridgeManager {
                 return
               }
               session.lastError = err instanceof Error ? err.message : String(err)
-              closeOpenBlocks()
+              translator.finalize("failed")
               safeEnqueue({ type: "error", error: err })
               safeClose()
             })
 
             child.on("close", (code) => {
               if (!finished && !closed && !terminatedExternally) {
-                closeOpenBlocks()
+                translator.finalize(code && code !== 0 ? "failed" : "completed")
                 if (code && code !== 0) {
                   const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
                   session.lastError = errMsg

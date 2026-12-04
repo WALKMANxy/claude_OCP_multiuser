@@ -1,0 +1,483 @@
+import type { LanguageModelV3StreamPart, SharedV3ProviderMetadata } from "@ai-sdk/provider"
+
+/** Max characters kept from a single tool result forwarded to OpenCode. */
+export const MAX_TOOL_RESULT_CHARS = 30_000
+/** Max characters of a subagent text or tool summary shown in a progress line. */
+const MAX_PROGRESS_SNIPPET = 160
+
+const AGENT_TOOL_NAMES = new Set(["Agent", "Task"])
+const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_use"])
+
+interface PendingToolInput {
+  readonly id: string
+  readonly name: string
+  json: string
+  finalInput?: unknown
+}
+
+interface EmittedToolCall {
+  readonly name: string
+  resolved: boolean
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+function stringifyInput(input: unknown): string {
+  if (input === undefined || input === null) return "{}"
+  try {
+    return JSON.stringify(input)
+  } catch {
+    return "{}"
+  }
+}
+
+/** Flattens a Claude `tool_result` content payload to plain text. */
+export function toolResultToText(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) {
+    if (content === undefined || content === null) return ""
+    try {
+      return JSON.stringify(content)
+    } catch {
+      return String(content)
+    }
+  }
+  const chunks: string[] = []
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue
+    if (block.type === "text" && typeof block.text === "string") chunks.push(block.text)
+    else if (block.type === "image") chunks.push("[image]")
+    else if (block.type === "document") chunks.push("[document]")
+    else if (typeof block.type === "string") chunks.push(`[${block.type}]`)
+  }
+  return chunks.join("\n")
+}
+
+/** Short human summary of a tool input, e.g. the command of a Bash call. */
+export function summarizeToolInput(name: string, input: unknown): string {
+  if (!input || typeof input !== "object") return ""
+  const i = input as Record<string, unknown>
+  const pick = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = i[key]
+      if (typeof value === "string" && value.trim()) return value
+    }
+    return ""
+  }
+  let summary: string
+  switch (name) {
+    case "Bash":
+    case "PowerShell":
+      summary = pick("command", "description")
+      break
+    case "Read":
+    case "Edit":
+    case "Write":
+    case "MultiEdit":
+    case "NotebookEdit":
+      summary = pick("file_path", "notebook_path", "path")
+      break
+    case "Grep":
+    case "Glob":
+      summary = [pick("pattern"), pick("path")].filter(Boolean).join(" in ")
+      break
+    case "WebFetch":
+      summary = pick("url")
+      break
+    case "WebSearch":
+      summary = pick("query")
+      break
+    case "Agent":
+    case "Task":
+      summary = pick("description", "prompt")
+      break
+    default:
+      summary = pick("description", "command", "file_path", "path", "pattern", "query", "url", "prompt")
+  }
+  return truncate(oneLine(summary), MAX_PROGRESS_SNIPPET)
+}
+
+/**
+ * Translates Claude Code `stream-json` lines (with `--verbose --include-partial-messages`)
+ * into AI SDK `LanguageModelV3StreamPart`s:
+ * - main-thread text and thinking deltas -> text / reasoning parts
+ * - main-thread tool calls -> provider-executed `tool-input-*`, `tool-call`, `tool-result`
+ * - subagent activity (`parent_tool_use_id` messages, `task_*` system events) -> short
+ *   reasoning progress lines, emitted between main-thread blocks so streamed text is never split
+ */
+export class ClaudeStreamTranslator {
+  private openTextId: string | null = null
+  private openReasoningId: string | null = null
+  private blockCounter = 0
+  private anyText = false
+  /** Tool-use blocks currently streaming, keyed by content block index. */
+  private readonly pendingByIndex = new Map<number, PendingToolInput>()
+  private readonly pendingById = new Map<string, PendingToolInput>()
+  private readonly emittedCalls = new Map<string, EmittedToolCall>()
+  /** Agent tool_use id -> display label (subagent type or description). */
+  private readonly agentLabels = new Map<string, string>()
+  /** Agent tool_use ids for which subagent messages were seen (so task_progress is redundant). */
+  private readonly agentsWithMessages = new Set<string>()
+  private readonly lastProgressTool = new Map<string, string>()
+  private progressQueue: string[] = []
+
+  constructor(
+    private readonly emit: (part: LanguageModelV3StreamPart) => void,
+    private readonly meta: SharedV3ProviderMetadata,
+  ) {}
+
+  get emittedAnyText(): boolean {
+    return this.anyText
+  }
+
+  /** Handles one parsed stream-json line. Returns true if the line was consumed. */
+  handle(msg: any): boolean {
+    if (!msg || typeof msg !== "object") return false
+    switch (msg.type) {
+      case "stream_event":
+        if (msg.parent_tool_use_id) {
+          // Partial events from inside a subagent: never mix into the main reply.
+          return true
+        }
+        if (msg.event) this.handleStreamEvent(msg.event)
+        return true
+      case "assistant":
+        this.handleAssistant(msg)
+        return true
+      case "user":
+        this.handleUser(msg)
+        return true
+      case "system":
+        this.handleSystem(msg)
+        return true
+      default:
+        return false
+    }
+  }
+
+  /** Closes any open text/reasoning block and flushes queued subagent progress. */
+  closeOpenBlocks(): void {
+    this.closeTextAndReasoning()
+    this.flushProgress()
+  }
+
+  /**
+   * Ends the turn: closes blocks, ends dangling tool inputs and resolves tool calls that
+   * never got a result so OpenCode does not show them as running forever.
+   */
+  finalize(reason: "completed" | "interrupted" | "failed"): void {
+    this.closeOpenBlocks()
+    for (const pending of this.pendingById.values()) {
+      this.emitToolCall(pending)
+    }
+    this.pendingByIndex.clear()
+    this.pendingById.clear()
+    for (const [id, call] of this.emittedCalls) {
+      if (call.resolved) continue
+      call.resolved = true
+      this.emit({
+        type: "tool-result",
+        toolCallId: id,
+        toolName: call.name,
+        result:
+          reason === "completed"
+            ? "(no result reported by Claude Code)"
+            : reason === "interrupted"
+              ? "Interrupted"
+              : "Failed",
+        isError: reason !== "completed",
+        providerExecuted: true,
+        dynamic: true,
+        providerMetadata: this.meta,
+      } as LanguageModelV3StreamPart)
+    }
+  }
+
+  private closeTextAndReasoning(): void {
+    if (this.openTextId) {
+      this.emit({ type: "text-end", id: this.openTextId, providerMetadata: this.meta })
+      this.openTextId = null
+    }
+    if (this.openReasoningId) {
+      this.emit({ type: "reasoning-end", id: this.openReasoningId, providerMetadata: this.meta })
+      this.openReasoningId = null
+    }
+  }
+
+  private ensureText(): string {
+    if (!this.openTextId) {
+      this.closeOpenBlocks()
+      this.openTextId = `text-${++this.blockCounter}`
+      this.emit({ type: "text-start", id: this.openTextId, providerMetadata: this.meta })
+    }
+    return this.openTextId
+  }
+
+  private ensureReasoning(): string {
+    if (!this.openReasoningId) {
+      this.closeOpenBlocks()
+      this.openReasoningId = `reasoning-${++this.blockCounter}`
+      this.emit({ type: "reasoning-start", id: this.openReasoningId, providerMetadata: this.meta })
+    }
+    return this.openReasoningId
+  }
+
+  private handleStreamEvent(ev: any): void {
+    switch (ev.type) {
+      case "message_start":
+        this.pendingByIndex.clear()
+        return
+      case "content_block_start": {
+        const block = ev.content_block ?? {}
+        if (block.type === "text") {
+          this.closeOpenBlocks()
+          this.ensureText()
+        } else if (block.type === "thinking") {
+          this.closeOpenBlocks()
+          this.ensureReasoning()
+        } else if (TOOL_USE_BLOCK_TYPES.has(block.type) && typeof block.id === "string") {
+          this.startToolInput(ev.index, block.id, String(block.name ?? "tool"))
+        } else if (typeof block.tool_use_id === "string") {
+          // Server tool results (e.g. web_search_tool_result) arrive as content blocks.
+          this.emitToolResult(block.tool_use_id, block.content, Boolean(block.is_error))
+        }
+        return
+      }
+      case "content_block_delta": {
+        const delta = ev.delta
+        if (!delta) return
+        if (delta.type === "text_delta" && typeof delta.text === "string") {
+          const id = this.ensureText()
+          this.anyText = true
+          this.emit({ type: "text-delta", id, delta: delta.text, providerMetadata: this.meta })
+        } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          const id = this.ensureReasoning()
+          this.emit({ type: "reasoning-delta", id, delta: delta.thinking, providerMetadata: this.meta })
+        } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          const pending = this.pendingByIndex.get(ev.index)
+          if (!pending || !delta.partial_json) return
+          pending.json += delta.partial_json
+          this.emit({
+            type: "tool-input-delta",
+            id: pending.id,
+            delta: delta.partial_json,
+            providerMetadata: this.meta,
+          })
+        }
+        return
+      }
+      case "content_block_stop": {
+        const pending = typeof ev.index === "number" ? this.pendingByIndex.get(ev.index) : undefined
+        if (pending) {
+          this.pendingByIndex.delete(ev.index)
+          this.emitToolCall(pending)
+        } else {
+          this.closeOpenBlocks()
+        }
+        return
+      }
+      case "message_stop":
+        this.closeOpenBlocks()
+        return
+    }
+  }
+
+  private startToolInput(index: unknown, id: string, name: string): void {
+    if (this.emittedCalls.has(id) || this.pendingById.has(id)) return
+    this.closeOpenBlocks()
+    const pending: PendingToolInput = { id, name, json: "" }
+    if (typeof index === "number") this.pendingByIndex.set(index, pending)
+    this.pendingById.set(id, pending)
+    this.emit({
+      type: "tool-input-start",
+      id,
+      toolName: name,
+      providerExecuted: true,
+      dynamic: true,
+      title: name,
+      providerMetadata: this.meta,
+    })
+  }
+
+  private emitToolCall(pending: PendingToolInput): void {
+    this.pendingById.delete(pending.id)
+    if (this.emittedCalls.has(pending.id)) return
+    let input: string
+    if (pending.finalInput !== undefined) {
+      input = stringifyInput(pending.finalInput)
+    } else {
+      try {
+        input = pending.json ? JSON.stringify(JSON.parse(pending.json)) : "{}"
+      } catch {
+        input = "{}"
+      }
+    }
+    if (AGENT_TOOL_NAMES.has(pending.name)) {
+      try {
+        this.registerAgent(pending.id, JSON.parse(input))
+      } catch {}
+    }
+    this.emit({ type: "tool-input-end", id: pending.id, providerMetadata: this.meta })
+    this.emittedCalls.set(pending.id, { name: pending.name, resolved: false })
+    this.emit({
+      type: "tool-call",
+      toolCallId: pending.id,
+      toolName: pending.name,
+      input,
+      providerExecuted: true,
+      dynamic: true,
+      providerMetadata: this.meta,
+    })
+  }
+
+  private emitToolResult(toolUseId: string, content: unknown, isError: boolean): void {
+    const call = this.emittedCalls.get(toolUseId)
+    if (!call || call.resolved) return
+    call.resolved = true
+    this.closeOpenBlocks()
+    const text = toolResultToText(content)
+    this.emit({
+      type: "tool-result",
+      toolCallId: toolUseId,
+      toolName: call.name,
+      result: truncate(text, MAX_TOOL_RESULT_CHARS) || (isError ? "Error" : "(empty)"),
+      isError,
+      providerExecuted: true,
+      dynamic: true,
+      providerMetadata: this.meta,
+    } as LanguageModelV3StreamPart)
+  }
+
+  private registerAgent(id: string, input: any): void {
+    const label =
+      (typeof input?.subagent_type === "string" && input.subagent_type) ||
+      (typeof input?.description === "string" && input.description) ||
+      "subagent"
+    if (!this.agentLabels.has(id)) this.agentLabels.set(id, label)
+  }
+
+  private labelFor(parentId: string): string {
+    return this.agentLabels.get(parentId) ?? "subagent"
+  }
+
+  private handleAssistant(msg: any): void {
+    const content = Array.isArray(msg.message?.content) ? msg.message.content : []
+    const parent = typeof msg.parent_tool_use_id === "string" ? msg.parent_tool_use_id : null
+
+    if (!parent) {
+      // Main thread: text/thinking already streamed via partial events. Use complete
+      // tool_use blocks to fill in final inputs, or emit calls whose partials were missed.
+      for (const block of content) {
+        if (!block || !TOOL_USE_BLOCK_TYPES.has(block.type) || typeof block.id !== "string") continue
+        const pending = this.pendingById.get(block.id)
+        if (pending) {
+          pending.finalInput = block.input
+        } else if (!this.emittedCalls.has(block.id)) {
+          this.startToolInput(undefined, block.id, String(block.name ?? "tool"))
+          const started = this.pendingById.get(block.id)
+          if (started) {
+            started.finalInput = block.input
+            this.emitToolCall(started)
+          }
+        }
+      }
+      return
+    }
+
+    this.agentsWithMessages.add(parent)
+    const label = this.labelFor(parent)
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue
+      if (block.type === "tool_use" && typeof block.name === "string") {
+        if (AGENT_TOOL_NAMES.has(block.name) && typeof block.id === "string") {
+          this.registerAgent(block.id, block.input)
+        }
+        const summary = summarizeToolInput(block.name, block.input)
+        this.queueProgress(`[${label}] ${block.name}${summary ? `: ${summary}` : ""}`)
+      } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+        this.queueProgress(`[${label}] ${truncate(oneLine(block.text), MAX_PROGRESS_SNIPPET)}`)
+      }
+    }
+  }
+
+  private handleUser(msg: any): void {
+    const content = Array.isArray(msg.message?.content) ? msg.message.content : []
+    const parent = typeof msg.parent_tool_use_id === "string" ? msg.parent_tool_use_id : null
+
+    if (!parent) {
+      for (const block of content) {
+        if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
+          this.emitToolResult(block.tool_use_id, block.content, Boolean(block.is_error))
+        }
+      }
+      return
+    }
+
+    this.agentsWithMessages.add(parent)
+    const label = this.labelFor(parent)
+    for (const block of content) {
+      if (block?.type === "tool_result" && block.is_error) {
+        const text = truncate(oneLine(toolResultToText(block.content)), MAX_PROGRESS_SNIPPET)
+        this.queueProgress(`[${label}] tool error${text ? `: ${text}` : ""}`)
+      }
+    }
+  }
+
+  private handleSystem(msg: any): void {
+    const toolUseId = typeof msg.tool_use_id === "string" ? msg.tool_use_id : null
+    switch (msg.subtype) {
+      case "task_started": {
+        if (toolUseId) {
+          this.registerAgent(toolUseId, { subagent_type: msg.subagent_type, description: msg.description })
+        }
+        const label = toolUseId ? this.labelFor(toolUseId) : String(msg.subagent_type ?? "subagent")
+        const desc = typeof msg.description === "string" ? oneLine(msg.description) : ""
+        const mode = msg.is_backgrounded ? " in background" : ""
+        this.queueProgress(`▸ Subagent ${label} started${mode}${desc ? `: ${desc}` : ""}`)
+        return
+      }
+      case "task_progress": {
+        if (!toolUseId || this.agentsWithMessages.has(toolUseId)) return
+        const tool = typeof msg.last_tool_name === "string" ? msg.last_tool_name : ""
+        if (!tool || this.lastProgressTool.get(toolUseId) === tool) return
+        this.lastProgressTool.set(toolUseId, tool)
+        this.queueProgress(`[${this.labelFor(toolUseId)}] ${tool}`)
+        return
+      }
+      case "task_notification": {
+        const label = toolUseId ? this.labelFor(toolUseId) : "subagent"
+        const status = typeof msg.status === "string" ? msg.status : "finished"
+        const summary =
+          typeof msg.summary === "string" && msg.summary.trim()
+            ? `: ${truncate(oneLine(msg.summary), MAX_PROGRESS_SNIPPET)}`
+            : ""
+        const mark = status === "completed" ? "✓" : "✗"
+        this.queueProgress(`${mark} Subagent ${label} ${status}${summary}`)
+        return
+      }
+    }
+  }
+
+  private queueProgress(line: string): void {
+    this.progressQueue.push(line)
+    // Only flush immediately when no main-thread text/reasoning block is streaming;
+    // otherwise wait for it to close so the reply is not split mid-sentence.
+    if (!this.openTextId && !this.openReasoningId) this.flushProgress()
+  }
+
+  private flushProgress(): void {
+    if (this.progressQueue.length === 0) return
+    const lines = this.progressQueue
+    this.progressQueue = []
+    const id = `subagent-${++this.blockCounter}`
+    this.emit({ type: "reasoning-start", id, providerMetadata: this.meta })
+    this.emit({ type: "reasoning-delta", id, delta: `${lines.join("\n")}\n`, providerMetadata: this.meta })
+    this.emit({ type: "reasoning-end", id, providerMetadata: this.meta })
+  }
+}
