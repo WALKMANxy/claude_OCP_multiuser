@@ -250,29 +250,195 @@ export function buildTurnUsage(
   }
 }
 
-export const COMPACTION_DIGEST_HEADER =
-  "Claude Code keeps this conversation's full context in its own resumable session and compacts it itself, so no model call was made for this compaction. Plain-text digest of recent turns, for other models:"
+/** Metadata key on a compaction checkpoint produced by this plugin (see index.ts compaction hook). */
+export const CLAUDE_COMPACTION_METADATA_KEY = "claudeMultiuserCompaction"
 
-/** Local answer to an OpenCode compaction request (see doStream). */
-export function buildCompactionDigest(
-  prompt: LanguageModelV3Prompt,
-  profileId: string,
-  maxChars: number,
-): string {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  // The last user message is OpenCode's compaction instruction, not conversation.
-  let lastUserIdx = -1
-  for (let i = nonSystem.length - 1; i >= 0; i--) {
-    if (nonSystem[i]?.role === "user") {
-      lastUserIdx = i
+export const COMPACTION_NOTE =
+  "Claude Code keeps this conversation's full context in its own resumable session and compacts it itself, so no model call was made for this compaction. The sections below are a plain-text digest of the conversation for other models."
+
+const CHECKPOINT_PREFIX = "<conversation-checkpoint>"
+const CHECKPOINT_SUFFIX = "</conversation-checkpoint>"
+const CHECKPOINT_PREAMBLE = "The following is a summary and serialized record of earlier conversation."
+/** The plugin's per-request checkpoint annotation, always its own text part with exactly this shape. */
+const ANNOTATION_PART_RE = /^\n<!-- claude-foreign-checkpoint:([A-Za-z0-9_-]+) -->$/
+
+function annotationId(part: any): string | undefined {
+  if (part?.type !== "text" || typeof part.text !== "string") return undefined
+  return ANNOTATION_PART_RE.exec(part.text)?.[1]
+}
+
+/** Plain text of a message in OpenCode's or the AI SDK's shape, without the plugin's annotation part. */
+function plainMessageText(msg: any): string {
+  if (typeof msg?.content === "string") return msg.content.trim()
+  if (!Array.isArray(msg?.content)) return ""
+  return msg.content
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() && annotationId(p) === undefined)
+    .map((p: any) => p.text.trim())
+    .join("\n")
+    .trim()
+}
+
+/** OpenCode's replayed checkpoint wrapper (user message), not just text that mentions the tag. */
+function isCheckpointText(text: string): boolean {
+  const body = text.trim()
+  return (
+    body.startsWith(CHECKPOINT_PREFIX) &&
+    body.endsWith(CHECKPOINT_SUFFIX) &&
+    body.includes(CHECKPOINT_PREAMBLE) &&
+    body.includes("<summary>") &&
+    body.includes("</summary>")
+  )
+}
+
+function isCheckpointMessage(msg: any): boolean {
+  return msg?.role === "user" && isCheckpointText(plainMessageText(msg))
+}
+
+/** A local status reply from any provider (never conversation). */
+function isAnyLocalStatus(msg: any): boolean {
+  const holders = [msg, ...(Array.isArray(msg?.content) ? msg.content : [])]
+  for (const holder of holders) {
+    for (const key of ["providerMetadata", "providerOptions"]) {
+      const byProvider = holder?.[key]
+      if (!byProvider || typeof byProvider !== "object") continue
+      for (const meta of Object.values(byProvider)) {
+        if (meta && typeof meta === "object" && (meta as any).localStatus === true) return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * ID of the latest compaction checkpoint when another model or profile produced it and this
+ * profile has not answered since; otherwise undefined.
+ */
+export function findUnansweredForeignCheckpoint(messages: readonly any[], profileId: string): string | undefined {
+  let idx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isCheckpointMessage(messages[i])) {
+      idx = i
       break
     }
   }
-  const history = lastUserIdx >= 0 ? nonSystem.slice(0, lastUserIdx) : nonSystem
-  const lines = buildHandoffHistory(history, { maxChars, profileId })
-  return lines.length > 0
-    ? `${COMPACTION_DIGEST_HEADER}\n\n${lines.join("\n\n")}`
-    : COMPACTION_DIGEST_HEADER.replace(/ Plain-text digest.*$/, "")
+  if (idx < 0) return undefined
+  const checkpoint = messages[idx]
+  if (checkpoint?.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]?.profileId === profileId) return undefined
+  for (let i = idx + 1; i < messages.length; i++) {
+    if (isAnyLocalStatus(messages[i])) continue
+    if (hasProfileMarker(messages[i], profileId)) return undefined
+  }
+  return String(checkpoint?.id ?? `checkpoint-${plainMessageText(checkpoint).length}`)
+}
+
+/**
+ * Context hook: marks an unanswered foreign checkpoint inside this request's own messages, so
+ * doStream decides the handoff for exactly this request. Returns the annotated ID.
+ */
+export function annotateForeignCheckpoint(messages: any[], profileId: string): string | undefined {
+  const id = findUnansweredForeignCheckpoint(messages, profileId)
+  if (!id) return undefined
+  const safeId = id.replace(/[^A-Za-z0-9_-]/g, "_")
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!isCheckpointMessage(msg)) continue
+    const content = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content ?? "") }]
+    messages[i] = { ...msg, content: [...content, { type: "text", text: `\n<!-- claude-foreign-checkpoint:${safeId} -->` }] }
+    return safeId
+  }
+  return undefined
+}
+
+/** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
+export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): string | undefined {
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i] as any
+    if (msg.role !== "user" || !isCheckpointText(plainMessageText(msg))) continue
+    const parts = Array.isArray(msg.content) ? msg.content : []
+    return annotationId(parts[parts.length - 1])
+  }
+  return undefined
+}
+
+/** True when the most recent conversation message (ignoring local status) is this profile's reply. */
+export function lastTurnIsOwnReply(messages: readonly any[], profileId: string): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role !== "user" && msg?.role !== "assistant") continue
+    if (isAnyLocalStatus(msg)) continue
+    return msg.role === "assistant" && hasProfileMarker(msg, profileId)
+  }
+  return false
+}
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+/**
+ * Compaction summary built locally, in the section template OpenCode requires
+ * (`## Objective`, `## Requirements`, ...). Pass `dropLastUser` when the last user message
+ * is OpenCode's compaction instruction (doStream fallback).
+ */
+export function buildCompactionSummary(
+  messages: readonly any[],
+  options?: { readonly maxChars?: number; readonly dropLastUser?: boolean },
+): string {
+  const maxChars = options?.maxChars ?? 12_000
+  const conversational = messages.filter((m) => m?.role === "user" || m?.role === "assistant")
+  let history = conversational
+  if (options?.dropLastUser) {
+    let lastUserIdx = conversational.length - 1
+    while (lastUserIdx >= 0 && conversational[lastUserIdx].role !== "user") lastUserIdx--
+    if (lastUserIdx >= 0) history = conversational.slice(0, lastUserIdx)
+  }
+  const turns = history
+    .filter((m) => !isAnyLocalStatus(m))
+    .map((m) => ({ role: m.role as string, text: plainMessageText(m) }))
+    .filter((t) => t.text)
+  const users = turns.filter((t) => t.role === "user")
+  const objective = users[0] ? oneLine(users[0].text, 300) : "(none)"
+  const latest = users.length > 0 ? oneLine(users[users.length - 1].text, 300) : "(none)"
+  const lines = turns.map((t) => `${t.role === "user" ? "[User]" : "[Assistant]"}: ${t.text}`)
+  const kept: string[] = []
+  let total = 0
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].length > maxChars ? `${lines[i].slice(0, maxChars)}${HANDOFF_TRUNCATION_MARKER}` : lines[i]
+    if (kept.length > 0 && total + line.length + 2 > maxChars) break
+    kept.unshift(line)
+    total += line.length + 2
+  }
+  return [
+    "## Objective",
+    `- ${objective}`,
+    "",
+    "## Requirements",
+    "- (see Important Context)",
+    "",
+    "## Decisions",
+    "- (see Important Context)",
+    "",
+    "## Work State",
+    "### Completed",
+    "- (see Important Context)",
+    "",
+    "### Active",
+    `- ${latest}`,
+    "",
+    "### Blocked",
+    "- (none)",
+    "",
+    "## Next Move",
+    "1. Continue from the latest user request.",
+    "",
+    "## Relevant Files",
+    "- (none)",
+    "",
+    "## Important Context",
+    `- ${COMPACTION_NOTE}`,
+    ...(kept.length > 0 ? ["", ...kept] : []),
+  ].join("\n")
 }
 
 function emptyUsage(): LanguageModelV3Usage {
@@ -371,7 +537,7 @@ function extractTextOnly(content: unknown): string {
   if (typeof content === "string") return content.trim()
   if (!Array.isArray(content)) return ""
   return content
-    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim())
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() && annotationId(p) === undefined)
     .map((p: any) => p.text.trim())
     .join("\n")
     .trim()
@@ -384,7 +550,7 @@ function extractCurrentUserPromptText(content: unknown, saveAttachment?: SaveAtt
   for (const part of content) {
     if (!part || typeof part !== "object") continue
     if (part.type === "text" && typeof part.text === "string") {
-      if (part.text.length > 0) chunks.push(part.text)
+      if (part.text.length > 0 && annotationId(part) === undefined) chunks.push(part.text)
     } else if (part.type === "file") {
       const label = part.filename ? String(part.filename) : "file"
       const mediaType = typeof part.mediaType === "string" ? part.mediaType : "application/octet-stream"
@@ -558,16 +724,34 @@ export function buildHandoffHistory(
   options: { readonly maxChars: number; readonly profileId?: string },
 ): string[] {
   const lines: string[] = []
+  let pinned: string | undefined
   for (const msg of messages) {
     if (msg.role !== "user" && msg.role !== "assistant") continue
     if (options.profileId && isLocalStatusMessage(msg, options.profileId)) continue
     const text = extractTextOnly(msg.content)
     if (!text) continue
     if (msg.role === "user" && parseChromeCommand(text)) continue
-    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
+    const line = msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`
+    if (msg.role === "user" && isCheckpointText(text)) {
+      // The latest compaction checkpoint stands for everything before it: always keep it.
+      pinned = line
+      lines.length = 0
+      continue
+    }
+    lines.push(line)
   }
 
-  const budget = Math.max(0, options.maxChars - TEXT_ONLY_HANDOFF_HEADER.length)
+  // A pinned checkpoint is never dropped: kept whole when everything fits, otherwise given
+  // at least 60% of the budget (more if the recent lines need less).
+  let budget = Math.max(0, options.maxChars - TEXT_ONLY_HANDOFF_HEADER.length)
+  if (pinned !== undefined) {
+    const othersTotal = lines.reduce((sum, l) => sum + l.length + 2, 0)
+    const cap = Math.max(Math.floor(budget * 0.6), budget - othersTotal)
+    if (pinned.length + 2 > cap) {
+      pinned = `${pinned.slice(0, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))}${HANDOFF_TRUNCATION_MARKER}`
+    }
+    budget = Math.max(0, budget - pinned.length - 2)
+  }
   let total = lines.reduce((sum, line) => sum + line.length + 2, 0)
   while (lines.length > 1 && total > budget) {
     const dropped = lines.shift()!
@@ -580,6 +764,7 @@ export function buildHandoffHistory(
       lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
     }
   }
+  if (pinned !== undefined) lines.unshift(pinned)
   return lines
 }
 
@@ -691,11 +876,7 @@ export function sanitizeForClaudeModel(messages: any[], profileId?: string): voi
           text: part.text
             ? `[Prior conversation summary]\n${String(part.text)}`
             : "[Prior conversation checkpoint]",
-          // A compaction is not another model's reply: keep it from forcing a handoff
-          // (which would drop the resumable Claude session and its prompt cache).
-          ...(profileId
-            ? { providerOptions: { [profileId]: { claudeMultiuser: true, compactionDigest: true } } }
-            : {}),
+
         })
         continue
       }
@@ -775,7 +956,11 @@ export function flattenClaudeToolPartsForForeignModel(messages: any[], profileId
     const messageIsOurs = isOurMessage(msg)
     for (const part of msg.content) {
       if (part?.type !== "tool-call" || part.providerExecuted !== true) continue
-      if (hasClaudeMultiuserMeta(part, profileIds) || (messageIsOurs && !part.providerMetadata)) {
+      const id = String(part.id ?? part.toolCallId ?? "")
+      // OpenCode strips provider metadata when another provider continues the thread, so the
+      // ID is the reliable signal: Claude Code's own tool calls are `toolu_...` (Anthropic's
+      // own hosted tools use `srvtoolu_...` and are left alone).
+      if (hasClaudeMultiuserMeta(part, profileIds) || (messageIsOurs && !part.providerMetadata) || id.startsWith("toolu_")) {
         ourCallIds.add(String(part.id ?? part.toolCallId))
       }
     }
@@ -856,6 +1041,8 @@ export class ClaudeBridgeManager {
   private readonly sessionMaps = new Map<string, Record<string, string>>()
   private readonly sessionSettings = new Map<string, Record<string, StoredSessionSettings>>()
   private readonly sessions = new Map<string, ManagedSession>()
+  /** Foreign compaction checkpoints already handed off by a completed turn, per profile+session. */
+  private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
@@ -1191,8 +1378,26 @@ export class ClaudeBridgeManager {
     return this.getState(sessionID, profile.id)
   }
 
+  /** The foreign checkpoint this request must hand off for (annotated by its context hook). */
+  private checkpointNeedingHandoff(profileId: string, sessionID: string, prompt: LanguageModelV3Prompt): string | undefined {
+    const id = findForeignCheckpointAnnotation(prompt)
+    return id !== undefined && !this.handledCheckpoints.get(this.sessionKey(profileId, sessionID))?.has(id) ? id : undefined
+  }
+
+  /** Recorded only when the handoff turn completed, so a failed or interrupted handoff retries. */
+  private markCheckpointHandled(profileId: string, sessionID: string, checkpointId: string): void {
+    const key = this.sessionKey(profileId, sessionID)
+    let seen = this.handledCheckpoints.get(key)
+    if (!seen) {
+      seen = new Set()
+      this.handledCheckpoints.set(key, seen)
+    }
+    seen.add(checkpointId)
+  }
+
   deleteSession(sessionID: string): void {
     for (const profile of this.profileList) {
+      this.handledCheckpoints.delete(this.sessionKey(profile.id, sessionID))
       this.interruptSession(sessionID, profile.id)
       this.clearStoredClaudeSessionId(profile, sessionID)
       this.storeChrome(profile, sessionID, false)
@@ -1281,7 +1486,7 @@ export class ClaudeBridgeManager {
           // Claude Code keeps the full context in its own resumable session and compacts it
           // itself, so a model call here would only re-read the whole session at full cost.
           // Answer with a plain-text digest that other models can use after a handoff.
-          return localStatusReply(buildCompactionDigest(promptMessages, activeProfile.id, bridge.maxHandoffChars), "compaction_local", compactionMeta)
+          return localStatusReply(buildCompactionSummary(promptMessages as any[], { dropLastUser: true }), "compaction_local", compactionMeta)
         }
 
         // Titles and other one-off generations must not run inside (or interrupt) the
@@ -1305,7 +1510,14 @@ export class ClaudeBridgeManager {
           bridge.interruptSession(sessionID, activeProfile.id)
         }
 
-        const needsHandoff = !ephemeral && hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id)
+        // A foreign compaction checkpoint (annotated in this request's prompt by the context
+        // hook) hides turns the Claude session never saw: hand off for it, once.
+        const handoffCheckpoint = ephemeral
+          ? undefined
+          : bridge.checkpointNeedingHandoff(activeProfile.id, sessionID, promptMessages)
+        const needsHandoff =
+          !ephemeral &&
+          (handoffCheckpoint !== undefined || hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id))
         let resumeSessionId = ephemeral ? null : bridge.getStoredClaudeSessionId(activeProfile.id, sessionID)
 
         if (resumeSessionId && needsHandoff) {
@@ -1536,6 +1748,9 @@ export class ClaudeBridgeManager {
               finished = true
               const msg = pendingResult ?? {}
               translator.finalize("completed")
+              if (handoffCheckpoint !== undefined) {
+                bridge.markCheckpointHandled(activeProfile.id, sessionID, handoffCheckpoint)
+              }
 
               if (!translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
                 const id = `text-result-${++blockCounter}`

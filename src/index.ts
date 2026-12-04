@@ -21,7 +21,13 @@ import {
 } from "./claude-binary.js"
 import {
   ClaudeBridgeManager,
+  CLAUDE_COMPACTION_METADATA_KEY,
+  annotateForeignCheckpoint,
+  buildCompactionSummary,
+  findUnansweredForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
+  hasUnseenForeignAssistantHistory,
+  lastTurnIsOwnReply,
   sanitizeForClaudeModel,
   summarizeTitleFromMessages,
   type ClaudeProfileOption,
@@ -445,6 +451,9 @@ export default Plugin.define({
       await ctx.session.hook("context", (input) => {
         if (bridge.hasProfile(input.model.providerID)) {
           sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
+          // Marks an unanswered foreign compaction checkpoint inside this request's own
+          // prompt, so doStream decides the handoff for exactly this request.
+          annotateForeignCheckpoint(input.messages as any[], input.model.providerID)
           input.system = []
           input.tools = {}
         } else {
@@ -458,6 +467,26 @@ export default Plugin.define({
       }),
     )
 
+    // Claude Code keeps the full context in its own resumable session and compacts it
+    // itself, so answer OpenCode's compaction locally: a summary in OpenCode's required
+    // template (kept for other models), without a model call. It is marked as this profile's
+    // own only when Claude had already seen everything being compacted; otherwise the next
+    // turn treats it as foreign and hands off.
+    hookRegs.push(
+      await ctx.session.hook("compaction", (input) => {
+        const profileId = input.model.providerID
+        if (!bridge.hasProfile(profileId) || input.result) return
+        const messages = input.messages as any[]
+        const seenByClaude =
+          !hasUnseenForeignAssistantHistory(messages as any, profileId) &&
+          !findUnansweredForeignCheckpoint(messages, profileId) &&
+          lastTurnIsOwnReply(messages, profileId)
+        input.result = {
+          summary: buildCompactionSummary(messages),
+          ...(seenByClaude ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId } } } : {}),
+        }
+      }),
+    )
     const getUsage = createClaudeUsageFetcher({
       cwd,
       claudePath: effectiveClaudePath,
