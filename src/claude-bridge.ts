@@ -1283,6 +1283,8 @@ export class ClaudeBridgeManager {
     this.sessionSettings.delete(profileId)
     this.profiles.delete(profileId)
     this.metadataById.delete(profileId)
+    // A profile added later under the same id is another account: no stale quota.
+    this.rateLimits.delete(profileId)
     this.profileList = this.profileList.filter((p) => p.id !== profileId)
   }
 

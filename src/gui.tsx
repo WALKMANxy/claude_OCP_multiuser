@@ -1200,6 +1200,8 @@ export default Plugin.define({
       authSignals.get(profileId)?.[1](undefined)
       loginSignals.get(profileId)?.[1](undefined)
       usageSignals.get(profileId)?.[1](undefined)
+      liveQuotaSignals.get(profileId)?.[1](undefined)
+      liveQuotaRequested.delete(profileId)
       activeLoginToasts.get(profileId)?.dismiss()
       activeLoginToasts.delete(profileId)
       const suffix = `\0${profileId}`
@@ -1456,7 +1458,7 @@ export default Plugin.define({
             .getLiveQuota({ profileId }, buildOpts(directory))
             .then((res: { readonly live: ClaudeLiveQuota | null }) => {
               const [read, set] = getLiveQuotaSignal(profileId)
-              if (res.live && (!read() || res.live.at > read()!.at)) set(res.live)
+              if (res.live && res.live.windows.length > 0 && (!read() || res.live.at > read()!.at)) set(res.live)
             })
             .catch(() => liveQuotaRequested.delete(profileId))
         })
@@ -1857,7 +1859,7 @@ export default Plugin.define({
           (evt) => {
             const profileId = evt?.data?.profileId
             const live = evt?.data?.live
-            if (profileId && live) {
+            if (profileId && live && live.windows.length > 0) {
               const [read, set] = getLiveQuotaSignal(profileId)
               if (!read() || live.at >= read()!.at) set(live)
             }
@@ -3284,7 +3286,9 @@ export default Plugin.define({
       const usage = readUsage()
       // `/usage` data (with the stream's newer numbers overlaid by the server) has every
       // bucket; the stream alone has the session and weekly windows.
-      if (usage && !usage.error && usage.buckets.length > 0 && (!live || usage.fetchedAt >= live.at)) {
+      // A snapshot without windows (an allowed SDK shape) carries no numbers: it never hides /usage.
+      const liveHasData = Boolean(live && live.windows.length > 0)
+      if (usage && !usage.error && usage.buckets.length > 0 && (!liveHasData || usage.fetchedAt >= live!.at)) {
         return {
           percent: Math.max(...usage.buckets.map((b) => b.usedPercent)),
           lines: usage.buckets.map((b) => {
