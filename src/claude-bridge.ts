@@ -363,6 +363,15 @@ export function parseChromeCommand(text: string): ChromeCommand | null {
   return arg === "on" ? "on" : arg === "off" ? "off" : "toggle"
 }
 
+/**
+ * True when the request looks like a Claude Code slash command or skill (`/name args`).
+ * Paths such as `/usr/bin/foo` don't match because the name must be followed by
+ * whitespace or the end of the text.
+ */
+export function isCliSlashCommand(text: string): boolean {
+  return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
+}
+
 /** Text of the final prompt message when it is a user message, otherwise null. */
 function latestUserMessageText(prompt: LanguageModelV3Prompt): string | null {
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -400,6 +409,12 @@ export function buildClaudePrompt(
 
   const latestUserText =
     lastUserIdx >= 0 ? extractCurrentUserPromptText(nonSystem[lastUserIdx].content) : ""
+
+  // Claude Code only triggers its slash commands and skills when the prompt starts with
+  // `/`, so send them raw: no orchestrator prefix and no handoff history.
+  if (isCliSlashCommand(latestUserText)) {
+    return latestUserText.trim()
+  }
 
   if (options.isResuming) {
     return latestUserText || "Continue."

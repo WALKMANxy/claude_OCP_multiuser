@@ -11,6 +11,7 @@ import {
   buildClaudePrompt,
   discoverClaudeProfiles,
   hasUnseenForeignAssistantHistory,
+  isCliSlashCommand,
   mapApprovalModeToCliFlag,
 } from "../src/claude-bridge.js"
 import plugin from "../src/index.js"
@@ -480,6 +481,66 @@ describe("ClaudeBridgeManager", () => {
     expect(built).toContain("[Historical user]: Earlier question")
     expect(built).not.toContain("/chrome")
     expect(built).not.toContain("Claude in Chrome is now on")
+  })
+
+  test("sends CLI slash commands raw for new and resumed sessions", async () => {
+    mkdirSync(join(tempRoot, ".claude1"))
+    const spawnedArgs: string[][] = []
+    const bridge = new ClaudeBridgeManager({
+      homeDir: tempRoot,
+      cwd: tempRoot,
+      spawnFn: ((_cmd: string, args: string[]) => {
+        spawnedArgs.push(args)
+        const proc = makeFakeProc()
+        queueMicrotask(() => {
+          proc.stdout.end(
+            `${JSON.stringify({ type: "result", is_error: false, session_id: "sid-slash", result: "ok" })}
+`,
+          )
+          proc.stderr.end()
+          proc.exitCode = 0
+          proc.emit("close", 0)
+        })
+        return proc
+      }) as any,
+    })
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const promptOf = (args: string[] | undefined) => args?.[args.indexOf("-p") + 1]
+
+    // New session with prior foreign history: still raw, no prefix, no handoff
+    await lm.doGenerate({
+      headers: { "x-opencode-session-id": "ses-slash" },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Earlier" }] },
+        { role: "assistant", content: [{ type: "text", text: "Foreign reply" }] },
+        { role: "user", content: [{ type: "text", text: "  /review src/index.ts " }] },
+      ],
+    } as any)
+    expect(spawnedArgs[0]).not.toContain("--resume")
+    expect(promptOf(spawnedArgs[0])).toBe("/review src/index.ts")
+
+    // Resumed session
+    await lm.doGenerate({
+      headers: { "x-opencode-session-id": "ses-slash" },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "/review src/index.ts" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }], providerOptions: { claude1: { claudeMultiuser: true } } },
+        { role: "user", content: [{ type: "text", text: "/my-plugin:skill do it" }] },
+      ],
+    } as any)
+    expect(spawnedArgs[1]).toContain("--resume")
+    expect(promptOf(spawnedArgs[1])).toBe("/my-plugin:skill do it")
+    bridge.disposeAll()
+  })
+
+  test("only treats leading /name tokens as CLI slash commands", () => {
+    const build = (text: string) =>
+      buildClaudePrompt([{ role: "user", content: [{ type: "text", text }] }] as any, { isResuming: false })
+    expect(build("/compact")).toBe("/compact")
+    expect(build("/usr/bin/foo is broken")).toContain(ORCHESTRATOR_PREFIX)
+    expect(build("please run /review")).toContain(ORCHESTRATOR_PREFIX)
+    expect(isCliSlashCommand("/simplify focus on src")).toBe(true)
+    expect(isCliSlashCommand("/ leading slash")).toBe(false)
   })
 
   test("performs plain-text cross-model handoff when switching back after foreign turns", async () => {
