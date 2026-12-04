@@ -577,14 +577,10 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
       expect(typeof p.models[0].settings.claudeMultiuserBridgeGeneration).toBe("string")
     }
 
-    // AISDK hooks per profile
-    expect(aisdkHooks.filter((h) => h.name === "sdk").map((h) => h.providerID)).toEqual([
-      "claude1",
-      "claude2",
-    ])
+    // AISDK hooks are registered once, unscoped, so dynamically added profiles resolve too
+    expect(aisdkHooks.filter((h) => h.name === "sdk").map((h) => h.providerID)).toEqual([undefined])
     expect(aisdkHooks.filter((h) => h.name === "language").map((h) => h.providerID)).toEqual([
-      "claude1",
-      "claude2",
+      undefined,
     ])
 
     // Session context hook clears system/tools for our profiles only
@@ -613,12 +609,12 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
     expect(Object.keys(otherCtxInput.tools)).toEqual(["bash"])
 
     // Model request & title hooks
-    const reqHook = sessionHooks.find((h) => h.name === "model.request" && h.providerID === "claude1")!
+    const reqHook = sessionHooks.find((h) => h.name === "model.request")!
     const reqInput: any = {
       sessionID: "ses-99",
       kind: "primary",
       agent: "build",
-      model: { variant: "xhigh" },
+      model: { providerID: "claude1", variant: "xhigh" },
       headers: {},
     }
     reqHook.fn(reqInput)
@@ -629,8 +625,9 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
       "x-opencode-variant": "xhigh",
     })
 
-    const titleHook = sessionHooks.find((h) => h.name === "title" && h.providerID === "claude1")!
+    const titleHook = sessionHooks.find((h) => h.name === "title")!
     const titleInput: any = {
+      model: { providerID: "claude1" },
       messages: [{ role: "user", content: [{ type: "text", text: "Fix multi-profile session caching" }] }],
       result: undefined,
     }
