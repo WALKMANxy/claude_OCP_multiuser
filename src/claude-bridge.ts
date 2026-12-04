@@ -310,35 +310,35 @@ function isAnyLocalStatus(msg: any): boolean {
 }
 
 /**
- * ID of the latest compaction checkpoint when another model or profile produced it and this
- * profile has not answered since; otherwise undefined.
+ * ID of the latest compaction checkpoint when another model or profile produced it (it has
+ * no ownership metadata for this profile); otherwise undefined. Whether it was already handed
+ * off is recorded by the bridge (see isCheckpointHandled), never inferred from later replies:
+ * an aborted reply can leave this profile's markers behind without a completed handoff.
  */
-export function findUnansweredForeignCheckpoint(messages: readonly any[], profileId: string): string | undefined {
-  let idx = -1
+export function findForeignCheckpoint(messages: readonly any[], profileId: string): string | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (isCheckpointMessage(messages[i])) {
-      idx = i
-      break
-    }
+    const msg = messages[i]
+    if (!isCheckpointMessage(msg)) continue
+    if (msg?.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]?.profileId === profileId) return undefined
+    return String(msg?.id ?? `checkpoint-${plainMessageText(msg).length}`)
   }
-  if (idx < 0) return undefined
-  const checkpoint = messages[idx]
-  if (checkpoint?.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]?.profileId === profileId) return undefined
-  for (let i = idx + 1; i < messages.length; i++) {
-    if (isAnyLocalStatus(messages[i])) continue
-    if (hasProfileMarker(messages[i], profileId)) return undefined
-  }
-  return String(checkpoint?.id ?? `checkpoint-${plainMessageText(checkpoint).length}`)
+  return undefined
 }
 
 /**
- * Context hook: marks an unanswered foreign checkpoint inside this request's own messages, so
- * doStream decides the handoff for exactly this request. Returns the annotated ID.
+ * Context hook: marks a foreign checkpoint that has not been handed off yet inside this
+ * request's own messages, so doStream decides the handoff for exactly this request.
+ * Returns the annotated ID.
  */
-export function annotateForeignCheckpoint(messages: any[], profileId: string): string | undefined {
-  const id = findUnansweredForeignCheckpoint(messages, profileId)
+export function annotateForeignCheckpoint(
+  messages: any[],
+  profileId: string,
+  isHandled: (checkpointId: string) => boolean = () => false,
+): string | undefined {
+  const id = findForeignCheckpoint(messages, profileId)
   if (!id) return undefined
   const safeId = id.replace(/[^A-Za-z0-9_-]/g, "_")
+  if (isHandled(safeId)) return undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (!isCheckpointMessage(msg)) continue
@@ -348,7 +348,6 @@ export function annotateForeignCheckpoint(messages: any[], profileId: string): s
   }
   return undefined
 }
-
 /** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
 export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): string | undefined {
   for (let i = prompt.length - 1; i >= 0; i--) {
@@ -366,6 +365,8 @@ export function lastTurnIsOwnReply(messages: readonly any[], profileId: string):
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isAnyLocalStatus(msg)) continue
+    // `/chrome` toggles are answered by the plugin itself, never by Claude.
+    if (msg.role === "user" && parseChromeCommand(plainMessageText(msg))) continue
     return msg.role === "assistant" && hasProfileMarker(msg, profileId)
   }
   return false
@@ -489,7 +490,11 @@ const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
 /** Per-session settings that must survive plugin reloads and service restarts. */
 interface StoredSessionSettings {
   chrome?: boolean
+  /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
+  handledCheckpoints?: string[]
 }
+
+const MAX_HANDLED_CHECKPOINTS = 50
 
 function loadSessionSettings(configDir: string): Record<string, StoredSessionSettings> {
   try {
@@ -498,9 +503,14 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
     const out: Record<string, StoredSessionSettings> = {}
     for (const [k, v] of Object.entries(parsed)) {
-      if (v && typeof v === "object" && typeof (v as any).chrome === "boolean") {
-        out[k] = { chrome: (v as any).chrome }
+      if (!v || typeof v !== "object") continue
+      const entry: StoredSessionSettings = {}
+      if (typeof (v as any).chrome === "boolean") entry.chrome = (v as any).chrome
+      const handled = (v as any).handledCheckpoints
+      if (Array.isArray(handled)) {
+        entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
       }
+      if (entry.chrome !== undefined || entry.handledCheckpoints?.length) out[k] = entry
     }
     return out
   } catch {
@@ -744,6 +754,7 @@ export function buildHandoffHistory(
   // A pinned checkpoint is never dropped: kept whole when everything fits, otherwise given
   // at least 60% of the budget (more if the recent lines need less).
   let budget = Math.max(0, options.maxChars - TEXT_ONLY_HANDOFF_HEADER.length)
+  if (pinned !== undefined && budget <= HANDOFF_TRUNCATION_MARKER.length + 2) pinned = undefined
   if (pinned !== undefined) {
     const othersTotal = lines.reduce((sum, l) => sum + l.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - othersTotal)
@@ -806,14 +817,10 @@ export function buildClaudePrompt(
       ? extractCurrentUserPromptText(nonSystem[lastUserIdx].content, options.saveAttachment)
       : ""
 
-  // Claude Code only triggers its slash commands and skills when the prompt starts with
-  // `/`, so send them raw: no orchestrator prefix and no handoff history.
-  if (isCliSlashCommand(latestUserText)) {
-    return latestUserText.trim()
-  }
-
   if (options.isResuming) {
-    return latestUserText || "Continue."
+    // Claude Code only triggers its slash commands and skills when the prompt starts with
+    // `/`, so a resumed session gets them raw.
+    return isCliSlashCommand(latestUserText) ? latestUserText.trim() : latestUserText || "Continue."
   }
 
   const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
@@ -821,6 +828,13 @@ export function buildClaudePrompt(
     maxChars: options.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS,
     profileId: options.profileId,
   })
+
+  // A new session with nothing to hand off can run a slash command raw too. With history to
+  // hand off (a handoff, or a compaction checkpoint), the history must reach the session, so
+  // the command goes along as plain text instead.
+  if (isCliSlashCommand(latestUserText) && lines.length === 0) {
+    return latestUserText.trim()
+  }
 
   const parts = [...prefix]
   if (lines.length > 0) {
@@ -997,11 +1011,21 @@ export function flattenClaudeToolPartsForForeignModel(messages: any[], profileId
     }
     if (changed) {
       const merged = mergeAdjacentTextParts(next)
-      const role =
-        msg.role === "tool" && !merged.some((p: any) => p?.type === "tool-result") ? "assistant" : msg.role
+      if (msg.role === "tool") {
+        // A tool message may only hold tool results: move the rewritten text into its own
+        // assistant message right before any results that stay.
+        const text = merged.filter((p: any) => p?.type !== "tool-result")
+        const results = merged.filter((p: any) => p?.type === "tool-result")
+        if (results.length === 0) {
+          messages[i] = { ...msg, role: "assistant", content: text.length > 0 ? text : [{ type: "text", text: "[Prior assistant step]" }] }
+        } else {
+          messages.splice(i, 1, { role: "assistant", content: text }, { ...msg, content: results })
+          i++
+        }
+        continue
+      }
       messages[i] = {
         ...msg,
-        role,
         content: merged.length > 0 ? merged : [{ type: "text", text: "[Prior assistant step]" }],
       }
     }
@@ -1041,8 +1065,7 @@ export class ClaudeBridgeManager {
   private readonly sessionMaps = new Map<string, Record<string, string>>()
   private readonly sessionSettings = new Map<string, Record<string, StoredSessionSettings>>()
   private readonly sessions = new Map<string, ManagedSession>()
-  /** Foreign compaction checkpoints already handed off by a completed turn, per profile+session. */
-  private readonly handledCheckpoints = new Map<string, Set<string>>()
+
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
@@ -1266,8 +1289,31 @@ export class ClaudeBridgeManager {
       this.sessionSettings.set(profile.id, settings)
     }
     if (Boolean(settings[sessionID]?.chrome) === enabled) return
-    if (enabled) settings[sessionID] = { ...settings[sessionID], chrome: true }
-    else delete settings[sessionID]
+    const entry: StoredSessionSettings = { ...settings[sessionID] }
+    if (enabled) entry.chrome = true
+    else delete entry.chrome
+    if (entry.chrome === undefined && !entry.handledCheckpoints?.length) delete settings[sessionID]
+    else settings[sessionID] = entry
+    saveSessionSettings(profile.configDir, settings)
+  }
+
+  /** True when a completed turn already handed off for this foreign checkpoint. */
+  isCheckpointHandled(profileId: string, sessionID: string, checkpointId: string): boolean {
+    return Boolean(this.sessionSettings.get(profileId)?.[sessionID]?.handledCheckpoints?.includes(checkpointId))
+  }
+
+  /** Recorded (and persisted) only when the handoff turn completed, so a failed handoff retries. */
+  private markCheckpointHandled(profile: ClaudeProfileInfo, sessionID: string, checkpointId: string): void {
+    let settings = this.sessionSettings.get(profile.id)
+    if (!settings) {
+      settings = {}
+      this.sessionSettings.set(profile.id, settings)
+    }
+    const entry: StoredSessionSettings = { ...settings[sessionID] }
+    const handled = (entry.handledCheckpoints ?? []).filter((id) => id !== checkpointId)
+    handled.push(checkpointId)
+    entry.handledCheckpoints = handled.slice(-MAX_HANDLED_CHECKPOINTS)
+    settings[sessionID] = entry
     saveSessionSettings(profile.configDir, settings)
   }
 
@@ -1381,26 +1427,19 @@ export class ClaudeBridgeManager {
   /** The foreign checkpoint this request must hand off for (annotated by its context hook). */
   private checkpointNeedingHandoff(profileId: string, sessionID: string, prompt: LanguageModelV3Prompt): string | undefined {
     const id = findForeignCheckpointAnnotation(prompt)
-    return id !== undefined && !this.handledCheckpoints.get(this.sessionKey(profileId, sessionID))?.has(id) ? id : undefined
-  }
-
-  /** Recorded only when the handoff turn completed, so a failed or interrupted handoff retries. */
-  private markCheckpointHandled(profileId: string, sessionID: string, checkpointId: string): void {
-    const key = this.sessionKey(profileId, sessionID)
-    let seen = this.handledCheckpoints.get(key)
-    if (!seen) {
-      seen = new Set()
-      this.handledCheckpoints.set(key, seen)
-    }
-    seen.add(checkpointId)
+    return id !== undefined && !this.isCheckpointHandled(profileId, sessionID, id) ? id : undefined
   }
 
   deleteSession(sessionID: string): void {
     for (const profile of this.profileList) {
-      this.handledCheckpoints.delete(this.sessionKey(profile.id, sessionID))
       this.interruptSession(sessionID, profile.id)
       this.clearStoredClaudeSessionId(profile, sessionID)
       this.storeChrome(profile, sessionID, false)
+      const settings = this.sessionSettings.get(profile.id)
+      if (settings?.[sessionID]) {
+        delete settings[sessionID]
+        saveSessionSettings(profile.configDir, settings)
+      }
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
     }
   }
@@ -1708,11 +1747,14 @@ export class ClaudeBridgeManager {
                 }
 
                 if (msg?.type !== "result") {
-                  if (pendingResult && resultGraceTimer) {
+                  if (pendingResult) {
                     // More output after a result (e.g. the main agent re-running after a
                     // background subagent finished): keep streaming until the process exits.
-                    clearTimeout(resultGraceTimer)
+                    // That earlier result no longer describes how the turn ends; only a later
+                    // result (or a clean exit) does.
+                    if (resultGraceTimer) clearTimeout(resultGraceTimer)
                     resultGraceTimer = undefined
+                    pendingResult = null
                   }
                   translator.handle(msg)
                   return
@@ -1749,7 +1791,7 @@ export class ClaudeBridgeManager {
               const msg = pendingResult ?? {}
               translator.finalize("completed")
               if (handoffCheckpoint !== undefined) {
-                bridge.markCheckpointHandled(activeProfile.id, sessionID, handoffCheckpoint)
+                bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
               }
 
               if (!translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {

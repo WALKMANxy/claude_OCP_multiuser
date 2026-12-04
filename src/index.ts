@@ -24,7 +24,7 @@ import {
   CLAUDE_COMPACTION_METADATA_KEY,
   annotateForeignCheckpoint,
   buildCompactionSummary,
-  findUnansweredForeignCheckpoint,
+  findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   hasUnseenForeignAssistantHistory,
   lastTurnIsOwnReply,
@@ -453,7 +453,10 @@ export default Plugin.define({
           sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
           // Marks an unanswered foreign compaction checkpoint inside this request's own
           // prompt, so doStream decides the handoff for exactly this request.
-          annotateForeignCheckpoint(input.messages as any[], input.model.providerID)
+          const profileId = input.model.providerID
+          annotateForeignCheckpoint(input.messages as any[], profileId, (checkpointId) =>
+            bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
+          )
           input.system = []
           input.tools = {}
         } else {
@@ -477,9 +480,11 @@ export default Plugin.define({
         const profileId = input.model.providerID
         if (!bridge.hasProfile(profileId) || input.result) return
         const messages = input.messages as any[]
+        const foreignCheckpoint = findForeignCheckpoint(messages, profileId)
         const seenByClaude =
           !hasUnseenForeignAssistantHistory(messages as any, profileId) &&
-          !findUnansweredForeignCheckpoint(messages, profileId) &&
+          (!foreignCheckpoint ||
+            bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_"))) &&
           lastTurnIsOwnReply(messages, profileId)
         input.result = {
           summary: buildCompactionSummary(messages),

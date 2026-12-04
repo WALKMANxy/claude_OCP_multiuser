@@ -8,7 +8,7 @@ import {
   COMPACTION_NOTE,
   annotateForeignCheckpoint,
   buildHandoffHistory,
-  findUnansweredForeignCheckpoint,
+  findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   lastTurnIsOwnReply,
   ClaudeBridgeManager,
@@ -286,18 +286,31 @@ const own = (text: string) => ({
 const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 
 describe("compaction checkpoints", () => {
-  test("a foreign or unanswered checkpoint is reported; own or answered ones are not", () => {
-    expect(findUnansweredForeignCheckpoint([checkpoint("cp1"), userMsg("next")], "claude1")).toBe("cp1")
-    expect(findUnansweredForeignCheckpoint([checkpoint("cp1", "claude2"), userMsg("next")], "claude1")).toBe("cp1")
-    expect(findUnansweredForeignCheckpoint([checkpoint("cp1", "claude1"), userMsg("next")], "claude1")).toBeUndefined()
-    expect(findUnansweredForeignCheckpoint([checkpoint("cp1"), userMsg("a"), own("x"), userMsg("b")], "claude1")).toBeUndefined()
+  test("a foreign checkpoint is reported whatever follows it; own checkpoints and pasted text are not", () => {
+    expect(findForeignCheckpoint([checkpoint("cp1"), userMsg("next")], "claude1")).toBe("cp1")
+    expect(findForeignCheckpoint([checkpoint("cp1", "claude2"), userMsg("next")], "claude1")).toBe("cp1")
+    expect(findForeignCheckpoint([checkpoint("cp1", "claude1"), userMsg("next")], "claude1")).toBeUndefined()
+    // A later reply marked by this profile is NOT proof of a handoff (it may be an aborted one).
+    expect(findForeignCheckpoint([checkpoint("cp1"), userMsg("a"), own("partial"), userMsg("b")], "claude1")).toBe("cp1")
     const pasted = { role: "user", content: [{ type: "text", text: "<conversation-checkpoint><summary>x</conversation-checkpoint>" }] }
-    expect(findUnansweredForeignCheckpoint([pasted, userMsg("b")], "claude1")).toBeUndefined()
+    expect(findForeignCheckpoint([pasted, userMsg("b")], "claude1")).toBeUndefined()
   })
 
+  test("only the bridge's record of a completed handoff stops the annotation", () => {
+    const handled = new Set<string>()
+    const annotateWith = () => {
+      const messages: any[] = [checkpoint("cp1"), userMsg("a"), own("aborted partial reply"), userMsg("b")]
+      return annotateForeignCheckpoint(messages, "claude1", (id) => handled.has(id))
+    }
+    expect(annotateWith()).toBe("cp1")
+    handled.add("cp1")
+    expect(annotateWith()).toBeUndefined()
+  })
   test("compaction counts as seen only when this profile answered last", () => {
     expect(lastTurnIsOwnReply([userMsg("a"), own("x")], "claude1")).toBe(true)
     expect(lastTurnIsOwnReply([userMsg("a"), own("x"), userMsg("b")], "claude1")).toBe(false)
+    // `/chrome` toggles are answered by the plugin, not Claude: they don't count.
+    expect(lastTurnIsOwnReply([userMsg("a"), own("x"), userMsg("/chrome on")], "claude1")).toBe(true)
   })
 
   test("an annotated foreign checkpoint forces a handoff, recorded only after a completed turn", async () => {
@@ -360,5 +373,43 @@ describe("compaction checkpoints", () => {
     flattenClaudeToolPartsForForeignModel(messages, new Set(["claude1"]))
     expect(messages[0].content.every((p: any) => p.type === "text")).toBe(true)
     expect(messages[1].content.map((p: any) => p.type)).toEqual(["tool-call", "tool-result"])
+  })
+})
+
+describe("B0 review fixes", () => {
+  test("a superseded success result does not hide a failing re-run", async () => {
+    const { bridge } = makeBridge((proc) => {
+      line(proc, { type: "system", subtype: "init", session_id: "cs-x" })
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "first" })
+      line(proc, { type: "system", subtype: "init", session_id: "cs-x" })
+      exit(proc, 2)
+    })
+    const parts = await readAll(
+      (await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({ headers: { "x-opencode-session-id": "s-stale" }, prompt: [userMsg("go")] } as any)).stream,
+    )
+    expect(parts.some((p) => p.type === "error")).toBe(true)
+    expect(parts.some((p) => p.type === "finish")).toBe(false)
+  })
+
+  test("a mixed tool message is split: rewritten text in an assistant message, other results stay", () => {
+    const messages: any[] = [
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", id: "toolu_01A", name: "Bash", result: { type: "text", value: "ok" }, providerExecuted: true },
+          { type: "tool-result", id: "call_other", name: "read", result: { type: "text", value: "x" } },
+        ],
+      },
+    ]
+    // The matching call is in an earlier assistant message.
+    messages.unshift({ role: "assistant", content: [{ type: "tool-call", id: "toolu_01A", name: "Bash", input: {}, providerExecuted: true }] })
+    flattenClaudeToolPartsForForeignModel(messages, new Set(["claude1"]))
+    expect(messages.map((m) => m.role)).toEqual(["assistant", "assistant", "tool"])
+    expect(messages[1].content[0].text).toContain("[Bash result] ok")
+    expect(messages[2].content.map((p: any) => p.id)).toEqual(["call_other"])
+  })
+
+  test("a handoff with no budget emits no checkpoint fragment", () => {
+    expect(buildHandoffHistory([checkpoint("cp1"), userMsg("a")] as any, { maxChars: 0 })).toEqual([])
   })
 })

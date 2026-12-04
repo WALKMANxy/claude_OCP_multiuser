@@ -508,7 +508,8 @@ describe("ClaudeBridgeManager", () => {
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const promptOf = (args: string[] | undefined) => args?.[args.indexOf("-p") + 1]
 
-    // New session with prior foreign history: still raw, no prefix, no handoff
+    // New session with prior foreign history: the history must reach Claude, so the command
+    // goes along as plain text after the handoff (raw would silently drop the history).
     await lm.doGenerate({
       headers: { "x-opencode-session-id": "ses-slash" },
       prompt: [
@@ -518,7 +519,15 @@ describe("ClaudeBridgeManager", () => {
       ],
     } as any)
     expect(spawnedArgs[0]).not.toContain("--resume")
-    expect(promptOf(spawnedArgs[0])).toBe("/review src/index.ts")
+    expect(promptOf(spawnedArgs[0])).toContain("[Historical assistant]: Foreign reply")
+    expect(promptOf(spawnedArgs[0])).toContain("User request:\n/review src/index.ts")
+
+    // New session with nothing to hand off: raw
+    await lm.doGenerate({
+      headers: { "x-opencode-session-id": "ses-slash-fresh" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "/review src/index.ts" }] }],
+    } as any)
+    expect(promptOf(spawnedArgs[spawnedArgs.length - 1])).toBe("/review src/index.ts")
 
     // Resumed session
     await lm.doGenerate({
@@ -529,8 +538,8 @@ describe("ClaudeBridgeManager", () => {
         { role: "user", content: [{ type: "text", text: "/my-plugin:skill do it" }] },
       ],
     } as any)
-    expect(spawnedArgs[1]).toContain("--resume")
-    expect(promptOf(spawnedArgs[1])).toBe("/my-plugin:skill do it")
+    expect(spawnedArgs[2]).toContain("--resume")
+    expect(promptOf(spawnedArgs[2])).toBe("/my-plugin:skill do it")
     bridge.disposeAll()
   })
 
