@@ -127,7 +127,7 @@ describe("translator", () => {
 describe("Code Mode turns", () => {
   test("a relayed call ends the step as an OpenCode tool call; the next step returns the result to the same turn", async () => {
     const { bridge, procs, spawns } = makeBridge()
-    bridge.updateToolSnapshot("s1", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s1", TOOLS)
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
 
     const step1 = await lm.doStream({ headers: { "x-opencode-session-id": "s1" }, prompt: [user("go")] } as any)
@@ -181,7 +181,7 @@ describe("Code Mode turns", () => {
 
   test("a new message while a relayed call waits cancels it and starts a new turn", async () => {
     const { bridge, procs, spawns } = makeBridge()
-    bridge.updateToolSnapshot("s2", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s2", TOOLS)
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const reading1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s2" }, prompt: [user("go")] } as any)).stream)
     await tick()
@@ -201,7 +201,7 @@ describe("Code Mode turns", () => {
 
   test("Code Mode off, and throwaway runs, get no relay", async () => {
     const { bridge, procs, spawns } = makeBridge()
-    bridge.updateToolSnapshot("s3", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s3", TOOLS)
     bridge.setCodeMode("s3", "claude1", false)
     expect(bridge.getState("s3", "claude1")).toMatchObject({ codeModeEnabled: false, relayedToolCount: 0 })
     expect(bridge.isCodeModeEnabled("claude1", "s3")).toBe(false)
@@ -212,7 +212,7 @@ describe("Code Mode turns", () => {
     await r1
     expect(spawns[0]).not.toContain("--mcp-config")
 
-    bridge.updateToolSnapshot("s4", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s4", TOOLS)
     expect(bridge.getState("s4", "claude1")).toMatchObject({ codeModeEnabled: true, relayedToolCount: 2 })
     const r2 = readAll(
       (await lm.doStream({ headers: { "x-opencode-session-id": "s4", "x-opencode-request-kind": "title" }, prompt: [user("go")] } as any)).stream,
@@ -255,7 +255,7 @@ describe("Code Mode review fixes", () => {
     expect(extractSteerAfterResults(resultPrompt("a") as any, new Set(["a"]))).toBeUndefined()
 
     const { bridge, procs } = makeBridge()
-    bridge.updateToolSnapshot("s6", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s6", TOOLS)
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s6" }, prompt: [user("go")] } as any)).stream)
     await tick()
@@ -274,7 +274,7 @@ describe("Code Mode review fixes", () => {
 
   test("at OpenCode's step limit, relayed calls fail at once", async () => {
     const { bridge, procs } = makeBridge()
-    bridge.updateToolSnapshot("s7", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s7", TOOLS)
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const r1 = readAll(
       (await lm.doStream({ headers: { "x-opencode-session-id": "s7" }, prompt: [user("go")], toolChoice: { type: "none" } } as any)).stream,
@@ -291,7 +291,7 @@ describe("Code Mode review fixes", () => {
 
   test("a turn still waiting when OpenCode's run ends is stopped", async () => {
     const { bridge, procs } = makeBridge()
-    bridge.updateToolSnapshot("s8", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s8", TOOLS)
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s8" }, prompt: [user("go")] } as any)).stream)
     await tick()
@@ -319,7 +319,7 @@ describe("Code Mode review fixes", () => {
 
   test("a reload while the relay starts spawns nothing", async () => {
     const { bridge, spawns } = makeBridge()
-    bridge.updateToolSnapshot("s9", TOOLS)
+    bridge.updateToolSnapshot("claude1", "s9", TOOLS)
     const relay = (bridge as any).relay
     const start = relay.start.bind(relay)
     relay.start = async () => {
@@ -331,5 +331,88 @@ describe("Code Mode review fixes", () => {
     expect(spawns).toHaveLength(0)
     expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "plugin_disposed" } })
     await relay.stop()
+  })
+})
+
+describe("Code Mode second review fixes", () => {
+  const call = (bridge: any, sid: string, signal = new AbortController().signal, args: unknown = {}) =>
+    bridge.handleRelayCall(`claude1|${sid}`, "subagent", args, signal)
+  const withResult = (callId: string, extra: any[] = []) => [
+    user("go"),
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: callId, toolName: "subagent", input: {}, providerOptions: { claude1: { claudeMultiuser: true } } }],
+    },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: callId, toolName: "subagent", output: { type: "text", value: "res" } }] },
+    ...extra,
+  ]
+
+  test("if Claude already finished, a message sent meanwhile starts a new resumed turn", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "t1", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t1" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "init", session_id: "cs-t1" })
+    const relayed = call(bridge, "t1")
+    const toolCall = (await r1).find((p) => p.type === "tool-call")
+    exit(procs[0])
+    expect((await relayed).isError).toBe(true)
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t1" }, prompt: withResult(toolCall.toolCallId, [user("and the tests?")]) } as any)).stream)
+    await tick()
+    expect(spawns).toHaveLength(2)
+    expect(spawns[1]).toContain("--resume")
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("and the tests?")
+    exit(procs[1])
+    await r2
+    bridge.disposeAll()
+  })
+
+  test("a thread deleted while the relay starts spawns nothing", async () => {
+    const { bridge, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "t2", TOOLS)
+    const relay = (bridge as any).relay
+    const start = relay.start.bind(relay)
+    relay.start = async () => {
+      bridge.deleteSession("t2")
+      await start()
+    }
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const parts = await readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t2" }, prompt: [user("go")] } as any)).stream)
+    expect(spawns).toHaveLength(0)
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "session_closed" } })
+    bridge.disposeAll()
+  })
+
+  test("a retry of a cancelled call reuses the running OpenCode call", async () => {
+    const { bridge, procs } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "t3", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t3" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const ac = new AbortController()
+    const first = call(bridge, "t3", ac.signal, { prompt: "x" })
+    const emitted = (await r1).find((p) => p.type === "tool-call")
+    ac.abort()
+    expect((await first).isError).toBe(true)
+    const retry = call(bridge, "t3", new AbortController().signal, { prompt: "x" })
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t3" }, prompt: withResult(emitted.toolCallId) } as any)).stream)
+    expect(await retry).toEqual({ content: [{ type: "text", text: "res" }], isError: false })
+    exit(procs[0])
+    const parts2 = await r2
+    expect(parts2.some((p) => p.type === "tool-call")).toBe(false)
+    bridge.disposeAll()
+  })
+
+  test("each profile has its own relayed tool set for a thread", () => {
+    const { bridge } = makeBridge()
+    mkdirSync(join(root, ".claude2"))
+    const two = new ClaudeBridgeManager({ homeDir: root, cwd: root, platform: "linux", execFileFn: (() => {}) as any })
+    two.updateToolSnapshot("claude1", "t4", TOOLS)
+    two.updateToolSnapshot("claude2", "t4", { subagent: TOOLS.subagent })
+    expect(two.getState("t4", "claude1").relayedToolCount).toBe(2)
+    expect(two.getState("t4", "claude2").relayedToolCount).toBe(1)
+    bridge.disposeAll()
+    two.disposeAll()
   })
 })

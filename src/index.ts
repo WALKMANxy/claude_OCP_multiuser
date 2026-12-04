@@ -465,7 +465,7 @@ export default Plugin.define({
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
-          bridge.updateToolSnapshot(input.sessionID, input.tools as any)
+          bridge.updateToolSnapshot(profileId, input.sessionID, input.tools as any)
           input.tools = bridge.isCodeModeEnabled(profileId, input.sessionID)
             ? Object.fromEntries(Object.entries(input.tools).filter(([name]) => isRelayedTool(name)))
             : {}
