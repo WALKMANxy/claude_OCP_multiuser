@@ -117,7 +117,8 @@ All profile management commands work from any OpenCode session (including Codex 
 ### 3. Inline Sign-In & Composer Pill
 - Whenever a multiuser Claude profile is selected, the Composer Pill (`order: 1000`) shows the active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`) and switches to a warning tone (`Sign in required`) if credentials are missing or expired.
 - Opening the Claude Controls popover reveals an inline auth card with Sign in, clickable Open link and Copy buttons, a paste-code input when Claude prompts for an authorization code, Cancel, or a copyable terminal command (`claude-multiuser login <id>`) when running in a non-TTY headless environment.
-- Below the auth status bar, the popover provides the 2x2 Approval mode selector, a Claude in Chrome Off/On toggle, live Quota & resets card (color-coded bars + `24h`/`7d` activity footer, cached 60s per profile), and Reset session.
+- Below the auth status bar, the popover provides the 2x2 Approval mode selector, a Tools toggle (Pure Claude / Code Mode), a Claude in Chrome Off/On toggle, a live Quota & resets card (percent used per limit, yellow from 75% and red from 90%, plus a `24h`/`7d` activity footer), and Reset session.
+- The pill's icon is a circle that fills with your most-used limit (yellow from 75%, red from 90%); from 75% the percent also shows in the pill, e.g. `82% · Auto`. It updates from each turn's own rate-limit report, without running `/usage`.
 - New sessions start in `Auto` (Claude Code `bypassPermissions`); the profile's own `settings.json` deny rules still apply. `Plan` is used automatically for OpenCode's plan agent unless you pick a mode explicitly. `Ask` maps to Claude Code's `manual` mode: since `claude -p` has nobody to approve requests, tool calls that need approval are refused, so treat it as read-only.
 
 > Tip: Set Background activity alignment -> Right in OpenCode Desktop Settings to align the pill on the right edge above the composer.
@@ -139,16 +140,27 @@ Every turn runs a fresh `claude -p` process, so interactive CLI toggles don't pe
 - **Claude in Chrome**: turn it on with the popover toggle, `/claude-chrome`, or by sending `/chrome on`, `/chrome off` or `/chrome` (toggle) as a chat message. Chat commands are answered locally without calling Claude and are left out of handoff history. While on, each turn passes `--chrome`; while off nothing is passed, so your own Claude settings apply. The setting survives `/claude-reset`, plugin reloads and service restarts (stored per session in `<configDir>/opencode-session-settings.json`). Turn it on at the start of a thread: switching it mid-thread changes Claude's tool set, which costs one partial prompt-cache rebuild. The Claude in Chrome extension must be installed and connected.
 - **Other slash commands**: a message that starts with `/name` (for example `/review src` or a custom skill like `/my-plugin:skill`) is sent to `claude -p` as-is, without the orchestrator prefix or handoff history, so Claude Code's own commands and skills run. Interactive-only CLI commands don't work in `-p` mode. Commands that OpenCode itself handles (like `/claude-reset`) never reach Claude.
 
+### Code Mode: OpenCode's Tools for Claude
+
+On by default per session (popover: Tools -> Code Mode / Pure Claude). Claude gets OpenCode's own tools next to Claude Code's, as `mcp__oc__<tool>`:
+
+- **`subagent`**: runs a real OpenCode subagent: it appears in OpenCode's subagent list, can use any model (`model: "<provider>/<modelID>"`), and its result returns to the same Claude turn.
+- **`question`**: asks you through OpenCode's question prompt (Claude Code's own `AskUserQuestion` can't reach you under `claude -p`, so it is turned off while `question` is relayed).
+- **`execute`** (OpenCode Code Mode) and any other OpenCode tool that Claude Code doesn't already have. OpenCode's file, shell, search and web tools are not relayed, since Claude Code has its own.
+
+How it works: a loopback-only MCP server in the plugin (per-session token, given to Claude Code with `--mcp-config` from an owner-only file under the temp folder). When Claude calls one of these tools, the plugin ends the current OpenCode step with a regular tool call; OpenCode runs it (its own permissions apply) and calls the model again with the result, which goes back to the waiting `claude -p` process, and the same turn continues. A new message while a tool runs cancels it and starts a new turn. Tool calls wait up to six hours (`MCP_TOOL_TIMEOUT`, unless you set it). The relayed tool set is kept stable per session for prompt caching; switching Code Mode mid-thread changes Claude's tools, which costs one partial cache rebuild.
+
 ### Tool Calls, Subagents and Model Switching
 
 - **Tool cards**: Claude Code's own tool calls (`Bash`, `Read`, `Edit`, `Agent`, MCP tools, ...) appear in OpenCode as completed tool cards with their input and result. They are marked provider-executed, so OpenCode never runs them itself.
-- **Subagent progress**: while a Claude subagent or background task runs, short progress lines appear in the reasoning area (`▸ Subagent general-purpose started…`, `[general-purpose] Bash: npm test`, `✓ Subagent … completed`). Claude's subagents run inside the CLI, so they don't appear in OpenCode's own subagent list.
+- **Subagent progress**: while a Claude Code subagent or background task runs, short progress lines appear in the reasoning area (`▸ Subagent general-purpose started…`, `[general-purpose] Bash: npm test`, `✓ Subagent … completed`). Claude Code's own subagents run inside the CLI, so they don't appear in OpenCode's subagent list; in Code Mode, `mcp__oc__subagent` runs real OpenCode subagents instead.
 - **Switching models mid-thread**: when another model continues a thread that a Claude profile worked in, Claude's tool calls and results are rewritten as plain text for that model. Switching back to a Claude profile starts a new Claude session with a plain-text handoff of the history.
 
 ### Troubleshooting
 
 - **Plugin reloads**: OpenCode reloads a `file://` plugin when its files change. A turn running at that moment stops with a short note ("Interrupted: the Claude multiuser plugin was reloaded…"); the Claude session is kept, so just send a message to continue.
 - **Stream debug log**: set `CLAUDE_MULTIUSER_DEBUG_STREAM=1` for the OpenCode service to write each turn's spawn arguments, raw `stream-json` lines and exit code to `<temp>/claude-multiuser-debug/<session>.jsonl` (thinking signatures dropped, long strings capped, no environment variables).
+
 ### Turns, Context and Quota
 
 - **Session resumption**: each OpenCode thread maps to one Claude Code session per profile (`<configDir>/opencode-sessions.json`), resumed with `--resume` on every turn so the prompt cache keeps hitting. The map survives plugin reloads and service restarts; `/claude-reset` or a cross-model handoff starts a new session.

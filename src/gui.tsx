@@ -104,6 +104,11 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
 
+const CODE_MODE_OPTIONS: ReadonlyArray<{ readonly enabled: boolean; readonly label: string }> = [
+  { enabled: false, label: "Pure Claude" },
+  { enabled: true, label: "Code Mode" },
+]
+
 const CHROME_OPTIONS: ReadonlyArray<{ readonly enabled: boolean; readonly label: string }> = [
   { enabled: false, label: "Off" },
   { enabled: true, label: "On" },
@@ -991,6 +996,14 @@ interface ClaudeMultiuserRpcClient {
       readonly sessionID: string
       readonly profileId: string
       readonly mode: ClaudeApprovalMode
+    },
+    options?: RpcCallOptions,
+  ): Promise<ClaudeSessionState>
+  setCodeMode(
+    input: {
+      readonly sessionID: string
+      readonly profileId: string
+      readonly enabled: boolean
     },
     options?: RpcCallOptions,
   ): Promise<ClaudeSessionState>
@@ -2846,6 +2859,7 @@ export default Plugin.define({
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<ClaudeApprovalMode | null>(null)
       const [chromeSaving, setChromeSaving] = createSignal<boolean | null>(null)
+      const [codeModeSaving, setCodeModeSaving] = createSignal<boolean | null>(null)
       const [resetting, setResetting] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
       const [now, setNow] = createSignal(Date.now())
@@ -2981,6 +2995,27 @@ export default Plugin.define({
       }
 
       const chromeEnabled = (): boolean => state()?.chrome ?? false
+      const codeModeEnabled = (): boolean => state()?.codeModeEnabled ?? true
+      const relayedToolCount = (): number => state()?.relayedToolCount ?? 0
+
+      const selectCodeMode = async (enabled: boolean) => {
+        const pid = profileId()
+        if (!pid || codeModeSaving() !== null || codeModeEnabled() === enabled) return
+        const sid = sessionID()
+        const dir = directory()
+        setActionError(null)
+        setCodeModeSaving(enabled)
+        const key = stateKey(sid, pid)
+        const gen = nextGen(key)
+        try {
+          const next = await getRpc().setCodeMode({ sessionID: sid, profileId: pid, enabled }, buildOpts(dir))
+          updateSessionState(sid, pid, next, gen)
+        } catch (err) {
+          setActionError(fmtErr(err))
+        } finally {
+          setCodeModeSaving(null)
+        }
+      }
 
       const selectChrome = async (enabled: boolean) => {
         const pid = profileId()
@@ -3041,6 +3076,8 @@ export default Plugin.define({
 
       const modeHeadingId = `${uid}-mode`
       const modeHintId = `${uid}-mode-hint`
+      const codeModeHeadingId = `${uid}-codemode`
+      const codeModeHintId = `${uid}-codemode-hint`
       const chromeHeadingId = `${uid}-chrome`
       const chromeHintId = `${uid}-chrome-hint`
 
@@ -3123,6 +3160,45 @@ export default Plugin.define({
             </p>
           </div>
 
+          <div class="clm-sec">
+            <div class="clm-sec-head">
+              <span id={codeModeHeadingId} class="clm-sec-title">
+                Tools
+              </span>
+            </div>
+            <div role="group" aria-labelledby={codeModeHeadingId} class="clm-mode-grid">
+              <For each={CODE_MODE_OPTIONS}>
+                {(opt) => {
+                  const selected = () => codeModeEnabled() === opt.enabled
+                  const saving = () => codeModeSaving() === opt.enabled
+                  return (
+                    <button
+                      type="button"
+                      class="clm-seg-btn"
+                      aria-pressed={selected()}
+                      aria-describedby={codeModeHintId}
+                      disabled={codeModeSaving() !== null}
+                      onClick={() => void selectCodeMode(opt.enabled)}
+                    >
+                      <span>{opt.enabled && relayedToolCount() > 0 ? `${opt.label} (${relayedToolCount()})` : opt.label}</span>
+                      <Show when={!saving()} fallback={<ctx.ui.Loader size="small" />}>
+                        <Show when={selected()}>
+                          <span class="clm-check-icon" aria-hidden="true">
+                            <ctx.ui.Icon name="check-small" size="small" />
+                          </span>
+                        </Show>
+                      </Show>
+                    </button>
+                  )
+                }}
+              </For>
+            </div>
+            <p id={codeModeHintId} class="clm-hint">
+              {codeModeEnabled()
+                ? "Claude also gets OpenCode's tools: real OpenCode subagents on any model, questions to you, and Code Mode. Switching mid-thread costs one partial cache rebuild."
+                : "Claude uses only Claude Code's own tools. Switching mid-thread costs one partial cache rebuild."}
+            </p>
+          </div>
           <div class="clm-sec">
             <div class="clm-sec-head">
               <span id={chromeHeadingId} class="clm-sec-title">

@@ -160,6 +160,10 @@ export interface ClaudeSessionState {
   readonly mode: ClaudeApprovalMode
   /** Claude in Chrome (`claude --chrome`) enabled for this session. */
   readonly chrome: boolean
+  /** Code Mode: OpenCode's tools relayed to Claude over MCP (on by default). */
+  readonly codeModeEnabled: boolean
+  /** How many OpenCode tools Claude gets in Code Mode (0 when off or not known yet). */
+  readonly relayedToolCount: number
   readonly busy: boolean
   readonly connected: boolean
   readonly claudeSessionId: string | null
@@ -319,6 +323,8 @@ const sessionStateSchema = {
     profileName: { type: "string" },
     mode: approvalModeSchema,
     chrome: { type: "boolean" },
+    codeModeEnabled: { type: "boolean" },
+    relayedToolCount: { type: "number" },
     busy: { type: "boolean" },
     connected: { type: "boolean" },
     claudeSessionId: nullableStringSchema,
@@ -331,6 +337,8 @@ const sessionStateSchema = {
     "profileName",
     "mode",
     "chrome",
+    "codeModeEnabled",
+    "relayedToolCount",
     "busy",
     "connected",
     "claudeSessionId",
@@ -423,6 +431,19 @@ export const ClaudeMultiuserRpc = Rpc.define({
       output: sessionStateSchema,
     },
     setChrome: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          profileId: { type: "string" },
+          enabled: { type: "boolean" },
+        },
+        required: ["sessionID", "profileId", "enabled"],
+        additionalProperties: false,
+      } as const,
+      output: sessionStateSchema,
+    },
+    setCodeMode: {
       input: {
         type: "object",
         properties: {

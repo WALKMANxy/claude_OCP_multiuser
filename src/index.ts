@@ -1,4 +1,5 @@
 import * as childProcess from "node:child_process"
+import { isRelayedTool } from "./code-mode.js"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
 import { basename, dirname } from "node:path"
@@ -462,7 +463,12 @@ export default Plugin.define({
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )
           input.system = []
-          input.tools = {}
+          // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
+          // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
+          bridge.updateToolSnapshot(input.sessionID, input.tools as any)
+          input.tools = bridge.isCodeModeEnabled(profileId, input.sessionID)
+            ? Object.fromEntries(Object.entries(input.tools).filter(([name]) => isRelayedTool(name)))
+            : {}
         } else {
           // Another model continues a thread that Claude profiles worked in: turn Claude
           // Code's provider-executed tool parts into text that provider can replay.
@@ -815,6 +821,11 @@ export default Plugin.define({
           enabled: boolean
         }
         return bridge.setChrome(sessionID, profileId, enabled)
+      },
+
+      setCodeMode: async (input) => {
+        const { sessionID, profileId, enabled } = input as { sessionID: string; profileId: string; enabled: boolean }
+        return bridge.setCodeMode(sessionID, profileId, Boolean(enabled))
       },
 
       resetSession: async (input) => {

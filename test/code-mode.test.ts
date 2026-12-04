@@ -1,0 +1,234 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { PassThrough } from "node:stream"
+import { ClaudeBridgeManager, buildClaudePrompt } from "../src/claude-bridge.js"
+import { buildRelayToolSnapshot, extractToolResultsFromPrompt, isRelayedTool } from "../src/code-mode.js"
+import { ClaudeStreamTranslator } from "../src/stream-translator.js"
+
+function makeFakeProc() {
+  const proc = new EventEmitter() as any
+  proc.pid = 4242
+  proc.exitCode = null
+  proc.signalCode = null
+  proc.stdout = new PassThrough()
+  proc.stderr = new PassThrough()
+  proc.kill = () => {
+    proc.signalCode = "SIGTERM"
+    return true
+  }
+  return proc
+}
+
+const line = (proc: any, obj: unknown) => proc.stdout.write(`${JSON.stringify(obj)}\n`)
+const exit = (proc: any, code = 0) => {
+  proc.stdout.end()
+  proc.stderr.end()
+  proc.exitCode = code
+  proc.emit("close", code)
+}
+const text = (proc: any, t: string, index = 0) => {
+  line(proc, { type: "stream_event", event: { type: "content_block_start", index, content_block: { type: "text", text: "" } } })
+  line(proc, { type: "stream_event", event: { type: "content_block_delta", index, delta: { type: "text_delta", text: t } } })
+  line(proc, { type: "stream_event", event: { type: "content_block_stop", index } })
+}
+
+async function readAll(stream: ReadableStream<any>) {
+  const reader = stream.getReader()
+  const parts: any[] = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    parts.push(value)
+  }
+  return parts
+}
+
+const TOOLS = {
+  subagent: { description: "Run an OpenCode subagent.", input: { type: "object", properties: { prompt: { type: "string" } } } },
+  question: { description: "Ask the user.", input: { type: "object", properties: {} } },
+  read: { description: "Read a file.", input: { type: "object", properties: {} } },
+  bash: { description: "Run a command.", input: { type: "object", properties: {} } },
+}
+
+let root: string
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "claude-codemode-"))
+  mkdirSync(join(root, ".claude1"))
+})
+afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+function makeBridge() {
+  const procs: any[] = []
+  const spawns: string[][] = []
+  const bridge = new ClaudeBridgeManager({
+    homeDir: root,
+    cwd: root,
+    platform: "linux",
+    execFileFn: (() => {}) as any,
+    spawnFn: ((_cmd: string, args: string[]) => {
+      const proc = makeFakeProc()
+      procs.push(proc)
+      spawns.push(args)
+      return proc
+    }) as any,
+  })
+  return { bridge, procs, spawns }
+}
+
+const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }] })
+const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms))
+
+describe("Code Mode relay snapshot", () => {
+  test("relays OpenCode-only tools, sorted, with enriched descriptions", () => {
+    const snap = buildRelayToolSnapshot(TOOLS)
+    expect(snap.descriptors.map((d) => d.name)).toEqual(["question", "subagent"])
+    expect(snap.descriptors[1].description).toContain("real OpenCode subagent")
+    expect(isRelayedTool("Read")).toBe(false)
+    expect(buildRelayToolSnapshot({ ...TOOLS }).signature).toBe(snap.signature)
+  })
+
+  test("the prefix tells Claude which relayed tools to use", () => {
+    const prompt = buildClaudePrompt([user("hi")] as any, { relayedTools: ["question", "subagent"] })
+    expect(prompt).toContain("mcp__oc__subagent")
+    expect(prompt).toContain("mcp__oc__question")
+    expect(buildClaudePrompt([user("hi")] as any, {})).not.toContain("mcp__oc__")
+  })
+
+  test("tool results are matched by call ID", () => {
+    const results = extractToolResultsFromPrompt(
+      [
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "a", toolName: "subagent", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "a", toolName: "subagent", output: { type: "text", value: "done" } }] },
+      ] as any,
+      new Set(["a", "b"]),
+    )
+    expect(results.get("a")).toEqual({ text: "done", isError: false })
+    expect(results.has("b")).toBe(false)
+  })
+})
+
+describe("translator", () => {
+  test("relayed MCP tool_use blocks are not shown as Claude tool cards", () => {
+    const parts: any[] = []
+    const t = new ClaudeStreamTranslator((p) => parts.push(p), { claude1: {} }, { suppressTool: (n) => n.startsWith("mcp__oc__") })
+    t.handle({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "mcp__oc__subagent" } } })
+    t.handle({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } } })
+    t.handle({ type: "stream_event", event: { type: "content_block_stop", index: 0 } })
+    t.handle({ type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_1", name: "mcp__oc__subagent", input: {} }] } })
+    t.handle({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "x" }] } })
+    expect(parts.filter((p) => String(p.type).startsWith("tool"))).toEqual([])
+    expect(t.hasOpenToolCalls).toBe(false)
+  })
+})
+
+describe("Code Mode turns", () => {
+  test("a relayed call ends the step as an OpenCode tool call; the next step returns the result to the same turn", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("s1", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+
+    const step1 = await lm.doStream({ headers: { "x-opencode-session-id": "s1" }, prompt: [user("go")] } as any)
+    const reading1 = readAll(step1.stream)
+    await tick()
+    const proc = procs[0]
+    // The spawn carries the relay config.
+    const args = spawns[0]
+    const configPath = args[args.indexOf("--mcp-config") + 1]
+    const config = JSON.parse(readFileSync(configPath, "utf8"))
+    expect(config.mcpServers.oc.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/s1$/)
+    expect(config.mcpServers.oc.headers.Authorization).toMatch(/^Bearer /)
+    expect(args).toContain("--allowedTools")
+    expect(args[args.indexOf("--disallowedTools") + 1]).toBe("AskUserQuestion")
+
+    line(proc, { type: "system", subtype: "init", session_id: "cs-1" })
+    text(proc, "Delegating.")
+    // Claude Code calls the relayed tool (through the MCP relay).
+    const relayed = (bridge as any).handleRelayCall("s1", "subagent", { prompt: "look" }, new AbortController().signal)
+    const parts1 = await reading1
+    const call = parts1.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({ toolName: "subagent", input: JSON.stringify({ prompt: "look" }) })
+    expect(call.providerExecuted).toBeUndefined()
+    expect(parts1.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+    expect(proc.signalCode).toBeNull()
+
+    // OpenCode ran the tool and calls the model again with its result.
+    const step2 = await lm.doStream({
+      headers: { "x-opencode-session-id": "s1" },
+      prompt: [
+        user("go"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "subagent", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "subagent", output: { type: "text", value: "child found it" } }] },
+      ],
+    } as any)
+    const reading2 = readAll(step2.stream)
+    expect(await relayed).toEqual({ content: [{ type: "text", text: "child found it" }], isError: false })
+    text(proc, "Done: it was found.", 1)
+    line(proc, { type: "result", subtype: "success", is_error: false, result: "Done" })
+    exit(proc)
+    const parts2 = await reading2
+    expect(spawns).toHaveLength(1)
+    expect(parts2[0]).toEqual({ type: "stream-start", warnings: [] })
+    expect(parts2.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Done: it was found.")
+    expect(parts2.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+    expect((bridge as any).relayTurns.size).toBe(0)
+    bridge.disposeAll()
+  })
+
+  test("a new message while a relayed call waits cancels it and starts a new turn", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("s2", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s2" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const relayed = (bridge as any).handleRelayCall("s2", "subagent", {}, new AbortController().signal)
+    await reading1
+
+    const reading2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s2" }, prompt: [user("never mind")] } as any)).stream)
+    const result = await relayed
+    expect(result.isError).toBe(true)
+    expect(procs[0].signalCode).toBe("SIGTERM")
+    expect(spawns).toHaveLength(2)
+    line(procs[1], { type: "result", subtype: "success", is_error: false, result: "ok" })
+    exit(procs[1])
+    await reading2
+    bridge.disposeAll()
+  })
+
+  test("Code Mode off, and throwaway runs, get no relay", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("s3", TOOLS)
+    bridge.setCodeMode("s3", "claude1", false)
+    expect(bridge.getState("s3", "claude1")).toMatchObject({ codeModeEnabled: false, relayedToolCount: 0 })
+    expect(bridge.isCodeModeEnabled("claude1", "s3")).toBe(false)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s3" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    exit(procs[0])
+    await r1
+    expect(spawns[0]).not.toContain("--mcp-config")
+
+    bridge.updateToolSnapshot("s4", TOOLS)
+    expect(bridge.getState("s4", "claude1")).toMatchObject({ codeModeEnabled: true, relayedToolCount: 2 })
+    const r2 = readAll(
+      (await lm.doStream({ headers: { "x-opencode-session-id": "s4", "x-opencode-request-kind": "title" }, prompt: [user("go")] } as any)).stream,
+    )
+    await tick()
+    exit(procs[1])
+    await r2
+    expect(spawns[1]).not.toContain("--mcp-config")
+    bridge.disposeAll()
+  })
+
+  test("the Code Mode setting persists per session", () => {
+    const first = makeBridge()
+    first.bridge.setCodeMode("s5", "claude1", false)
+    first.bridge.disposeAll()
+    const second = makeBridge()
+    expect(second.bridge.getState("s5", "claude1").codeModeEnabled).toBe(false)
+    second.bridge.setCodeMode("s5", "claude1", true)
+    expect(makeBridge().bridge.getState("s5", "claude1").codeModeEnabled).toBe(true)
+  })
+})

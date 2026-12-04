@@ -11,7 +11,7 @@ import type {
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { homedir, tmpdir } from "node:os"
 import { basename, extname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
@@ -34,6 +34,16 @@ import type {
 } from "./rpc.js"
 import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
 import { openStreamDebugLog } from "./debug-stream.js"
+import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import {
+  RELAY_TOOL_PREFIX,
+  buildRelayToolSnapshot,
+  extractToolResultsFromPrompt,
+  removeRelayMcpConfig,
+  writeRelayMcpConfig,
+  type RelayToolInfo,
+  type RelayToolSnapshot,
+} from "./code-mode.js"
 import { formatResetTime, parseRateLimitInfo, type ClaudeRateLimitSnapshot } from "./usage.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
@@ -46,6 +56,17 @@ export const ORCHESTRATOR_PREFIX = [
   "Each subagent starts with a fresh context and costs extra usage, so don't use them for small or sequential tasks.",
   "When you do use them, synthesize their results concisely for the user.",
 ].join("\n")
+
+/** Orchestrator note for Code Mode: which OpenCode tools to use for what. */
+export function codeModeNote(relayedTools: readonly string[]): string {
+  const has = (name: string) => relayedTools.includes(name)
+  const lines = ["OpenCode's own tools are available as `mcp__oc__<tool>`."]
+  if (has("subagent")) {
+    lines.push("For subagents, prefer `mcp__oc__subagent`: it runs a real OpenCode subagent, on any model.")
+  }
+  if (has("question")) lines.push("To ask the user something, use `mcp__oc__question`.")
+  return lines.join("\n")
+}
 
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
@@ -94,9 +115,32 @@ interface ManagedSession {
   modeExplicit: boolean
   /** When true, `--chrome` is passed to `claude -p` (Claude in Chrome). Survives resetSession. */
   chrome: boolean
+  /** Code Mode: OpenCode's tools relayed to Claude over MCP. On by default; survives resetSession. */
+  codeMode: boolean
   lastError: string | null
   activeProc?: ChildProcess
 }
+
+/** A Claude turn that can span several OpenCode steps (one per relayed OpenCode tool round). */
+interface RelayTurnHandle {
+  readonly profileId: string
+  /** Relayed calls sent to OpenCode in the step that just ended, awaiting their results. */
+  readonly dispatched: ReadonlySet<string>
+  /** A relayed tool call from Claude Code (through the MCP relay). */
+  call(toolName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult>
+  /** The next step: hands OpenCode's results to the waiting MCP calls and streams on. */
+  continueWith(
+    results: ReadonlyMap<string, { readonly text: string; readonly isError: boolean }>,
+    abortSignal: AbortSignal | undefined,
+  ): ReadableStream<LanguageModelV3StreamPart>
+  /** Another request superseded this turn: cancel pending calls and stop it. */
+  abandon(reason: string): void
+}
+
+/** MCP tool calls wait this long for OpenCode (subagents can run for a long time). */
+const RELAY_MCP_TOOL_TIMEOUT_MS = String(6 * 60 * 60 * 1000)
+/** A relayed call waits for Claude's own parallel tools to finish, at most this long. */
+const RELAY_NATIVE_WAIT_MS = 120_000
 
 function normalizeCompactWindow(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -536,6 +580,8 @@ const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
 /** Per-session settings that must survive plugin reloads and service restarts. */
 interface StoredSessionSettings {
   chrome?: boolean
+  /** Stored only when Code Mode is turned off (on is the default). */
+  codeMode?: boolean
   /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
   handledCheckpoints?: string[]
 }
@@ -552,11 +598,12 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
       if (!v || typeof v !== "object") continue
       const entry: StoredSessionSettings = {}
       if (typeof (v as any).chrome === "boolean") entry.chrome = (v as any).chrome
+      if ((v as any).codeMode === false) entry.codeMode = false
       const handled = (v as any).handledCheckpoints
       if (Array.isArray(handled)) {
         entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
       }
-      if (entry.chrome !== undefined || entry.handledCheckpoints?.length) out[k] = entry
+      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
     }
     return out
   } catch {
@@ -841,10 +888,15 @@ export function buildClaudePrompt(
     readonly maxHandoffChars?: number
     readonly profileId?: string
     readonly orchestrator?: boolean
+    /** OpenCode tools relayed in Code Mode (adds a note to the orchestrator prefix). */
+    readonly relayedTools?: readonly string[]
     readonly saveAttachment?: SaveAttachment
   },
 ): string {
   const prefix = options.orchestrator === false ? [] : [ORCHESTRATOR_PREFIX]
+  if (prefix.length > 0 && options.relayedTools && options.relayedTools.length > 0) {
+    prefix.push(codeModeNote(options.relayedTools))
+  }
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return options.isResuming ? "Continue." : [...prefix, "User request:\nHello."].join("\n\n")
@@ -1130,6 +1182,12 @@ export class ClaudeBridgeManager {
   /** Latest rate-limit snapshot per profile, from `rate_limit_event` stream lines. */
   private readonly rateLimits = new Map<string, ClaudeRateLimitSnapshot>()
   private readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
+  /** Code Mode: the loopback MCP server Claude Code reaches OpenCode's tools through. */
+  private readonly relay: McpRelayServer
+  /** OpenCode's tools per session (from the context hook), as relayed to Claude. */
+  private readonly toolSnapshots = new Map<string, RelayToolSnapshot>()
+  /** The running Claude turn per OpenCode session that relayed calls belong to. */
+  private readonly relayTurns = new Map<string, RelayTurnHandle>()
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
@@ -1142,6 +1200,10 @@ export class ClaudeBridgeManager {
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.onRateLimit = options?.onRateLimit
+    this.relay = new McpRelayServer({
+      getTools: (sessionID) => this.relayToolsFor(sessionID),
+      callTool: (sessionID, toolName, args, signal) => this.handleRelayCall(sessionID, toolName, args, signal),
+    })
     this.spawnFn = options?.spawnFn
     this.execFileFn = options?.execFileFn
     this.resolveBinaryFn = options?.resolveBinaryFn
@@ -1310,6 +1372,7 @@ export class ClaudeBridgeManager {
         mode: "auto",
         modeExplicit: false,
         chrome: this.sessionSettings.get(profile.id)?.[sessionID]?.chrome ?? false,
+        codeMode: this.sessionSettings.get(profile.id)?.[sessionID]?.codeMode !== false,
         lastError: null,
       }
       this.sessions.set(key, session)
@@ -1348,6 +1411,25 @@ export class ClaudeBridgeManager {
     saveSessionMap(profile.configDir, map)
   }
 
+  /** Persists the Code Mode toggle; only "off" is stored (on is the default). */
+  storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
+    let settings = this.sessionSettings.get(profile.id)
+    if (!settings) {
+      settings = {}
+      this.sessionSettings.set(profile.id, settings)
+    }
+    if ((settings[sessionID]?.codeMode !== false) === enabled) return
+    const entry: StoredSessionSettings = { ...settings[sessionID] }
+    if (enabled) delete entry.codeMode
+    else entry.codeMode = false
+    if (entry.chrome === undefined && entry.codeMode === undefined && !entry.handledCheckpoints?.length) {
+      delete settings[sessionID]
+    } else {
+      settings[sessionID] = entry
+    }
+    saveSessionSettings(profile.configDir, settings)
+  }
+
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
   storeChrome(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
     let settings = this.sessionSettings.get(profile.id)
@@ -1359,7 +1441,9 @@ export class ClaudeBridgeManager {
     const entry: StoredSessionSettings = { ...settings[sessionID] }
     if (enabled) entry.chrome = true
     else delete entry.chrome
-    if (entry.chrome === undefined && !entry.handledCheckpoints?.length) delete settings[sessionID]
+    if (entry.chrome === undefined && entry.codeMode === undefined && !entry.handledCheckpoints?.length) {
+      delete settings[sessionID]
+    }
     else settings[sessionID] = entry
     saveSessionSettings(profile.configDir, settings)
   }
@@ -1442,6 +1526,8 @@ export class ClaudeBridgeManager {
       profileName: profile.name,
       mode: session.mode,
       chrome: session.chrome,
+      codeModeEnabled: session.codeMode,
+      relayedToolCount: session.codeMode ? (this.toolSnapshots.get(sessionID)?.descriptors.length ?? 0) : 0,
       busy,
       connected: busy || Boolean(claudeSessionId),
       claudeSessionId,
@@ -1466,7 +1552,53 @@ export class ClaudeBridgeManager {
     return this.getState(sessionID, profileId)
   }
 
+  setCodeMode(sessionID: string, profileId: string, enabled: boolean): ClaudeSessionState {
+    const profile = this.requireProfile(profileId)
+    const session = this.getOrCreateSession(sessionID, profile)
+    session.codeMode = Boolean(enabled)
+    this.storeCodeMode(profile, sessionID, session.codeMode)
+    if (!session.codeMode) this.relay.revokeSession(sessionID)
+    return this.getState(sessionID, profileId)
+  }
+
+  /** Whether OpenCode's tools are relayed for this session's turns on this profile. */
+  isCodeModeEnabled(profileId: string, sessionID: string): boolean {
+    const profile = this.profiles.get(profileId)
+    if (!profile) return false
+    return this.getOrCreateSession(sessionID, profile).codeMode
+  }
+
+  /** Context hook: OpenCode's current tools for the session (rebuilt only when they change). */
+  updateToolSnapshot(sessionID: string, tools: Readonly<Record<string, RelayToolInfo>>): void {
+    const next = buildRelayToolSnapshot(tools)
+    if (this.toolSnapshots.get(sessionID)?.signature === next.signature) return
+    this.toolSnapshots.set(sessionID, next)
+  }
+
+  private relayToolsFor(sessionID: string): McpToolDescriptor[] {
+    return [...(this.toolSnapshots.get(sessionID)?.descriptors ?? [])]
+  }
+
+  private handleRelayCall(sessionID: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
+    const turn = this.relayTurns.get(sessionID)
+    const original = this.toolSnapshots.get(sessionID)?.safeToOriginal.get(safeName)
+    if (!turn) {
+      return Promise.resolve({ content: [{ type: "text", text: "No active Claude turn for this OpenCode session." }], isError: true })
+    }
+    if (!original) {
+      return Promise.resolve({ content: [{ type: "text", text: `OpenCode tool "${safeName}" is not available in this session.` }], isError: true })
+    }
+    return turn.call(original, args, signal)
+  }
+
+  /** Ends a relayed turn that another request superseded (pending calls get an error). */
+  private abandonRelayTurn(sessionID: string, reason: string): void {
+    this.relayTurns.get(sessionID)?.abandon(reason)
+    this.relayTurns.delete(sessionID)
+  }
+
   interruptSession(sessionID: string, profileId?: string): void {
+    this.abandonRelayTurn(sessionID, "Interrupted.")
     const targets = profileId ? [this.requireProfile(profileId)] : this.profileList
     for (const profile of targets) {
       const session = this.sessions.get(this.sessionKey(profile.id, sessionID))
@@ -1489,6 +1621,8 @@ export class ClaudeBridgeManager {
     const session = this.getOrCreateSession(sessionID, profile)
     session.lastError = null
     this.clearStoredClaudeSessionId(profile, sessionID)
+    // A new Claude session gets a new relay token.
+    this.relay.revokeSession(sessionID)
     return this.getState(sessionID, profile.id)
   }
 
@@ -1547,11 +1681,16 @@ export class ClaudeBridgeManager {
         saveSessionSettings(profile.configDir, settings)
       }
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
+      removeRelayMcpConfig(sessionID, profile.id)
     }
+    this.relay.revokeSession(sessionID)
+    this.toolSnapshots.delete(sessionID)
   }
 
   disposeAll(): void {
     this.disposed = true
+    for (const sessionID of [...this.relayTurns.keys()]) this.abandonRelayTurn(sessionID, "The Claude multiuser plugin was reloaded.")
+    void this.relay.stop()
     const procs = [...this.activeProcs]
     this.activeProcs.clear()
     for (const session of this.sessions.values()) {
@@ -1651,8 +1790,16 @@ export class ClaudeBridgeManager {
           )
         }
 
-        if (!ephemeral && session.activeProc) {
-          bridge.interruptSession(sessionID, activeProfile.id)
+        if (!ephemeral) {
+          // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
+          // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
+          const relayTurn = bridge.relayTurns.get(sessionID)
+          if (relayTurn && relayTurn.profileId === activeProfile.id && relayTurn.dispatched.size > 0) {
+            const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
+            if (results.size > 0) return { stream: relayTurn.continueWith(results, options.abortSignal) }
+          }
+          // Anything else supersedes a running or waiting turn.
+          if (relayTurn || session.activeProc) bridge.interruptSession(sessionID, activeProfile.id)
         }
 
         // A foreign compaction checkpoint (annotated in this request's prompt by the context
@@ -1676,6 +1823,25 @@ export class ClaudeBridgeManager {
             ? "plan"
             : session.mode
 
+        // Code Mode: OpenCode's tools for this turn (none for throwaway runs or when it's off).
+        const relaySnapshot = !ephemeral && session.codeMode ? bridge.toolSnapshots.get(sessionID) : undefined
+        let relayConfigPath: string | null = null
+        if (relaySnapshot && relaySnapshot.descriptors.length > 0) {
+          try {
+            await bridge.relay.start()
+            relayConfigPath = writeRelayMcpConfig(
+              sessionID,
+              activeProfile.id,
+              bridge.relay.urlForSession(sessionID),
+              bridge.relay.authHeaders(sessionID)[0].value,
+            )
+          } catch (err) {
+            session.lastError = `Code Mode is unavailable for this turn: ${err instanceof Error ? err.message : String(err)}`
+            relayConfigPath = null
+          }
+        }
+        const relayedTools = relayConfigPath ? [...relaySnapshot!.safeToOriginal.values()] : []
+
         const attachmentDir = join(tmpdir(), "claude-multiuser-attachments", sessionID.replace(/[^\w.-]+/g, "_"))
         let savedAttachments = false
         const promptText = buildClaudePrompt(promptMessages, {
@@ -1683,6 +1849,7 @@ export class ClaudeBridgeManager {
           maxHandoffChars: bridge.maxHandoffChars,
           profileId: activeProfile.id,
           orchestrator: !ephemeral,
+          relayedTools,
           saveAttachment: ephemeral
             ? undefined
             : createAttachmentSaver(attachmentDir, () => {
@@ -1716,11 +1883,22 @@ export class ClaudeBridgeManager {
           cliArgs.push("--add-dir", attachmentDir)
         }
 
+        if (relayConfigPath) {
+          // The relay's tools are always allowed (OpenCode applies its own permissions when it
+          // runs them). Claude Code's own question tool can't reach the user under -p.
+          cliArgs.push("--mcp-config", relayConfigPath, "--allowedTools", "mcp__oc")
+          if (relayedTools.includes("question")) cliArgs.push("--disallowedTools", "AskUserQuestion")
+        }
+
         if (resumeSessionId) {
           cliArgs.push("--resume", resumeSessionId)
         }
 
         const env = buildClaudeSpawnEnv(activeProfile, bridge.env)
+        if (relayConfigPath && !Object.keys(env).some((k) => k.toUpperCase() === "MCP_TOOL_TIMEOUT")) {
+          // Relayed tools (OpenCode subagents) can run for a long time.
+          env.MCP_TOOL_TIMEOUT = RELAY_MCP_TOOL_TIMEOUT_MS
+        }
         if (ephemeral && !Object.keys(env).some((k) => k.toUpperCase() === "CLAUDE_CODE_PROMPT_CACHE_TTL")) {
           // A throwaway title/generate run is never resumed: don't pay the one-hour cache-write
           // rate for it (Claude Code treats every -p run as the main conversation).
@@ -1730,6 +1908,7 @@ export class ClaudeBridgeManager {
         debugLog?.spawn(cliArgs)
 
         let activeCancel: (() => void) | undefined
+        const relayActive = relayConfigPath !== null
 
         const stream = new ReadableStream<LanguageModelV3StreamPart>({
           start(controller) {
@@ -1750,6 +1929,7 @@ export class ClaudeBridgeManager {
             }
             bridge.activeProcs.add(child)
 
+            /** The turn is over: no more output from this Claude process. */
             let closed = false
             let finished = false
             let terminatedExternally = false
@@ -1762,42 +1942,106 @@ export class ClaudeBridgeManager {
             let turnRateLimit: ClaudeRateLimitSnapshot | null = null
             let resultGraceTimer: ReturnType<typeof setTimeout> | undefined
 
+            // A Code Mode turn can span several OpenCode steps: each relayed OpenCode tool round
+            // ends the current step's stream, and the next step attaches a new one.
+            /** The current step's stream; undefined between steps (OpenCode is running tools). */
+            let ctrl: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined = controller
+            /** The current step's abort signal. */
+            let stepSignal: AbortSignal | undefined = options.abortSignal
+            /** Output produced between steps, delivered at the start of the next one. */
+            const buffered: LanguageModelV3StreamPart[] = []
+            interface PendingRelayCall {
+              readonly id: string
+              readonly toolName: string
+              readonly args: unknown
+              readonly since: number
+              emitted: boolean
+              resolved: boolean
+              resolve: (result: McpCallToolResult) => void
+              cleanup?: () => void
+            }
+            const relayPending = new Map<string, PendingRelayCall>()
+            const dispatched = new Set<string>()
+            let flushTimer: ReturnType<typeof setTimeout> | undefined
+            /** Output tokens already reported in earlier steps' finish parts. */
+            let reportedOutput = 0
+            const stepOutput = (): number => {
+              const total = translator.totalOutputTokens
+              const delta = total - reportedOutput
+              reportedOutput = total
+              return delta
+            }
+
             const safeEnqueue = (part: LanguageModelV3StreamPart) => {
               if (closed) return
+              if (!ctrl) {
+                buffered.push(part)
+                return
+              }
               try {
-                controller.enqueue(part)
+                ctrl.enqueue(part)
               } catch {
                 closed = true
               }
             }
 
-            const translator = new ClaudeStreamTranslator(safeEnqueue, profileMeta)
+            const translator = new ClaudeStreamTranslator(
+              safeEnqueue,
+              profileMeta,
+              relayActive ? { suppressTool: (name) => name.startsWith(RELAY_TOOL_PREFIX) } : undefined,
+            )
+
+            const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
+
+            /** Answers every relayed call still waiting (the turn ended or was superseded). */
+            const failPendingRelays = (text: string) => {
+              for (const pending of relayPending.values()) {
+                if (pending.resolved) continue
+                pending.resolved = true
+                pending.cleanup?.()
+                pending.resolve(relayError(text))
+              }
+              relayPending.clear()
+            }
+
+            const unregisterRelay = () => {
+              if (bridge.relayTurns.get(sessionID) === relayHandle) bridge.relayTurns.delete(sessionID)
+            }
 
             const cleanupProc = () => {
               if (resultGraceTimer) {
                 clearTimeout(resultGraceTimer)
                 resultGraceTimer = undefined
               }
+              if (flushTimer) {
+                clearTimeout(flushTimer)
+                flushTimer = undefined
+              }
               if (session.activeProc === child) {
                 session.activeProc = undefined
               }
               bridge.activeProcs.delete(child)
               bridge.procTeardown.delete(child)
-              if (options.abortSignal) {
-                options.abortSignal.removeEventListener("abort", onAbort)
-              }
+              stepSignal?.removeEventListener("abort", onAbort)
               try {
                 rl?.close()
               } catch {}
+              failPendingRelays("The Claude turn ended before OpenCode returned this tool's result.")
+              // Between steps the next step still has to collect what was buffered.
+              if (ctrl || dispatched.size === 0) unregisterRelay()
             }
 
             const safeClose = () => {
               if (closed) return
               closed = true
               cleanupProc()
-              try {
-                controller.close()
-              } catch {}
+              const current = ctrl
+              ctrl = undefined
+              if (current) {
+                try {
+                  current.close()
+                } catch {}
+              }
             }
 
             const teardownTurn = (reason: "interrupted" | "disposed") => {
@@ -1837,9 +2081,149 @@ export class ClaudeBridgeManager {
             activeCancel = () => {
               terminatedExternally = true
               closed = true
+              ctrl = undefined
+              dispatched.clear()
               cleanupProc()
               bridge.killProc(child)
             }
+
+            /**
+             * Ends the current step with the relayed calls as regular OpenCode tool calls, so
+             * OpenCode runs them; the Claude process keeps waiting on the MCP calls. Waits (up to
+             * RELAY_NATIVE_WAIT_MS) while Claude's own parallel tool calls are still running, so
+             * their results stay in this step.
+             */
+            const flushRelay = () => {
+              flushTimer = undefined
+              if (closed || !ctrl) return
+              const unsent = [...relayPending.values()].filter((p) => !p.emitted && !p.resolved)
+              if (unsent.length === 0) return
+              const oldest = Math.min(...unsent.map((p) => p.since))
+              if (translator.hasOpenToolCalls && Date.now() - oldest < RELAY_NATIVE_WAIT_MS) {
+                flushTimer = setTimeout(flushRelay, 500)
+                return
+              }
+              translator.closeOpenBlocks()
+              for (const pending of unsent) {
+                pending.emitted = true
+                dispatched.add(pending.id)
+                let input: string
+                try {
+                  input = JSON.stringify(pending.args ?? {})
+                } catch {
+                  input = "{}"
+                }
+                safeEnqueue({ type: "tool-input-start", id: pending.id, toolName: pending.toolName, providerMetadata: profileMeta })
+                safeEnqueue({ type: "tool-input-delta", id: pending.id, delta: input })
+                safeEnqueue({ type: "tool-input-end", id: pending.id })
+                safeEnqueue({
+                  type: "tool-call",
+                  toolCallId: pending.id,
+                  toolName: pending.toolName,
+                  input,
+                  providerMetadata: profileMeta,
+                })
+              }
+              safeEnqueue({
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: buildTurnUsage(translator.lastCallUsage, stepOutput(), undefined),
+                providerMetadata: profileMeta,
+              })
+              stepSignal?.removeEventListener("abort", onAbort)
+              stepSignal = undefined
+              const current = ctrl
+              ctrl = undefined
+              try {
+                current?.close()
+              } catch {}
+            }
+
+            const scheduleFlush = () => {
+              if (flushTimer) clearTimeout(flushTimer)
+              flushTimer = setTimeout(flushRelay, 60)
+            }
+
+            const relayHandle: RelayTurnHandle = {
+              profileId: activeProfile.id,
+              dispatched,
+              call(toolName, args, signal) {
+                if (closed) return Promise.resolve(relayError("The Claude turn has already ended."))
+                return new Promise<McpCallToolResult>((resolve) => {
+                  const id = `ocrelay_${randomUUID().replace(/-/g, "").slice(0, 20)}`
+                  const pending: PendingRelayCall = { id, toolName, args, since: Date.now(), emitted: false, resolved: false, resolve }
+                  const onCallAbort = () => {
+                    if (pending.resolved) return
+                    pending.resolved = true
+                    relayPending.delete(id)
+                    resolve(relayError("The tool call was cancelled."))
+                  }
+                  signal.addEventListener("abort", onCallAbort, { once: true })
+                  pending.cleanup = () => signal.removeEventListener("abort", onCallAbort)
+                  relayPending.set(id, pending)
+                  scheduleFlush()
+                })
+              },
+              continueWith(results, abortSignal) {
+                return new ReadableStream<LanguageModelV3StreamPart>({
+                  start(next) {
+                    ctrl = next
+                    next.enqueue({ type: "stream-start", warnings: [] })
+                    let sawEnd = false
+                    while (buffered.length > 0) {
+                      const part = buffered.shift()!
+                      if (part.type === "finish" || part.type === "error") sawEnd = true
+                      next.enqueue(part)
+                    }
+                    for (const id of [...dispatched]) {
+                      dispatched.delete(id)
+                      const pending = relayPending.get(id)
+                      if (!pending) continue
+                      relayPending.delete(id)
+                      if (pending.resolved) continue
+                      pending.resolved = true
+                      pending.cleanup?.()
+                      const result = results.get(id) ?? { text: `OpenCode returned no result for ${pending.toolName}.`, isError: true }
+                      pending.resolve({ content: [{ type: "text", text: result.text }], isError: result.isError })
+                    }
+                    if (closed) {
+                      // The turn ended while OpenCode was running the tools.
+                      if (!sawEnd) {
+                        next.enqueue({
+                          type: "finish",
+                          finishReason: { unified: "stop", raw: "interrupted" },
+                          usage: emptyUsage(),
+                          providerMetadata: profileMeta,
+                        })
+                      }
+                      ctrl = undefined
+                      unregisterRelay()
+                      try {
+                        next.close()
+                      } catch {}
+                      return
+                    }
+                    stepSignal = abortSignal
+                    if (abortSignal?.aborted) {
+                      onAbort()
+                      return
+                    }
+                    abortSignal?.addEventListener("abort", onAbort, { once: true })
+                    if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
+                  },
+                  cancel() {
+                    activeCancel?.()
+                  },
+                })
+              },
+              abandon(reason) {
+                dispatched.clear()
+                failPendingRelays(reason)
+                unregisterRelay()
+                teardownTurn("interrupted")
+              },
+            }
+            if (relayActive) bridge.relayTurns.set(sessionID, relayHandle)
 
             safeEnqueue({ type: "stream-start", warnings: [] })
 
@@ -1896,6 +2280,8 @@ export class ClaudeBridgeManager {
                     pendingResult = null
                   }
                   translator.handle(msg)
+                  // A relayed call may have been waiting for Claude's own tools to finish.
+                  if (relayPending.size > 0 && !flushTimer) scheduleFlush()
                   return
                 }
 
@@ -1965,7 +2351,7 @@ export class ClaudeBridgeManager {
                   unified: "stop",
                   raw: typeof msg.subtype === "string" ? msg.subtype : rawFallback,
                 },
-                usage: buildTurnUsage(translator.lastCallUsage, translator.totalOutputTokens, msg.usage),
+                usage: buildTurnUsage(translator.lastCallUsage, stepOutput(), msg.usage),
                 providerMetadata: profileMeta,
               })
               safeClose()
@@ -2001,7 +2387,7 @@ export class ClaudeBridgeManager {
                 safeEnqueue({
                   type: "finish",
                   finishReason: { unified: "stop", raw: "eof" },
-                  usage: buildTurnUsage(translator.lastCallUsage, translator.totalOutputTokens, undefined),
+                  usage: buildTurnUsage(translator.lastCallUsage, stepOutput(), undefined),
                   providerMetadata: profileMeta,
                 })
               }

@@ -148,10 +148,24 @@ export class ClaudeStreamTranslator {
   constructor(
     private readonly emit: (part: LanguageModelV3StreamPart) => void,
     private readonly meta: SharedV3ProviderMetadata,
+    private readonly options?: {
+      /**
+       * Tools whose Claude Code `tool_use` blocks are not shown: OpenCode tools relayed over
+       * MCP, which the bridge emits as OpenCode's own tool calls instead.
+       */
+      readonly suppressTool?: (name: string) => boolean
+    },
   ) {}
 
   get emittedAnyText(): boolean {
     return this.anyText
+  }
+
+  /** Claude Code tool calls still streaming their input or waiting for their result. */
+  get hasOpenToolCalls(): boolean {
+    if (this.pendingById.size > 0) return true
+    for (const call of this.emittedCalls.values()) if (!call.resolved) return true
+    return false
   }
 
   /**
@@ -357,6 +371,11 @@ export class ClaudeStreamTranslator {
 
   private startToolInput(index: unknown, id: string, name: string): void {
     if (this.emittedCalls.has(id) || this.pendingById.has(id)) return
+    if (this.options?.suppressTool?.(name)) {
+      // Relayed tool: its input deltas, stop and result find no pending entry and are dropped.
+      this.closeOpenBlocks()
+      return
+    }
     this.closeOpenBlocks()
     const pending: PendingToolInput = { id, name, json: "" }
     if (typeof index === "number") this.pendingByIndex.set(index, pending)
@@ -454,6 +473,7 @@ export class ClaudeStreamTranslator {
       // tool_use blocks to fill in final inputs, or emit calls whose partials were missed.
       for (const block of content) {
         if (!block || !TOOL_USE_BLOCK_TYPES.has(block.type) || typeof block.id !== "string") continue
+        if (this.options?.suppressTool?.(String(block.name ?? ""))) continue
         const pending = this.pendingById.get(block.id)
         if (pending) {
           // The complete message arrives before content_block_stop, and the tool result can
