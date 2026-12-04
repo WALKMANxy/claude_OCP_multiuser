@@ -1,5 +1,4 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 import type { McpToolDescriptor } from "./mcp-relay.js"
@@ -51,9 +50,12 @@ export interface RelayToolSnapshot {
   readonly safeToOriginal: ReadonlyMap<string, string>
 }
 
+/** OpenCode's internal session tools (moving the session, worktrees): never given to Claude. */
+const INTERNAL_TOOL_RE = /session_move|^opencode_/i
+
 /** True for OpenCode tools relayed to Claude (everything but Claude Code's own equivalents). */
 export function isRelayedTool(name: string): boolean {
-  return !CLAUDE_NATIVE_TOOLS.has(name.toLowerCase())
+  return !CLAUDE_NATIVE_TOOLS.has(name.toLowerCase()) && !INTERNAL_TOOL_RE.test(name)
 }
 
 function enrichDescription(name: string, raw: string): string {
@@ -134,6 +136,39 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput | undefi
   }
 }
 
+function userText(msg: any): string {
+  const content = msg?.content
+  if (typeof content === "string") return content.trim()
+  if (!Array.isArray(content)) return ""
+  return content
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && !/^\s*<!--[\s\S]*-->\s*$/.test(p.text))
+    .map((p: any) => p.text.trim())
+    .filter(Boolean)
+    .join("\n")
+}
+
+/**
+ * A message the user sent while relayed tools ran (OpenCode admits it between steps): the user
+ * messages after the last message holding one of these tool results. Claude can't take new
+ * input mid-turn, so the bridge hands it over with the tool result.
+ */
+export function extractSteerAfterResults(prompt: LanguageModelV3Prompt, callIds: ReadonlySet<string>): string | undefined {
+  let lastResultIdx = -1
+  for (let i = prompt.length - 1; i >= 0 && lastResultIdx < 0; i--) {
+    const msg = prompt[i] as any
+    if ((msg.role === "tool" || msg.role === "assistant") && Array.isArray(msg.content)) {
+      if (msg.content.some((p: any) => p?.type === "tool-result" && callIds.has(p.toolCallId))) lastResultIdx = i
+    }
+  }
+  if (lastResultIdx < 0) return undefined
+  const texts = prompt
+    .slice(lastResultIdx + 1)
+    .filter((m: any) => m.role === "user")
+    .map(userText)
+    .filter(Boolean)
+  return texts.length > 0 ? texts.join("\n\n") : undefined
+}
+
 /** Results OpenCode returned for the relayed calls of the previous step, by tool call ID. */
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
@@ -153,36 +188,49 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
-function configPath(sessionID: string, profileId: string, baseDir: string): string {
-  const safe = (s: string) => s.replace(/[^\w.-]+/g, "_")
-  return join(baseDir, "claude-multiuser-mcp", `${safe(profileId)}-${safe(sessionID)}.json`)
+/**
+ * How long a relayed call may run (OpenCode subagents can take long). As the server's own
+ * `timeout`, it raises Claude Code's per-request limit (60 s for HTTP servers) and its idle limit
+ * (5 min without a response or progress) for this server only.
+ */
+export const RELAY_TOOL_TIMEOUT_MS = 6 * 60 * 60 * 1000
+
+const CONFIG_DIR_NAME = "opencode-mcp"
+
+function configPath(sessionID: string, configDir: string): string {
+  return join(configDir, CONFIG_DIR_NAME, `${sessionID.replace(/[^\w.-]+/g, "_")}.json`)
 }
 
 /**
  * Writes the per-session MCP config Claude Code reads with `--mcp-config` (a file, so no JSON
- * goes through command-line quoting; owner-only, since it holds the session's relay token).
- * The path is stable per session, so the spawn arguments don't change between turns.
+ * goes through command-line quoting). It holds the session's relay token, so it lives in the
+ * profile's own config folder (the user's ACL on Windows, 0600 elsewhere), not a shared temp
+ * folder. The path is stable per session, so the spawn arguments don't change between turns.
  */
-export function writeRelayMcpConfig(
-  sessionID: string,
-  profileId: string,
-  url: string,
-  authorization: string,
-  baseDir: string = tmpdir(),
-): string {
-  const path = configPath(sessionID, profileId, baseDir)
-  mkdirSync(join(baseDir, "claude-multiuser-mcp"), { recursive: true, mode: 0o700 })
+export function writeRelayMcpConfig(sessionID: string, configDir: string, url: string, authorization: string): string {
+  const path = configPath(sessionID, configDir)
+  mkdirSync(join(configDir, CONFIG_DIR_NAME), { recursive: true, mode: 0o700 })
   const config = {
     mcpServers: {
-      [RELAY_SERVER_NAME]: { type: "http", url, headers: { Authorization: authorization } },
+      [RELAY_SERVER_NAME]: { type: "http", url, headers: { Authorization: authorization }, timeout: RELAY_TOOL_TIMEOUT_MS },
     },
   }
   writeFileSync(path, JSON.stringify(config, null, 2), { encoding: "utf8", mode: 0o600 })
   return path
 }
 
-export function removeRelayMcpConfig(sessionID: string, profileId: string, baseDir: string = tmpdir()): void {
+export function removeRelayMcpConfig(sessionID: string, configDir: string): void {
   try {
-    rmSync(configPath(sessionID, profileId, baseDir), { force: true })
+    rmSync(configPath(sessionID, configDir), { force: true })
   } catch {}
+}
+
+/** The relay's per-turn key: a token and waiting turn belong to one profile on one thread. */
+export function relayKey(profileId: string, sessionID: string): string {
+  return `${profileId}|${sessionID}`
+}
+
+export function relayKeySessionID(key: string): string {
+  const i = key.indexOf("|")
+  return i >= 0 ? key.slice(i + 1) : key
 }

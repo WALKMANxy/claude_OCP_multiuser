@@ -61,6 +61,8 @@ function tokensMatch(given: string, expected: string): boolean {
 export class McpRelayServer {
   /** Per-session bearer tokens: a token only works for its own session and is revocable. */
   private readonly tokens = new Map<string, string>()
+  /** tools/call requests in flight, by session and JSON-RPC id (for notifications/cancelled). */
+  private readonly inFlight = new Map<string, AbortController>()
   private server?: http.Server
   private port = 0
   private started = false
@@ -308,6 +310,10 @@ export class McpRelayServer {
 
       // Notification
       if (id === undefined || id === null) {
+        if (method === "notifications/cancelled") {
+          // The client gave up on a request: abort that tool call.
+          this.inFlight.get(`${sessionID}\0${JSON.stringify(params.requestId ?? null)}`)?.abort()
+        }
         res.writeHead(202)
         res.end()
         return
@@ -337,6 +343,8 @@ export class McpRelayServer {
         result = { tools }
       } else if (method === "tools/call") {
         const ac = new AbortController()
+        const inFlightKey = `${sessionID}\0${JSON.stringify(id)}`
+        this.inFlight.set(inFlightKey, ac)
         const onClose = () => {
           if (!res.writableFinished) ac.abort()
         }
@@ -350,6 +358,7 @@ export class McpRelayServer {
           )
         } finally {
           res.off("close", onClose)
+          if (this.inFlight.get(inFlightKey) === ac) this.inFlight.delete(inFlightKey)
         }
       } else {
         this.sendJsonRpc(res, {

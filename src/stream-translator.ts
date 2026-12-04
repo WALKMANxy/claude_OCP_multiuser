@@ -244,6 +244,31 @@ export class ClaudeStreamTranslator {
   }
 
   /**
+   * Closes Claude Code's open tool calls in the current OpenCode step with `note` as their
+   * result (the step is about to end); results that arrive later are dropped from the stream
+   * (Claude still gets them).
+   */
+  settleOpenToolCalls(note: string): void {
+    this.closeOpenBlocks()
+    for (const pending of [...this.pendingById.values()]) this.emitToolCall(pending)
+    this.pendingByIndex.clear()
+    this.pendingById.clear()
+    for (const [id, call] of this.emittedCalls) {
+      if (call.resolved) continue
+      call.resolved = true
+      this.emit({
+        type: "tool-result",
+        toolCallId: id,
+        toolName: call.name,
+        result: note,
+        providerExecuted: true,
+        dynamic: true,
+        providerMetadata: this.meta,
+      } as LanguageModelV3StreamPart)
+    }
+  }
+
+  /**
    * Ends the turn: closes blocks, ends dangling tool inputs and resolves tool calls that
    * never got a result so OpenCode does not show them as running forever.
    */

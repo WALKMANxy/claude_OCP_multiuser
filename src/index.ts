@@ -1048,7 +1048,12 @@ export default Plugin.define({
       void (async () => {
         try {
           for await (const evt of ctx.event.subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.execution.interrupted",
+              "session.execution.failed",
+              "session.execution.succeeded",
+              "session.deleted",
+            ],
             signal: eventAbort.signal,
           })) {
             const sid = (evt as any)?.data?.sessionID
@@ -1057,6 +1062,9 @@ export default Plugin.define({
             }
             if (evt.type === "session.deleted") {
               bridge.deleteSession(sid)
+            } else if (evt.type === "session.execution.succeeded") {
+              // A Code Mode turn still waiting between steps will never get its next step.
+              bridge.endWaitingRelayTurns(sid)
             } else {
               bridge.interruptSession(sid)
             }
