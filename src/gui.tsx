@@ -3362,7 +3362,8 @@ export default Plugin.define({
           quota.percent >= 90 ? "danger" : quota.percent >= 75 ? "warning" : undefined
         return {
           icon: (ctx.icons as Readonly<Record<string, NonNullable<ComposerPillView["icon"]>>>)[`quota${step}`] ?? "brain",
-          label,
+          // From 75% the number is in the pill itself: "82% · Auto" (pills have no hover text).
+          label: quota.percent >= 75 ? `${Math.round(quota.percent)}% · ${label}` : label,
           title: `${baseTitle}\n${quota.lines.join("\n")}`,
           tone: quotaTone ?? tone,
         }
