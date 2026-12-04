@@ -376,6 +376,51 @@ describe("ClaudeBridgeManager", () => {
     bridge.disposeAll()
   })
 
+  test("passes --chrome only when Claude in Chrome is enabled and keeps it across resetSession", async () => {
+    mkdirSync(join(tempRoot, ".claude1"))
+    const spawnedArgs: string[][] = []
+    const bridge = new ClaudeBridgeManager({
+      homeDir: tempRoot,
+      cwd: tempRoot,
+      spawnFn: ((_cmd: string, args: string[]) => {
+        spawnedArgs.push(args)
+        const proc = makeFakeProc()
+        queueMicrotask(() => {
+          proc.stdout.end(`${JSON.stringify({ type: "result", is_error: false, result: "ok" })}
+`)
+          proc.stderr.end()
+          proc.exitCode = 0
+          proc.emit("close", 0)
+        })
+        return proc
+      }) as any,
+    })
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const run = () =>
+      lm.doGenerate({
+        headers: { "x-opencode-session-id": "ses-chrome" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "Go" }] }],
+      } as any)
+
+    expect(bridge.getState("ses-chrome", "claude1").chrome).toBe(false)
+    await run()
+    expect(spawnedArgs[0]).not.toContain("--chrome")
+
+    expect(bridge.setChrome("ses-chrome", "claude1", true).chrome).toBe(true)
+    await run()
+    expect(spawnedArgs[1]).toContain("--chrome")
+
+    expect(bridge.resetSession("ses-chrome", "claude1").chrome).toBe(true)
+    await run()
+    expect(spawnedArgs[2]).toContain("--chrome")
+
+    bridge.setChrome("ses-chrome", "claude1", false)
+    await run()
+    expect(spawnedArgs[3]).not.toContain("--chrome")
+    expect(spawnedArgs[3]).not.toContain("--no-chrome")
+    bridge.disposeAll()
+  })
+
   test("performs plain-text cross-model handoff when switching back after foreign turns", async () => {
     mkdirSync(join(tempRoot, ".claude1"))
 
@@ -656,6 +701,13 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
       {} as any,
     )
     expect(updatedMode.mode).toBe("plan")
+    expect(updatedMode.chrome).toBe(false)
+
+    const updatedChrome = await registeredRpc!.handlers.setChrome(
+      { sessionID: "s1", profileId: "claude2", enabled: true },
+      {} as any,
+    )
+    expect(updatedChrome).toMatchObject({ chrome: true, mode: "plan" })
 
     const resetOut = await registeredRpc!.handlers.resetSession(
       { sessionID: "s1", profileId: "claude2" },

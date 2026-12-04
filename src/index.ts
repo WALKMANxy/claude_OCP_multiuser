@@ -762,6 +762,15 @@ export default Plugin.define({
         return bridge.setMode(sessionID, profileId, mode)
       },
 
+      setChrome: async (input) => {
+        const { sessionID, profileId, enabled } = input as {
+          sessionID: string
+          profileId: string
+          enabled: boolean
+        }
+        return bridge.setChrome(sessionID, profileId, enabled)
+      },
+
       resetSession: async (input) => {
         const { sessionID, profileId } = input as { sessionID: string; profileId: string }
         return bridge.resetSession(sessionID, profileId)

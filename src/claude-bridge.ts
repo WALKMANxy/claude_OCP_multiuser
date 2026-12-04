@@ -86,6 +86,8 @@ interface ManagedSession {
   profile: ClaudeProfileInfo
   mode: ClaudeApprovalMode
   modeExplicit: boolean
+  /** When true, `--chrome` is passed to `claude -p` (Claude in Chrome). Survives resetSession. */
+  chrome: boolean
   lastError: string | null
   activeProc?: ChildProcess
 }
@@ -693,6 +695,7 @@ export class ClaudeBridgeManager {
         profile,
         mode: "auto",
         modeExplicit: false,
+        chrome: false,
         lastError: null,
       }
       this.sessions.set(key, session)
@@ -787,6 +790,7 @@ export class ClaudeBridgeManager {
       profileId: profile.id,
       profileName: profile.name,
       mode: session.mode,
+      chrome: session.chrome,
       busy,
       connected: busy || Boolean(claudeSessionId),
       claudeSessionId,
@@ -800,6 +804,13 @@ export class ClaudeBridgeManager {
     const session = this.getOrCreateSession(sessionID, profile)
     session.mode = mode
     session.modeExplicit = true
+    return this.getState(sessionID, profileId)
+  }
+
+  setChrome(sessionID: string, profileId: string, enabled: boolean): ClaudeSessionState {
+    const profile = this.requireProfile(profileId)
+    const session = this.getOrCreateSession(sessionID, profile)
+    session.chrome = Boolean(enabled)
     return this.getState(sessionID, profileId)
   }
 
@@ -942,6 +953,10 @@ export class ClaudeBridgeManager {
           "--permission-mode",
           mapApprovalModeToCliFlag(effectiveMode),
         ]
+
+        if (session.chrome) {
+          cliArgs.push("--chrome")
+        }
 
         if (resumeSessionId) {
           cliArgs.push("--resume", resumeSessionId)

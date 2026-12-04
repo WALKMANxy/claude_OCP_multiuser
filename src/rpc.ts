@@ -135,6 +135,8 @@ export interface ClaudeSessionState {
   readonly profileId: string
   readonly profileName: string
   readonly mode: ClaudeApprovalMode
+  /** Claude in Chrome (`claude --chrome`) enabled for this session. */
+  readonly chrome: boolean
   readonly busy: boolean
   readonly connected: boolean
   readonly claudeSessionId: string | null
@@ -270,6 +272,7 @@ const sessionStateSchema = {
     profileId: { type: "string" },
     profileName: { type: "string" },
     mode: approvalModeSchema,
+    chrome: { type: "boolean" },
     busy: { type: "boolean" },
     connected: { type: "boolean" },
     claudeSessionId: nullableStringSchema,
@@ -281,6 +284,7 @@ const sessionStateSchema = {
     "profileId",
     "profileName",
     "mode",
+    "chrome",
     "busy",
     "connected",
     "claudeSessionId",
@@ -368,6 +372,19 @@ export const ClaudeMultiuserRpc = Rpc.define({
           mode: approvalModeSchema,
         },
         required: ["sessionID", "profileId", "mode"],
+        additionalProperties: false,
+      } as const,
+      output: sessionStateSchema,
+    },
+    setChrome: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          profileId: { type: "string" },
+          enabled: { type: "boolean" },
+        },
+        required: ["sessionID", "profileId", "enabled"],
         additionalProperties: false,
       } as const,
       output: sessionStateSchema,
