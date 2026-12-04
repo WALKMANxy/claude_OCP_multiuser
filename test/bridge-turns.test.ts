@@ -8,6 +8,7 @@ import {
   COMPACTION_NOTE,
   annotateForeignCheckpoint,
   buildHandoffHistory,
+  PLUGIN_RELOAD_NOTICE,
   findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   lastTurnIsOwnReply,
@@ -404,12 +405,49 @@ describe("B0 review fixes", () => {
     // The matching call is in an earlier assistant message.
     messages.unshift({ role: "assistant", content: [{ type: "tool-call", id: "toolu_01A", name: "Bash", input: {}, providerExecuted: true }] })
     flattenClaudeToolPartsForForeignModel(messages, new Set(["claude1"]))
-    expect(messages.map((m) => m.role)).toEqual(["assistant", "assistant", "tool"])
-    expect(messages[1].content[0].text).toContain("[Bash result] ok")
-    expect(messages[2].content.map((p: any) => p.id)).toEqual(["call_other"])
+    // Remaining results stay right after their calls; the rewritten text follows them.
+    expect(messages.map((m) => m.role)).toEqual(["assistant", "tool", "assistant"])
+    expect(messages[1].content.map((p: any) => p.id)).toEqual(["call_other"])
+    expect(messages[2].content[0].text).toContain("[Bash result] ok")
   })
 
   test("a handoff with no budget emits no checkpoint fragment", () => {
     expect(buildHandoffHistory([checkpoint("cp1"), userMsg("a")] as any, { maxChars: 0 })).toEqual([])
+  })
+})
+
+describe("B0/B1 second review fixes", () => {
+  test("a result followed only by telemetry still finishes with that result", async () => {
+    const { bridge } = makeBridge((proc) => {
+      line(proc, { type: "system", subtype: "init", session_id: "cs-t" })
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "Visible text" })
+      line(proc, { type: "system", subtype: "hook_response", hook_name: "Stop" })
+      exit(proc, 0)
+    })
+    const parts = await readAll(
+      (await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({ headers: { "x-opencode-session-id": "s-tel" }, prompt: [userMsg("go")] } as any)).stream,
+    )
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("Visible text")
+    expect(parts.at(-1)).toMatchObject({ type: "finish" })
+    expect(parts.at(-1).finishReason.raw).not.toBe("eof")
+  })
+
+  test("a local notice inside a real reply is dropped from the handoff, the reply text is kept", () => {
+    const withMeta = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Real work so far" },
+        { type: "text", text: PLUGIN_RELOAD_NOTICE, providerOptions: { claude1: { localStatus: true } } },
+      ],
+    }
+    // After a model switch the metadata is gone; the notice is recognised by its text.
+    const stripped = { role: "assistant", content: [{ type: "text", text: "More work" }, { type: "text", text: PLUGIN_RELOAD_NOTICE }] }
+    const limit = { role: "assistant", content: [{ type: "text", text: "Claude 1: 5-hour limit reached, resets Dec 4, 3:00 PM (in 2h 0m). Switch to another Claude profile to continue." }] }
+    const lines = buildHandoffHistory([userMsg("a"), withMeta, userMsg("b"), stripped, userMsg("c"), limit] as any, { maxChars: 10_000, profileId: "claude1" })
+    const text = lines.join("\n")
+    expect(text).toContain("Real work so far")
+    expect(text).toContain("More work")
+    expect(text).not.toContain("plugin was reloaded")
+    expect(text).not.toContain("limit reached")
   })
 })

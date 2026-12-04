@@ -404,6 +404,7 @@ export const ClaudeMultiuserRpc = Rpc.define({
         properties: {
           profileId: { type: "string" },
           force: { type: "boolean" },
+          cachedOnly: { type: "boolean" },
         },
         required: ["profileId"],
         additionalProperties: false,

@@ -979,7 +979,7 @@ interface ClaudeMultiuserRpcClient {
     options?: RpcCallOptions,
   ): Promise<ClaudeSessionState>
   getUsage(
-    input: { readonly profileId: string; readonly force?: boolean },
+    input: { readonly profileId: string; readonly force?: boolean; readonly cachedOnly?: boolean },
     options?: RpcCallOptions,
   ): Promise<ClaudeUsageSummary>
   addProfile(
@@ -1799,10 +1799,17 @@ export default Plugin.define({
           "usageChanged",
           (evt) => {
             const profileId = evt?.data?.profileId
-            // Only refresh a card that has been shown; the server overlays the fresh
-            // stream snapshot on its cached /usage data, so this spawns nothing.
-            if (!profileId || !usageSignals.has(profileId)) return
-            void loadUsage(profileId, currentSessionTarget()?.directory, false)
+            // Only a card that has been shown, and only from the server's cache with the fresh
+            // stream snapshot on top: this never spawns `claude -p /usage`.
+            if (!profileId || !usageSignals.has(profileId) || usagePromises.has(profileId)) return
+            void getRpc()
+              .getUsage({ profileId, cachedOnly: true }, buildOpts(currentSessionTarget()?.directory))
+              .then((res: ClaudeUsageSummary) => {
+                if (ctx.signal.aborted || res.error || res.buckets.length === 0) return
+                if (usagePromises.has(profileId)) return
+                usageSignals.get(profileId)?.[1](res)
+              })
+              .catch(() => {})
           },
           { signal: ctx.signal },
         ),

@@ -2126,7 +2126,11 @@ function createClaudeUsageFetcher(options) {
       inFlight.clear();
     }
   };
-  return Object.assign(getUsage, { invalidate });
+  const peek = (profileId) => {
+    const cached = cache.get(profileId);
+    return cached && !cached.error ? cached : void 0;
+  };
+  return Object.assign(getUsage, { invalidate, peek });
 }
 const SHIM_MANAGED_MARKER = "Managed by claude-opencode-multiuser";
 const EXIT_OK = 0;

@@ -823,7 +823,15 @@ export default Plugin.define({
       },
 
       getUsage: async (input) => {
-        const { profileId, force } = input as { profileId: string; force?: boolean }
+        const { profileId, force, cachedOnly } = input as { profileId: string; force?: boolean; cachedOnly?: boolean }
+        if (cachedOnly) {
+          // Live refresh after a stream snapshot: never spawns `claude -p /usage`.
+          const cached = getUsage.peek(profileId)
+          if (!cached) {
+            return { profileId, fetchedAt: 0, buckets: [], activity: [], credentialExpiresAt: null, error: null }
+          }
+          return applyRateLimitSnapshot(cached, bridge.getRateLimitSnapshot(profileId))
+        }
         // Session and weekly bars from the latest stream snapshot when it is newer.
         return applyRateLimitSnapshot(await getUsage(profileId, Boolean(force)), bridge.getRateLimitSnapshot(profileId))
       },

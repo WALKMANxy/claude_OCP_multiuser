@@ -58,6 +58,8 @@ export interface ClaudeUsageFetcherOptions {
 export interface ClaudeUsageFetcher {
   (profileId: string, force?: boolean): Promise<ClaudeUsageSummary>
   invalidate(profileId?: string): void
+  /** The last successful summary for a profile, whatever its age; never spawns. */
+  peek(profileId: string): ClaudeUsageSummary | undefined
 }
 
 function clampPercent(value: number): number {
@@ -377,7 +379,12 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
     }
   }
 
-  return Object.assign(getUsage, { invalidate })
+  const peek = (profileId: string): ClaudeUsageSummary | undefined => {
+    const cached = cache.get(profileId)
+    return cached && !cached.error ? cached : undefined
+  }
+
+  return Object.assign(getUsage, { invalidate, peek })
 }
 
 /** Latest rate-limit state Claude Code reported in its stream (`rate_limit_event`). */

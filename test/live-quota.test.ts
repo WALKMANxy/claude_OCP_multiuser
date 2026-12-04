@@ -148,3 +148,70 @@ describe("live quota through the bridge", () => {
     expect(bridge.getState("s-limit", "claude1").lastError).toContain("5-hour limit reached")
   })
 })
+
+describe("rate-limit notice scope", () => {
+  const run = async (bridge: ClaudeBridgeManager, sid: string) =>
+    readAll(
+      (
+        await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+          headers: { "x-opencode-session-id": sid },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        } as any)
+      ).stream,
+    )
+
+  test("a rejection from an earlier turn does not relabel a later, unrelated error", async () => {
+    let turn = 0
+    const bridge = new ClaudeBridgeManager({
+      homeDir: root,
+      cwd: root,
+      platform: "linux",
+      execFileFn: (() => {}) as any,
+      spawnFn: (() => {
+        const proc = makeFakeProc()
+        const lines =
+          turn++ === 0
+            ? [{ type: "rate_limit_event", rate_limit_info: recordedInfo(1, 0.5, "rejected") }, { type: "result", is_error: true, result: "limit" }]
+            : [{ type: "result", is_error: true, result: "API Error: 500 overloaded" }]
+        queueMicrotask(() => {
+          for (const l of lines) proc.stdout.write(`${JSON.stringify(l)}\n`)
+          proc.stdout.end()
+          proc.stderr.end()
+          proc.exitCode = 1
+          proc.emit("close", 1)
+        })
+        return proc
+      }) as any,
+    })
+    await run(bridge, "s-a")
+    await new Promise((r) => setTimeout(r, 5))
+    const parts = await run(bridge, "s-b")
+    expect(parts.some((p) => p.type === "error")).toBe(true)
+    expect(parts.some((p) => p.finishReason?.raw === "rate_limited")).toBe(false)
+  })
+
+  test("overall allowed with one rejected window is not a usage-limit stop", async () => {
+    const info = recordedInfo(0.5, 0.5, "allowed")
+    ;(info.unifiedWindows.five_hour as any).status = "rejected"
+    const bridge = makeBridge([
+      { type: "rate_limit_event", rate_limit_info: info },
+      { type: "result", is_error: true, result: "something else" },
+    ])
+    const parts = await run(bridge, "s-c")
+    expect(parts.some((p) => p.type === "error")).toBe(true)
+  })
+
+  test("identical snapshots notify once", async () => {
+    const notified: string[] = []
+    const bridge = makeBridge(
+      [
+        { type: "rate_limit_event", rate_limit_info: recordedInfo(0.3, 0.5) },
+        { type: "rate_limit_event", rate_limit_info: recordedInfo(0.3, 0.5) },
+        { type: "result", subtype: "success", is_error: false, result: "ok" },
+      ],
+      (id) => notified.push(id),
+    )
+    await run(bridge, "s-d")
+    expect(notified).toEqual(["claude1"])
+  })
+})

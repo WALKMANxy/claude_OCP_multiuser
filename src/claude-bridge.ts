@@ -298,19 +298,44 @@ function isCheckpointMessage(msg: any): boolean {
   return msg?.role === "user" && isCheckpointText(plainMessageText(msg))
 }
 
-/** A local status reply from any provider (never conversation). */
-function isAnyLocalStatus(msg: any): boolean {
-  const holders = [msg, ...(Array.isArray(msg?.content) ? msg.content : [])]
-  for (const holder of holders) {
-    for (const key of ["providerMetadata", "providerOptions"]) {
-      const byProvider = holder?.[key]
-      if (!byProvider || typeof byProvider !== "object") continue
-      for (const meta of Object.values(byProvider)) {
-        if (meta && typeof meta === "object" && (meta as any).localStatus === true) return true
-      }
+export const PLUGIN_RELOAD_NOTICE =
+  "Interrupted: the Claude multiuser plugin was reloaded (for example after a file change or an update). Your Claude session is kept; send a message to continue."
+/** Notices the bridge appends to a reply; recognised by text when a model switch stripped their metadata. */
+const LOCAL_NOTICE_RE =
+  /^(?:Interrupted: the Claude multiuser plugin was reloaded\b.*|[^\n]{1,200}: (?:5-hour limit|weekly limit|usage limit) reached\b.*Switch to another Claude profile to continue\.)$/s
+
+function hasLocalStatusMeta(holder: any, profileId?: string): boolean {
+  if (!holder || typeof holder !== "object") return false
+  for (const key of ["providerMetadata", "providerOptions"]) {
+    const byProvider = holder[key]
+    if (!byProvider || typeof byProvider !== "object") continue
+    const metas = profileId ? [byProvider[profileId]] : Object.values(byProvider)
+    for (const meta of metas) {
+      if (meta && typeof meta === "object" && (meta as any).localStatus === true) return true
     }
   }
   return false
+}
+
+/** A part the plugin produced itself (status text), never conversation. */
+function isLocalNoticePart(part: any, profileId?: string): boolean {
+  if (hasLocalStatusMeta(part, profileId)) return true
+  return part?.type === "text" && typeof part.text === "string" && LOCAL_NOTICE_RE.test(part.text.trim())
+}
+
+/**
+ * A message that is entirely local status (a plugin reply). A real reply that ends with a
+ * local notice is still a real reply; its notice parts are dropped by extractTextOnly.
+ */
+function isWhollyLocal(msg: any, profileId?: string): boolean {
+  if (hasLocalStatusMeta(msg, profileId)) return true
+  if (!Array.isArray(msg?.content) || msg.content.length === 0) return false
+  return msg.content.every((part: any) => isLocalNoticePart(part, profileId))
+}
+
+/** A local status reply from any provider (never conversation). */
+function isAnyLocalStatus(msg: any): boolean {
+  return isWhollyLocal(msg)
 }
 
 /**
@@ -551,7 +576,14 @@ function extractTextOnly(content: unknown): string {
   if (typeof content === "string") return content.trim()
   if (!Array.isArray(content)) return ""
   return content
-    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() && annotationId(p) === undefined)
+    .filter(
+      (p: any) =>
+        p?.type === "text" &&
+        typeof p.text === "string" &&
+        p.text.trim() &&
+        annotationId(p) === undefined &&
+        !isLocalNoticePart(p),
+    )
     .map((p: any) => p.text.trim())
     .join("\n")
     .trim()
@@ -637,16 +669,7 @@ export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAt
 }
 
 function isLocalStatusMessage(msg: LanguageModelV3Prompt[number], profileId: string): boolean {
-  const check = (holder: any): boolean => {
-    if (!holder || typeof holder !== "object") return false
-    const meta = holder.providerMetadata?.[profileId] ?? holder.providerOptions?.[profileId]
-    return Boolean(meta && typeof meta === "object" && meta.localStatus === true)
-  }
-  if (check(msg)) return true
-  if (check((msg as any).providerOptions)) return true
-  if (check((msg as any).providerMetadata)) return true
-  if (!Array.isArray(msg.content)) return false
-  return msg.content.some((part: any) => Boolean(part && typeof part === "object" && check(part)))
+  return isWhollyLocal(msg, profileId)
 }
 
 function hasProfileMarker(msg: LanguageModelV3Prompt[number], profileId: string): boolean {
@@ -1017,13 +1040,13 @@ export function flattenClaudeToolPartsForForeignModel(messages: any[], profileId
       const merged = mergeAdjacentTextParts(next)
       if (msg.role === "tool") {
         // A tool message may only hold tool results: move the rewritten text into its own
-        // assistant message right before any results that stay.
+        // assistant message right after the results that stay (they must follow their calls).
         const text = merged.filter((p: any) => p?.type !== "tool-result")
         const results = merged.filter((p: any) => p?.type === "tool-result")
         if (results.length === 0) {
           messages[i] = { ...msg, role: "assistant", content: text.length > 0 ? text : [{ type: "text", text: "[Prior assistant step]" }] }
         } else {
-          messages.splice(i, 1, { role: "assistant", content: text }, { ...msg, content: results })
+          messages.splice(i, 1, { ...msg, content: results }, { role: "assistant", content: text })
           i++
         }
         continue
@@ -1366,6 +1389,7 @@ export class ClaudeBridgeManager {
     for (const profile of this.profileList) {
       if (this.sessions.has(this.sessionKey(profile.id, sessionID))) return true
       if (this.getStoredClaudeSessionId(profile.id, sessionID)) return true
+      if (this.sessionSettings.get(profile.id)?.[sessionID]) return true
     }
     return false
   }
@@ -1439,19 +1463,29 @@ export class ClaudeBridgeManager {
   private recordRateLimit(profileId: string, info: unknown): void {
     const snapshot = parseRateLimitInfo(info)
     if (!snapshot) return
+    const previous = this.rateLimits.get(profileId)
     this.rateLimits.set(profileId, snapshot)
+    const key = (s: ClaudeRateLimitSnapshot | undefined) =>
+      s && JSON.stringify([s.status, s.rateLimitType, s.resetsAt, s.windows])
+    if (key(previous) === key(snapshot)) return
     try {
       this.onRateLimit?.(profileId, snapshot)
     } catch {}
   }
 
-  /** A clear message when Claude Code rejected the turn on a usage limit, else null. */
-  private rateLimitMessage(profile: ClaudeProfileInfo): string | null {
+  /**
+   * A clear message when Claude Code rejected this turn on a usage limit, else null. Only a
+   * snapshot reported during this turn with an overall `rejected` status counts.
+   */
+  private rateLimitMessage(profile: ClaudeProfileInfo, turnStartedAt: number): string | null {
     const snapshot = this.rateLimits.get(profile.id)
-    if (!snapshot) return null
+    if (!snapshot || snapshot.at < turnStartedAt || snapshot.status !== "rejected") return null
     const names: Record<string, string> = { five_hour: "5-hour limit", seven_day: "weekly limit" }
-    const rejected = Object.entries(snapshot.windows).find(([, w]) => w.status === "rejected")
-    if (!rejected && snapshot.status !== "rejected") return null
+    const typed = snapshot.rateLimitType ? snapshot.windows[snapshot.rateLimitType] : undefined
+    const rejected: [string, { resetsAt?: number }] | undefined =
+      snapshot.rateLimitType && typed?.status === "rejected"
+        ? [snapshot.rateLimitType, typed]
+        : Object.entries(snapshot.windows).find(([, w]) => w.status === "rejected")
     const [name, window] = rejected ?? [snapshot.rateLimitType ?? "", { resetsAt: snapshot.resetsAt }]
     const label = names[name] ?? "usage limit"
     const resetsAt = window.resetsAt ?? snapshot.resetsAt
@@ -1692,6 +1726,7 @@ export class ClaudeBridgeManager {
             let rl: ReturnType<typeof createInterface> | undefined
             /** Last successful `result` line; the turn ends when the process exits. */
             let pendingResult: any = null
+            const turnStartedAt = Date.now()
             let resultGraceTimer: ReturnType<typeof setTimeout> | undefined
 
             const safeEnqueue = (part: LanguageModelV3StreamPart) => {
@@ -1745,8 +1780,7 @@ export class ClaudeBridgeManager {
                 safeEnqueue({
                   type: "text-delta",
                   id: noticeId,
-                  delta:
-                    "Interrupted: the Claude multiuser plugin was reloaded (for example after a file change or an update). Your Claude session is kept; send a message to continue.",
+                  delta: PLUGIN_RELOAD_NOTICE,
                   providerMetadata: localStatusMeta,
                 })
                 safeEnqueue({ type: "text-end", id: noticeId, providerMetadata: localStatusMeta })
@@ -1812,7 +1846,12 @@ export class ClaudeBridgeManager {
                 }
 
                 if (msg?.type !== "result") {
-                  if (pendingResult) {
+                  const rerun =
+                    msg?.type === "assistant" ||
+                    msg?.type === "user" ||
+                    msg?.type === "stream_event" ||
+                    (msg?.type === "system" && msg?.subtype === "init")
+                  if (pendingResult && rerun) {
                     // More output after a result (e.g. the main agent re-running after a
                     // background subagent finished): keep streaming until the process exits.
                     // That earlier result no longer describes how the turn ends; only a later
@@ -1828,7 +1867,7 @@ export class ClaudeBridgeManager {
                 if (msg.is_error) {
                   finished = true
                   translator.finalize("failed")
-                  const limitText = bridge.rateLimitMessage(activeProfile)
+                  const limitText = bridge.rateLimitMessage(activeProfile, turnStartedAt)
                   if (limitText) {
                     // A usage limit, not a failure: say which limit and when it resets.
                     if (!ephemeral) session.lastError = limitText
