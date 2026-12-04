@@ -59,7 +59,7 @@ import {
   type ClaudeSubmitLoginCodeInput,
   type ClaudeSubmitLoginCodeOutput,
 } from "./rpc.js"
-import { applyRateLimitSnapshot, createClaudeUsageFetcher, type ClaudeUsageRunner } from "./usage.js"
+import { applyRateLimitSnapshot, createClaudeUsageFetcher, liveQuotaFromSnapshot, type ClaudeUsageRunner } from "./usage.js"
 
 const PACKAGE_ID = "aisdk:claude-multiuser"
 const DEFAULT_WATCH_DEBOUNCE_MS = 150
@@ -322,8 +322,8 @@ export default Plugin.define({
       execFileFn: execFileFnOpt,
       resolveBinaryFn: resolveBinaryFnOpt,
       // Live quota: Claude Code reports rate-limit data on every turn; tell the GUI to refresh.
-      onRateLimit: (profileId) => {
-        void emitRpcEvent("usageChanged", { profileId })
+      onRateLimit: (profileId, snapshot) => {
+        void emitRpcEvent("usageChanged", { profileId, live: liveQuotaFromSnapshot(snapshot) as any })
       },
     })
 
@@ -834,6 +834,12 @@ export default Plugin.define({
         }
         // Session and weekly bars from the latest stream snapshot when it is newer.
         return applyRateLimitSnapshot(await getUsage(profileId, Boolean(force)), bridge.getRateLimitSnapshot(profileId))
+      },
+
+      getLiveQuota: async (input) => {
+        const { profileId } = input as { profileId: string }
+        const snapshot = bridge.getRateLimitSnapshot(profileId)
+        return { live: snapshot ? (liveQuotaFromSnapshot(snapshot) as any) : null }
       },
 
       addProfile: async (input): Promise<ClaudeAddProfileOutput> => {

@@ -130,9 +130,27 @@ export interface ClaudeAuthChangedEvent {
   readonly auth: ClaudeProfileAuthInfo
 }
 
+/** One rate-limit window Claude Code reported in its stream, e.g. `five_hour`, `seven_day`. */
+export interface ClaudeLiveQuotaWindow {
+  readonly name: string
+  readonly usedPercent: number
+  /** Epoch seconds. */
+  readonly resetsAt: number | null
+  /** `/usage`-style reset text. */
+  readonly resetLabel: string | null
+}
+
+/** The latest rate-limit data a turn reported for a profile (free: no `/usage` run). */
+export interface ClaudeLiveQuota {
+  /** When the plugin received it (ms). */
+  readonly at: number
+  readonly windows: readonly ClaudeLiveQuotaWindow[]
+}
+
 /** New rate-limit data arrived for a profile (a turn reported it); refresh its quota card. */
 export interface ClaudeUsageChangedEvent {
   readonly profileId: string
+  readonly live?: ClaudeLiveQuota
 }
 
 export interface ClaudeSessionState {
@@ -174,6 +192,29 @@ export interface ClaudeUsageSummary {
 
 const nullableStringSchema = { anyOf: [{ type: "string" }, { type: "null" }] } as const
 const nullableNumberSchema = { anyOf: [{ type: "number" }, { type: "null" }] } as const
+
+const liveQuotaSchema = {
+  type: "object",
+  properties: {
+    at: { type: "number" },
+    windows: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          usedPercent: { type: "number" },
+          resetsAt: nullableNumberSchema,
+          resetLabel: nullableStringSchema,
+        },
+        required: ["name", "usedPercent", "resetsAt", "resetLabel"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["at", "windows"],
+  additionalProperties: false,
+} as const
 
 const approvalModeSchema = {
   type: "string",
@@ -411,6 +452,20 @@ export const ClaudeMultiuserRpc = Rpc.define({
       } as const,
       output: usageSummarySchema,
     },
+    getLiveQuota: {
+      input: {
+        type: "object",
+        properties: { profileId: { type: "string" } },
+        required: ["profileId"],
+        additionalProperties: false,
+      } as const,
+      output: {
+        type: "object",
+        properties: { live: { anyOf: [liveQuotaSchema, { type: "null" }] } },
+        required: ["live"],
+        additionalProperties: false,
+      } as const,
+    },
     addProfile: {
       input: {
         type: "object",
@@ -595,6 +650,7 @@ export const ClaudeMultiuserRpc = Rpc.define({
         type: "object",
         properties: {
           profileId: { type: "string" },
+          live: liveQuotaSchema,
         },
         required: ["profileId"],
         additionalProperties: false,

@@ -50,6 +50,7 @@ import {
   type ClaudeSubmitLoginCodeInput,
   type ClaudeSubmitLoginCodeOutput,
   type ClaudeUsageSummary,
+  type ClaudeLiveQuota,
 } from "./rpc.js"
 
 const ERROR_BACKOFF_MS = 10_000
@@ -229,6 +230,32 @@ function cleanResetLabel(raw: string): string {
 function formatResetText(raw: string): string {
   const cleaned = cleanResetLabel(raw)
   return cleaned ? `resets ${cleaned}` : ""
+}
+
+/** Quota pill icons: a circle that fills with usage, in 5% steps (drawn in currentColor, so the pill's tone colors it). */
+const QUOTA_STEP = 5
+function quotaCircleSvg(percent: number): string {
+  const outline = `<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>`
+  if (percent <= 0) return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}</svg>`
+  if (percent >= 100) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}<circle cx="8" cy="8" r="4.75" fill="currentColor"/></svg>`
+  }
+  // A wedge from 12 o'clock, clockwise: a circle of radius r stroked 2r wide, dashed to the fraction.
+  const r = 2.375
+  const circumference = 2 * Math.PI * r
+  const dash = ((percent / 100) * circumference).toFixed(3)
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}<circle cx="8" cy="8" r="${r}" fill="none" stroke="currentColor" stroke-width="${2 * r}" stroke-dasharray="${dash} ${circumference.toFixed(3)}" transform="rotate(-90 8 8)"/></svg>`
+}
+const QUOTA_ICONS: Readonly<Record<string, string>> = Object.fromEntries(
+  Array.from({ length: 100 / QUOTA_STEP + 1 }, (_, i) => [`quota${i * QUOTA_STEP}`, quotaCircleSvg(i * QUOTA_STEP)]),
+)
+
+/** Names for the stream's rate-limit windows in the pill's hover text. */
+const LIVE_WINDOW_LABELS: Readonly<Record<string, string>> = {
+  five_hour: "Current session",
+  seven_day: "Current week (all models)",
+  seven_day_opus: "Current week (Opus)",
+  seven_day_sonnet: "Current week (Sonnet)",
 }
 
 function quotaBarTone(remainingPercent: number): "ok" | "warn" | "low" {
@@ -944,7 +971,7 @@ interface ClaudeMultiuserRpcEvents {
   ): () => void
   on(
     name: "usageChanged",
-    handler: (event: { readonly data: { readonly profileId: string } }) => void | Promise<void>,
+    handler: (event: { readonly data: { readonly profileId: string; readonly live?: ClaudeLiveQuota } }) => void | Promise<void>,
     options?: { readonly signal?: AbortSignal },
   ): () => void
 }
@@ -982,6 +1009,10 @@ interface ClaudeMultiuserRpcClient {
     input: { readonly profileId: string; readonly force?: boolean; readonly cachedOnly?: boolean },
     options?: RpcCallOptions,
   ): Promise<ClaudeUsageSummary>
+  getLiveQuota(
+    input: { readonly profileId: string },
+    options?: RpcCallOptions,
+  ): Promise<{ readonly live: ClaudeLiveQuota | null }>
   addProfile(
     input: ClaudeAddProfileInput,
     options?: RpcCallOptions,
@@ -1021,6 +1052,7 @@ interface ClaudeLoginViewState {
 }
 
 export default Plugin.define({
+  icons: QUOTA_ICONS,
   setup(ctx) {
     ctx.add(Style, css)
 
@@ -1054,6 +1086,9 @@ export default Plugin.define({
       [Accessor<ClaudeUsageSummary | undefined>, Setter<ClaudeUsageSummary | undefined>]
     >()
     const usageLoadingSignals = new Map<string, [Accessor<boolean>, Setter<boolean>]>()
+    /** Rate-limit data from turns (free, no `/usage` run): drives the pill's quota circle. */
+    const liveQuotaSignals = new Map<string, [Accessor<ClaudeLiveQuota | undefined>, Setter<ClaudeLiveQuota | undefined>]>()
+    const liveQuotaRequested = new Set<string>()
     const usagePromises = new Map<string, Promise<ClaudeUsageSummary | undefined>>()
 
     const authSignals = new Map<
@@ -1086,6 +1121,15 @@ export default Plugin.define({
       if (!entry) {
         entry = createSignal<ClaudeSessionState | undefined>(undefined)
         sessionSignals.set(key, entry)
+      }
+      return entry
+    }
+
+    const getLiveQuotaSignal = (profileId: string) => {
+      let entry = liveQuotaSignals.get(profileId)
+      if (!entry) {
+        entry = createSignal<ClaudeLiveQuota | undefined>(undefined)
+        liveQuotaSignals.set(profileId, entry)
       }
       return entry
     }
@@ -1404,6 +1448,19 @@ export default Plugin.define({
           return lastFail === undefined || Date.now() - lastFail >= ERROR_BACKOFF_MS
         })()
 
+      if (!liveQuotaRequested.has(profileId)) {
+        liveQuotaRequested.add(profileId)
+        // The server keeps the last turn's rate-limit data; pick it up after a GUI reload.
+        queueMicrotask(() => {
+          void getRpc()
+            .getLiveQuota({ profileId }, buildOpts(directory))
+            .then((res: { readonly live: ClaudeLiveQuota | null }) => {
+              const [read, set] = getLiveQuotaSignal(profileId)
+              if (res.live && (!read() || res.live.at > read()!.at)) set(res.live)
+            })
+            .catch(() => liveQuotaRequested.delete(profileId))
+        })
+      }
       if (!needState && !needAuth) return
       queueMicrotask(() => {
         untrack(() => {
@@ -1799,6 +1856,11 @@ export default Plugin.define({
           "usageChanged",
           (evt) => {
             const profileId = evt?.data?.profileId
+            const live = evt?.data?.live
+            if (profileId && live) {
+              const [read, set] = getLiveQuotaSignal(profileId)
+              if (!read() || live.at >= read()!.at) set(live)
+            }
             // Only a card that has been shown, and only from the server's cache with the fresh
             // stream snapshot on top: this never spawns `claude -p /usage`.
             if (!profileId || !usageSignals.has(profileId) || usagePromises.has(profileId)) return
@@ -3212,6 +3274,33 @@ export default Plugin.define({
       )
     }
 
+    /** Highest percent used across a profile's limits, and one hover line per limit. */
+    const quotaView = (profileId: string): { readonly percent: number; readonly lines: readonly string[] } | undefined => {
+      const live = getLiveQuotaSignal(profileId)[0]()
+      const usage = getUsageSignal(profileId)[0]()
+      // `/usage` data (with the stream's newer numbers overlaid by the server) has every
+      // bucket; the stream alone has the session and weekly windows.
+      if (usage && !usage.error && usage.buckets.length > 0 && (!live || usage.fetchedAt >= live.at)) {
+        return {
+          percent: Math.max(...usage.buckets.map((b) => b.usedPercent)),
+          lines: usage.buckets.map((b) => {
+            const reset = formatResetText(b.resetLabel)
+            return `${b.label}: ${Math.round(b.usedPercent)}% used${reset ? `, ${reset}` : ""}`
+          }),
+        }
+      }
+      if (live && live.windows.length > 0) {
+        return {
+          percent: Math.max(...live.windows.map((w) => w.usedPercent)),
+          lines: live.windows.map((w) => {
+            const name = LIVE_WINDOW_LABELS[w.name] ?? w.name.replace(/_/g, " ")
+            const reset = w.resetLabel ? formatResetText(w.resetLabel) : ""
+            return `${name}: ${w.usedPercent}% used${reset ? `, ${reset}` : ""}`
+          }),
+        }
+      }
+      return undefined
+    }
     ctx.add(ComposerPill, {
       id: "controls",
       order: 1000,
@@ -3253,14 +3342,23 @@ export default Plugin.define({
           status = "Connected"
         }
 
-        return {
-          icon: "brain",
-          label,
-          title: `${profileName} — ${status}`,
-          tone,
+        // Quota circle (like Claude Desktop): fills with the most-used limit, yellow from 75%,
+        // red from 90%; the hover text lists every limit. Without data yet: the plain icon.
+        const baseTitle = `${profileName} — ${status}`
+        const quota = untrack(() => quotaView(providerID))
+        if (!quota) {
+          return { icon: "brain", label, title: baseTitle, tone }
         }
-      },
-      menu: (input) => ClaudeControlsPopover(input),
+        const step = Math.min(100, Math.max(0, Math.round(quota.percent / QUOTA_STEP) * QUOTA_STEP))
+        const quotaTone: ComposerPillTone | undefined =
+          quota.percent >= 90 ? "danger" : quota.percent >= 75 ? "warning" : undefined
+        return {
+          icon: (ctx.icons as Readonly<Record<string, NonNullable<ComposerPillView["icon"]>>>)[`quota${step}`] ?? "brain",
+          label,
+          title: `${baseTitle}\n${quota.lines.join("\n")}`,
+          tone: quotaTone ?? tone,
+        }
+      },      menu: (input) => ClaudeControlsPopover(input),
     })
 
     const resolveTargetProfileId = async (directory?: string): Promise<string | undefined> => {

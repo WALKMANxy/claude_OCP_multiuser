@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager } from "../src/claude-bridge.js"
-import { applyRateLimitSnapshot, parseRateLimitInfo } from "../src/usage.js"
+import { applyRateLimitSnapshot, formatResetTime, liveQuotaFromSnapshot, parseRateLimitInfo, utilizationPercent } from "../src/usage.js"
 
 /** Shape recorded from Claude Code 2.1.332 (`rate_limit_event`). */
 const recordedInfo = (fiveHour: number, sevenDay: number, status = "allowed") => ({
@@ -213,5 +213,31 @@ describe("rate-limit notice scope", () => {
     )
     await run(bridge, "s-d")
     expect(notified).toEqual(["claude1", "claude1"])
+  })
+})
+
+describe("quota display", () => {
+  test("percent used rounds up like /usage, without float noise", () => {
+    expect(utilizationPercent(0.081)).toBe(9)
+    expect(utilizationPercent(0.08)).toBe(8)
+    expect(utilizationPercent(0.12)).toBe(12)
+    expect(utilizationPercent(0)).toBe(0)
+    expect(utilizationPercent(1.2)).toBe(100)
+  })
+
+  test("reset times use /usage's style", () => {
+    // 2026-12-10T07:00:00Z is 8am in Rome; 2026-12-05T15:30:00Z is 4:30pm.
+    expect(formatResetTime(Date.UTC(2026, 11, 10, 7, 0) / 1000, "Europe/Rome")).toBe("Dec 10, 8am (Europe/Rome)")
+    expect(formatResetTime(Date.UTC(2026, 11, 5, 15, 30) / 1000, "Europe/Rome")).toBe("Dec 5, 4:30pm (Europe/Rome)")
+  })
+
+  test("the live view lists each window with its percent and reset", () => {
+    const live = liveQuotaFromSnapshot(parseRateLimitInfo(recordedInfo(0.081, 0.5), 1234)!)
+    expect(live.at).toBe(1234)
+    expect(live.windows.map((w) => [w.name, w.usedPercent])).toEqual([
+      ["five_hour", 9],
+      ["seven_day", 50],
+    ])
+    expect(live.windows[0].resetLabel).toContain("(")
   })
 })

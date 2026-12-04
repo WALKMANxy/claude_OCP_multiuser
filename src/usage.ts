@@ -9,6 +9,7 @@ import {
 } from "./claude-binary.js"
 import type {
   ClaudeActivityWindow,
+  ClaudeLiveQuota,
   ClaudeQuotaBucket,
   ClaudeUsageSummary,
 } from "./rpc.js"
@@ -424,19 +425,45 @@ export function parseRateLimitInfo(info: unknown, at = Date.now()): ClaudeRateLi
   }
 }
 
+/** The pill/ring view of a snapshot: each window's percent used and reset, rounded like `/usage`. */
+export function liveQuotaFromSnapshot(snapshot: ClaudeRateLimitSnapshot): ClaudeLiveQuota {
+  const windows = Object.entries(snapshot.windows)
+    .filter(([, w]) => w.utilization !== undefined)
+    .map(([name, w]) => ({
+      name,
+      usedPercent: utilizationPercent(w.utilization!),
+      resetsAt: w.resetsAt ?? null,
+      resetLabel: w.resetsAt !== undefined ? formatResetTime(w.resetsAt) : null,
+    }))
+  return { at: snapshot.at, windows }
+}
+
 /** Which `/usage` bucket each stream window updates. */
 const WINDOW_TO_BUCKET: Readonly<Record<string, string>> = {
   five_hour: "current-session",
   seven_day: "current-week-all-models",
 }
 
-export function formatResetTime(epochSeconds: number): string {
-  return new Date(epochSeconds * 1000).toLocaleString("en-US", {
+/** A reset time in `/usage`'s style, e.g. `Dec 10, 8am (Europe/Rome)` or `Dec 5, 4:30pm (Europe/Rome)`. */
+export function formatResetTime(epochSeconds: number, timeZone?: string): string {
+  const zone = timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
+  const parts = new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
-  })
+    hour12: true,
+    timeZone: zone,
+  }).formatToParts(new Date(epochSeconds * 1000))
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? ""
+  const minute = get("minute")
+  const time = `${get("hour")}${minute && minute !== "00" ? `:${minute}` : ""}${get("dayPeriod").toLowerCase()}`
+  return `${get("month")} ${get("day")}, ${time}${zone ? ` (${zone})` : ""}`
+}
+
+/** Percent used from a 0..1 utilization, rounded up like `/usage` (0.081 -> 9). */
+export function utilizationPercent(utilization: number): number {
+  return clampPercent(Math.ceil(utilization * 100 - 1e-9))
 }
 
 /**
@@ -454,7 +481,7 @@ export function applyRateLimitSnapshot(
     const w = windowName ? snapshot.windows[windowName] : undefined
     if (!w || w.utilization === undefined) return bucket
     changed = true
-    const usedPercent = clampPercent(w.utilization * 100)
+    const usedPercent = utilizationPercent(w.utilization)
     return {
       ...bucket,
       usedPercent,
