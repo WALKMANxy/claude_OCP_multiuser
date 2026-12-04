@@ -258,9 +258,10 @@ const LIVE_WINDOW_LABELS: Readonly<Record<string, string>> = {
   seven_day_sonnet: "Current week (Sonnet)",
 }
 
-function quotaBarTone(remainingPercent: number): "ok" | "warn" | "low" {
-  if (remainingPercent <= 15) return "low"
-  if (remainingPercent <= 40) return "warn"
+/** Bar color by percent used, like the pill's circle: yellow from 75%, red from 90%. */
+function usedBarTone(usedPercent: number): "ok" | "warn" | "low" {
+  if (usedPercent >= 90) return "low"
+  if (usedPercent >= 75) return "warn"
   return "ok"
 }
 
@@ -3193,18 +3194,16 @@ export default Plugin.define({
                   >
                     <For each={u().buckets}>
                       {(bucket) => {
-                        const remaining = Math.max(
-                          0,
-                          Math.min(100, Math.round(bucket.remainingPercent)),
-                        )
-                        const tone = quotaBarTone(remaining)
+                        // Usage, like the pill's circle: the bar fills as the limit is used.
+                        const used = Math.max(0, Math.min(100, Math.round(bucket.usedPercent)))
+                        const tone = usedBarTone(used)
                         const resetText = formatResetText(bucket.resetLabel)
                         return (
                           <div class="clm-usage-bucket">
                             <div class="clm-usage-row">
                               <span class="clm-usage-label">
                                 {bucket.label}
-                                <span class="clm-usage-pct">{`${remaining}% left`}</span>
+                                <span class="clm-usage-pct">{`${used}% used`}</span>
                               </span>
                               <Show when={resetText}>
                                 <span class="clm-usage-reset">{resetText}</span>
@@ -3214,7 +3213,7 @@ export default Plugin.define({
                               <div
                                 class="clm-usage-fill"
                                 data-tone={tone}
-                                style={{ width: `${remaining}%` }}
+                                style={{ width: `${used}%` }}
                               />
                             </div>
                           </div>
