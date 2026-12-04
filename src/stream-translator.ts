@@ -28,6 +28,12 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim()
 }
 
+/** True for `task_*` events about a subagent (as opposed to e.g. a background shell command). */
+function isAgentTask(msg: any): boolean {
+  if (typeof msg?.subagent_type === "string" && msg.subagent_type) return true
+  return msg?.task_type === undefined || msg?.task_type === "local_agent" || msg?.task_type === "remote_agent"
+}
+
 function stringifyInput(input: unknown): string {
   if (input === undefined || input === null) return "{}"
   try {
@@ -125,6 +131,8 @@ export class ClaudeStreamTranslator {
   /** Agent tool_use ids for which subagent messages were seen (so task_progress is redundant). */
   private readonly agentsWithMessages = new Set<string>()
   private readonly lastProgressTool = new Map<string, string>()
+  /** tool_use id of a background task -> "Subagent" or "Background task". */
+  private readonly taskKinds = new Map<string, string>()
   private progressQueue: string[] = []
 
   constructor(
@@ -231,7 +239,9 @@ export class ClaudeStreamTranslator {
   private handleStreamEvent(ev: any): void {
     switch (ev.type) {
       case "message_start":
-        this.pendingByIndex.clear()
+        // A new message (or a retry of an interrupted one): tool inputs still streaming from
+        // the previous message never completed, so end them without emitting a call.
+        this.discardPendingInputs()
         return
       case "content_block_start": {
         const block = ev.content_block ?? {}
@@ -275,7 +285,6 @@ export class ClaudeStreamTranslator {
       case "content_block_stop": {
         const pending = typeof ev.index === "number" ? this.pendingByIndex.get(ev.index) : undefined
         if (pending) {
-          this.pendingByIndex.delete(ev.index)
           this.emitToolCall(pending)
         } else {
           this.closeOpenBlocks()
@@ -305,8 +314,19 @@ export class ClaudeStreamTranslator {
     })
   }
 
+  private discardPendingInputs(): void {
+    for (const pending of this.pendingById.values()) {
+      this.emit({ type: "tool-input-end", id: pending.id, providerMetadata: this.meta })
+    }
+    this.pendingById.clear()
+    this.pendingByIndex.clear()
+  }
+
   private emitToolCall(pending: PendingToolInput): void {
     this.pendingById.delete(pending.id)
+    for (const [index, entry] of this.pendingByIndex) {
+      if (entry === pending) this.pendingByIndex.delete(index)
+    }
     if (this.emittedCalls.has(pending.id)) return
     let input: string
     if (pending.finalInput !== undefined) {
@@ -315,7 +335,8 @@ export class ClaudeStreamTranslator {
       try {
         input = pending.json ? JSON.stringify(JSON.parse(pending.json)) : "{}"
       } catch {
-        input = "{}"
+        // Interrupted mid-input: keep what Claude had produced so the card is not empty.
+        input = JSON.stringify({ partialInput: pending.json })
       }
     }
     if (AGENT_TOOL_NAMES.has(pending.name)) {
@@ -377,7 +398,10 @@ export class ClaudeStreamTranslator {
         if (!block || !TOOL_USE_BLOCK_TYPES.has(block.type) || typeof block.id !== "string") continue
         const pending = this.pendingById.get(block.id)
         if (pending) {
+          // The complete message arrives before content_block_stop, and the tool result can
+          // follow before the stop too: emit the call now so that result is not dropped.
           pending.finalInput = block.input
+          this.emitToolCall(pending)
         } else if (!this.emittedCalls.has(block.id)) {
           this.startToolInput(undefined, block.id, String(block.name ?? "tool"))
           const started = this.pendingById.get(block.id)
@@ -433,13 +457,20 @@ export class ClaudeStreamTranslator {
     const toolUseId = typeof msg.tool_use_id === "string" ? msg.tool_use_id : null
     switch (msg.subtype) {
       case "task_started": {
+        const isAgent = isAgentTask(msg)
         if (toolUseId) {
           this.registerAgent(toolUseId, { subagent_type: msg.subagent_type, description: msg.description })
+          this.taskKinds.set(toolUseId, isAgent ? "Subagent" : "Background task")
         }
-        const label = toolUseId ? this.labelFor(toolUseId) : String(msg.subagent_type ?? "subagent")
         const desc = typeof msg.description === "string" ? oneLine(msg.description) : ""
         const mode = msg.is_backgrounded ? " in background" : ""
-        this.queueProgress(`▸ Subagent ${label} started${mode}${desc ? `: ${desc}` : ""}`)
+        if (isAgent) {
+          const label = toolUseId ? this.labelFor(toolUseId) : String(msg.subagent_type ?? "subagent")
+          const detail = desc && desc !== label ? `: ${desc}` : ""
+          this.queueProgress(`▸ Subagent ${label} started${mode}${detail}`)
+        } else {
+          this.queueProgress(`▸ Background task started${desc ? `: ${desc}` : ""}`)
+        }
         return
       }
       case "task_progress": {
@@ -451,14 +482,15 @@ export class ClaudeStreamTranslator {
         return
       }
       case "task_notification": {
-        const label = toolUseId ? this.labelFor(toolUseId) : "subagent"
+        const kind = (toolUseId && this.taskKinds.get(toolUseId)) || (isAgentTask(msg) ? "Subagent" : "Background task")
+        const label = kind === "Subagent" ? ` ${toolUseId ? this.labelFor(toolUseId) : "subagent"}` : ""
         const status = typeof msg.status === "string" ? msg.status : "finished"
         const summary =
           typeof msg.summary === "string" && msg.summary.trim()
             ? `: ${truncate(oneLine(msg.summary), MAX_PROGRESS_SNIPPET)}`
             : ""
         const mark = status === "completed" ? "✓" : "✗"
-        this.queueProgress(`${mark} Subagent ${label} ${status}${summary}`)
+        this.queueProgress(`${mark} ${kind}${label} ${status}${summary}`)
         return
       }
     }

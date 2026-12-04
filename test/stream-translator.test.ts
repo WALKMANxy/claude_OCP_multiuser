@@ -259,12 +259,57 @@ describe("ClaudeStreamTranslator", () => {
     translator.finalize("interrupted")
     assertWellFormed(parts)
     const call = parts.find((p) => p.type === "tool-call")
-    expect(call).toMatchObject({ toolCallId: "t-bash", input: "{}" })
+    expect(call).toMatchObject({ toolCallId: "t-bash" })
+    // Interrupted mid-input: the partial JSON is kept so the tool card is not empty.
+    expect(JSON.parse(call!.input)).toEqual({ partialInput: '{"command":"sl' })
     expect(parts.at(-1)).toMatchObject({ type: "tool-result", toolCallId: "t-bash", result: "Interrupted", isError: true })
     // finalize is idempotent.
     const count = parts.length
     translator.finalize("completed")
     expect(parts.length).toBe(count)
+  })
+
+  test("keeps a tool result that arrives before content_block_stop", () => {
+    const { parts, translator, feed } = makeTranslator()
+    feed(
+      se({ type: "message_start", message: { id: "m1" } }),
+      se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "Bash" } }),
+      { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] } },
+      { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } },
+      se({ type: "content_block_stop", index: 0 }),
+    )
+    translator.finalize("completed")
+    assertWellFormed(parts)
+    expect(parts.filter((p) => p.type === "tool-call")).toHaveLength(1)
+    const results = parts.filter((p) => p.type === "tool-result")
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ toolCallId: "t1", result: "ok", isError: false })
+  })
+
+  test("drops a tool input abandoned by a restarted message", () => {
+    const { parts, translator, feed } = makeTranslator()
+    feed(
+      se({ type: "message_start", message: { id: "m1" } }),
+      se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "Bash" } }),
+      se({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"comm' } }),
+      se({ type: "message_start", message: { id: "m1-retry" } }),
+      se({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } }),
+      se({ type: "content_block_stop", index: 0 }),
+    )
+    translator.finalize("completed")
+    assertWellFormed(parts)
+    expect(parts.some((p) => p.type === "tool-call" || p.type === "tool-result")).toBe(false)
+  })
+
+  test("labels non-agent background tasks as background tasks", () => {
+    const { parts, feed } = makeTranslator()
+    feed(
+      { type: "system", subtype: "task_started", tool_use_id: "b1", task_type: "local_bash", description: "npm run dev", is_backgrounded: true },
+      { type: "system", subtype: "task_notification", tool_use_id: "b1", status: "completed" },
+    )
+    const progress = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
+    expect(progress).toBe("▸ Background task started: npm run dev\n✓ Background task completed\n")
   })
 
   test("caps large tool results", () => {
