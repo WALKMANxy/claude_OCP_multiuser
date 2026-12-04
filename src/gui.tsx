@@ -103,6 +103,11 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
 
+const CHROME_OPTIONS: ReadonlyArray<{ readonly enabled: boolean; readonly label: string }> = [
+  { enabled: false, label: "Off" },
+  { enabled: true, label: "On" },
+]
+
 function fmtErr(e: unknown): string {
   if (e instanceof Error) return e.message
   if (typeof e === "string") return e
@@ -953,6 +958,14 @@ interface ClaudeMultiuserRpcClient {
       readonly sessionID: string
       readonly profileId: string
       readonly mode: ClaudeApprovalMode
+    },
+    options?: RpcCallOptions,
+  ): Promise<ClaudeSessionState>
+  setChrome(
+    input: {
+      readonly sessionID: string
+      readonly profileId: string
+      readonly enabled: boolean
     },
     options?: RpcCallOptions,
   ): Promise<ClaudeSessionState>
@@ -2741,6 +2754,7 @@ export default Plugin.define({
     function ClaudeControlsPopover(input: ComposerPillMenuProps) {
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<ClaudeApprovalMode | null>(null)
+      const [chromeSaving, setChromeSaving] = createSignal<boolean | null>(null)
       const [resetting, setResetting] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
       const [now, setNow] = createSignal(Date.now())
@@ -2875,6 +2889,30 @@ export default Plugin.define({
         }
       }
 
+      const chromeEnabled = (): boolean => state()?.chrome ?? false
+
+      const selectChrome = async (enabled: boolean) => {
+        const pid = profileId()
+        if (!pid || chromeSaving() !== null || chromeEnabled() === enabled) return
+        const sid = sessionID()
+        const dir = directory()
+        setActionError(null)
+        setChromeSaving(enabled)
+        const key = stateKey(sid, pid)
+        const gen = nextGen(key)
+        try {
+          const next = await getRpc().setChrome(
+            { sessionID: sid, profileId: pid, enabled },
+            buildOpts(dir),
+          )
+          updateSessionState(sid, pid, next, gen)
+        } catch (err) {
+          setActionError(fmtErr(err))
+        } finally {
+          setChromeSaving(null)
+        }
+      }
+
       const handleResetSession = async () => {
         const pid = profileId()
         if (!pid || resetting()) return
@@ -2912,6 +2950,8 @@ export default Plugin.define({
 
       const modeHeadingId = `${uid}-mode`
       const modeHintId = `${uid}-mode-hint`
+      const chromeHeadingId = `${uid}-chrome`
+      const chromeHintId = `${uid}-chrome-hint`
 
       return (
         <div class="clm-pop">
@@ -2989,6 +3029,46 @@ export default Plugin.define({
             </div>
             <p id={modeHintId} class="clm-hint">
               {activeModeMeta().detail}
+            </p>
+          </div>
+
+          <div class="clm-sec">
+            <div class="clm-sec-head">
+              <span id={chromeHeadingId} class="clm-sec-title">
+                Claude in Chrome
+              </span>
+            </div>
+            <div role="group" aria-labelledby={chromeHeadingId} class="clm-mode-grid">
+              <For each={CHROME_OPTIONS}>
+                {(opt) => {
+                  const selected = () => chromeEnabled() === opt.enabled
+                  const saving = () => chromeSaving() === opt.enabled
+                  return (
+                    <button
+                      type="button"
+                      class="clm-seg-btn"
+                      aria-pressed={selected()}
+                      aria-describedby={chromeHintId}
+                      disabled={chromeSaving() !== null}
+                      onClick={() => void selectChrome(opt.enabled)}
+                    >
+                      <span>{opt.label}</span>
+                      <Show when={!saving()} fallback={<ctx.ui.Loader size="small" />}>
+                        <Show when={selected()}>
+                          <span class="clm-check-icon" aria-hidden="true">
+                            <ctx.ui.Icon name="check-small" size="small" />
+                          </span>
+                        </Show>
+                      </Show>
+                    </button>
+                  )
+                }}
+              </For>
+            </div>
+            <p id={chromeHintId} class="clm-hint">
+              {chromeEnabled()
+                ? "Claude can drive your browser via the Claude in Chrome extension."
+                : "Uses your Claude settings. Turn on to let Claude drive your browser."}
             </p>
           </div>
 
@@ -3239,6 +3319,52 @@ export default Plugin.define({
           } catch (err) {
             ctx.toast.show({
               title: "Failed to reset Claude session",
+              description: fmtErr(err),
+              variant: "error",
+            })
+          }
+        },
+      }),
+    )
+
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "chrome",
+        title: "Claude Multiuser: Toggle Claude in Chrome",
+        section: "session",
+        slash: { name: "claude-chrome" },
+        run: async () => {
+          const target = currentSessionTarget()
+          if (!target) {
+            ctx.toast.show({ title: "No active session", variant: "default" })
+            return
+          }
+          const profileId = await resolveTargetProfileId(target.directory)
+          if (!profileId) return
+
+          const key = stateKey(target.sessionID, profileId)
+          try {
+            const current = await getRpc().getState(
+              { sessionID: target.sessionID, profileId },
+              buildOpts(target.directory),
+            )
+            const gen = nextGen(key)
+            const next = await getRpc().setChrome(
+              { sessionID: target.sessionID, profileId, enabled: !current.chrome },
+              buildOpts(target.directory),
+            )
+            updateSessionState(target.sessionID, profileId, next, gen)
+            ctx.toast.show({
+              title: `Claude in Chrome ${next.chrome ? "on" : "off"}`,
+              description: next.chrome
+                ? "Make sure the Claude in Chrome extension is installed and connected."
+                : undefined,
+              variant: "success",
+            })
+          } catch (err) {
+            ctx.toast.show({
+              title: "Failed to toggle Claude in Chrome",
               description: fmtErr(err),
               variant: "error",
             })
