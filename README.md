@@ -117,7 +117,7 @@ All profile management commands work from any OpenCode session (including Codex 
 ### 3. Inline Sign-In & Composer Pill
 - Whenever a multiuser Claude profile is selected, the Composer Pill (`order: 1000`) shows the active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`) and switches to a warning tone (`Sign in required`) if credentials are missing or expired.
 - Opening the Claude Controls popover reveals an inline auth card with Sign in, clickable Open link and Copy buttons, a paste-code input when Claude prompts for an authorization code, Cancel, or a copyable terminal command (`claude-multiuser login <id>`) when running in a non-TTY headless environment.
-- Below the auth status bar, the popover provides the 2x2 Approval mode selector, live Quota & resets card (color-coded bars + `24h`/`7d` activity footer, cached 60s per profile), and Reset session.
+- Below the auth status bar, the popover provides the 2x2 Approval mode selector, a Claude in Chrome Off/On toggle, live Quota & resets card (color-coded bars + `24h`/`7d` activity footer, cached 60s per profile), and Reset session.
 
 > Tip: Set Background activity alignment -> Right in OpenCode Desktop Settings to align the pill on the right edge above the composer.
 
@@ -129,6 +129,14 @@ All profile management commands work from any OpenCode session (including Codex 
 | `/claude-profiles` | `Claude Multiuser: Manage Profiles` | Lists profiles with live auth status, Use / Sign in / Remove actions, and folder reveal. |
 | `/claude-usage` | `Claude Multiuser: Show Quota & Resets` | Forces a live `getUsage` refresh for the active profile and displays a summary toast. |
 | `/claude-reset` | `Claude Multiuser: Reset Session` | Resets the underlying Claude CLI `--resume` session for the active OpenCode thread. |
+| `/claude-chrome` | `Claude Multiuser: Toggle Claude in Chrome` | Toggles Claude in Chrome for the active session and shows the new state. |
+
+### Claude in Chrome and CLI Slash Commands
+
+Every turn runs a fresh `claude -p` process, so interactive CLI toggles don't persist. The plugin keeps them per OpenCode session instead:
+
+- **Claude in Chrome**: turn it on with the popover toggle, `/claude-chrome`, or by sending `/chrome on`, `/chrome off` or `/chrome` (toggle) as a chat message. Chat commands are answered locally without calling Claude and are left out of handoff history. While on, each turn passes `--chrome`; while off nothing is passed, so your own Claude settings apply. The setting survives `/claude-reset` but is kept in memory only, so it resets when OpenCode or the plugin restarts. The Claude in Chrome extension must be installed and connected.
+- **Other slash commands**: a message that starts with `/name` (for example `/review src` or a custom skill like `/my-plugin:skill`) is sent to `claude -p` as-is, without the orchestrator prefix or handoff history, so Claude Code's own commands and skills run. Interactive-only CLI commands don't work in `-p` mode. Commands that OpenCode itself handles (like `/claude-reset`) never reach Claude.
 
 ---
 
