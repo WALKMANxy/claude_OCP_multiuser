@@ -2811,7 +2811,7 @@ export default Plugin.define({
         })
       })
 
-      const activeMode = (): ClaudeApprovalMode => state()?.mode ?? "accept-edits"
+      const activeMode = (): ClaudeApprovalMode => state()?.mode ?? "auto"
       const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[1]
 
       const profileMeta = () => {
@@ -3203,7 +3203,7 @@ export default Plugin.define({
         const state = readState()
         const auth = readAuth()
         const login = readLogin()
-        const activeMode: ClaudeApprovalMode = state?.mode ?? "accept-edits"
+        const activeMode: ClaudeApprovalMode = state?.mode ?? "auto"
         const profileName = resolveProfileName(providerID, state)
         const needsSignIn = auth?.status === "unauthenticated" || auth?.status === "expired"
 
