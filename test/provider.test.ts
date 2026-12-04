@@ -228,7 +228,7 @@ describe("ClaudeBridgeManager", () => {
     expect(s1.args).toContain("--model")
     expect(s1.args[s1.args.indexOf("--model") + 1]).toBe("claude-opus-5-5")
     expect(s1.args[s1.args.indexOf("--effort") + 1]).toBe("high")
-    expect(s1.args[s1.args.indexOf("--permission-mode") + 1]).toBe("acceptEdits")
+    expect(s1.args[s1.args.indexOf("--permission-mode") + 1]).toBe("bypassPermissions")
     expect(s1.args).not.toContain("--resume")
 
     // Profile 2 spawn verification (default agent=plan -> plan mode, isolated configDir)
@@ -303,7 +303,7 @@ describe("ClaudeBridgeManager", () => {
     expect(bridgeB.getState("thread-42", "claude1")).toMatchObject({
       connected: true,
       claudeSessionId: "claude-sid-1",
-      mode: "accept-edits",
+      mode: "auto",
     })
 
     // Follow-up turn on claude1 resumes stored claude-sid-1
@@ -650,7 +650,7 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
       sessionID: "s1",
       profileId: "claude2",
       profileName: "Claude 2",
-      mode: "accept-edits",
+      mode: "auto",
       autoCompactWindow: 400_000,
     })
 

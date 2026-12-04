@@ -691,7 +691,7 @@ export class ClaudeBridgeManager {
       session = {
         sessionID,
         profile,
-        mode: "accept-edits",
+        mode: "auto",
         modeExplicit: false,
         lastError: null,
       }
