@@ -1807,7 +1807,10 @@ export default Plugin.define({
               .then((res: ClaudeUsageSummary) => {
                 if (ctx.signal.aborted || res.error || res.buckets.length === 0) return
                 if (usagePromises.has(profileId)) return
-                usageSignals.get(profileId)?.[1](res)
+                const signal = usageSignals.get(profileId)
+                // Responses can arrive out of order: never replace newer data with older.
+                if (!signal || res.fetchedAt < (signal[0]()?.fetchedAt ?? 0)) return
+                signal[1](res)
               })
               .catch(() => {})
           },

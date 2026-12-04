@@ -451,3 +451,58 @@ describe("B0/B1 second review fixes", () => {
     expect(text).not.toContain("limit reached")
   })
 })
+
+describe("third review fixes", () => {
+  test("subagent frames and replayed user messages after a result do not discard it", async () => {
+    const { bridge } = makeBridge((proc) => {
+      line(proc, { type: "system", subtype: "init", session_id: "cs-r" })
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "Kept text" })
+      line(proc, { type: "assistant", parent_tool_use_id: "toolu_x", message: { content: [{ type: "text", text: "sub" }] } })
+      line(proc, { type: "user", isReplay: true, message: { content: "hi" } })
+      exit(proc, 0)
+    })
+    const parts = await readAll(
+      (await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({ headers: { "x-opencode-session-id": "s-sub" }, prompt: [userMsg("go")] } as any)).stream,
+    )
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("Kept text")
+    expect(parts.at(-1).finishReason.raw).not.toBe("eof")
+  })
+
+  test("client tool results stay contiguous across several tool messages", () => {
+    const messages: any[] = [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", id: "toolu_01A", name: "Bash", input: {}, providerExecuted: true },
+          { type: "tool-call", id: "call_1", name: "read", input: {} },
+          { type: "tool-call", id: "call_2", name: "read", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", id: "toolu_01A", name: "Bash", result: { type: "text", value: "ok" }, providerExecuted: true },
+          { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "x" } },
+        ],
+      },
+      { role: "tool", content: [{ type: "tool-result", id: "call_2", name: "read", result: { type: "text", value: "y" } }] },
+      { role: "user", content: [{ type: "text", text: "next" }] },
+    ]
+    flattenClaudeToolPartsForForeignModel(messages, new Set(["claude1"]))
+    expect(messages.map((m) => m.role)).toEqual(["assistant", "tool", "tool", "assistant", "user"])
+    expect(messages[3].content[0].text).toContain("[Bash result] ok")
+  })
+
+  test("user text that looks like a notice is kept; a notice part does not mark a reply as own", () => {
+    const userText = `${PLUGIN_RELOAD_NOTICE} My actual question`
+    expect(buildHandoffHistory([userMsg(userText)] as any, { maxChars: 10_000, profileId: "claude1" }).join("\n")).toContain("My actual question")
+    const foreignWithNotice = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "foreign reply" },
+        { type: "text", text: PLUGIN_RELOAD_NOTICE, providerOptions: { claude1: { localStatus: true } } },
+      ],
+    }
+    expect(lastTurnIsOwnReply([userMsg("a"), foreignWithNotice], "claude1")).toBe(false)
+  })
+})

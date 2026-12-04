@@ -201,7 +201,7 @@ describe("rate-limit notice scope", () => {
     expect(parts.some((p) => p.type === "error")).toBe(true)
   })
 
-  test("identical snapshots notify once", async () => {
+  test("every snapshot notifies (the card may have been refreshed in between)", async () => {
     const notified: string[] = []
     const bridge = makeBridge(
       [
@@ -212,6 +212,6 @@ describe("rate-limit notice scope", () => {
       (id) => notified.push(id),
     )
     await run(bridge, "s-d")
-    expect(notified).toEqual(["claude1"])
+    expect(notified).toEqual(["claude1", "claude1"])
   })
 })
