@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { PassThrough } from "node:stream"
+import { ClaudeBridgeManager } from "../src/claude-bridge.js"
+import { applyRateLimitSnapshot, parseRateLimitInfo } from "../src/usage.js"
+
+/** Shape recorded from Claude Code 2.1.332 (`rate_limit_event`). */
+const recordedInfo = (fiveHour: number, sevenDay: number, status = "allowed") => ({
+  status,
+  resetsAt: 1796416800,
+  rateLimitType: "five_hour",
+  overageStatus: "rejected",
+  unifiedWindows: {
+    five_hour: { utilization: fiveHour, resetsAt: 1796416800, status },
+    seven_day: { utilization: sevenDay, resetsAt: 1796547600, status: "allowed" },
+  },
+})
+
+const summary = (fetchedAt: number) => ({
+  profileId: "claude1",
+  fetchedAt,
+  buckets: [
+    { id: "current-session", label: "Current session", usedPercent: 10, remainingPercent: 90, resetLabel: "old" },
+    { id: "current-week-all-models", label: "Current week (all models)", usedPercent: 20, remainingPercent: 80, resetLabel: "old" },
+    { id: "current-week-fable", label: "Current week (Fable)", usedPercent: 5, remainingPercent: 95, resetLabel: "old" },
+  ],
+  activity: [],
+  credentialExpiresAt: null,
+  error: null,
+})
+
+describe("rate-limit snapshots", () => {
+  test("parse the unified windows", () => {
+    const snap = parseRateLimitInfo(recordedInfo(0.12, 0.41), 1000)!
+    expect(snap.windows.five_hour).toEqual({ utilization: 0.12, resetsAt: 1796416800, status: "allowed" })
+    expect(snap.windows.seven_day.utilization).toBe(0.41)
+    expect(parseRateLimitInfo(undefined)).toBeNull()
+  })
+
+  test("a newer snapshot updates the session and weekly bars only", () => {
+    const merged = applyRateLimitSnapshot(summary(500) as any, parseRateLimitInfo(recordedInfo(0.12, 0.41), 1000)!)
+    expect(merged.buckets.map((b) => b.usedPercent)).toEqual([12, 41, 5])
+    expect(merged.buckets[0].remainingPercent).toBe(88)
+    expect(merged.buckets[0].resetLabel).not.toBe("old")
+    expect(merged.buckets[2].resetLabel).toBe("old")
+    // An older snapshot never overwrites fresher /usage data.
+    const older = applyRateLimitSnapshot(summary(2000) as any, parseRateLimitInfo(recordedInfo(0.9, 0.9), 1000)!)
+    expect(older.buckets.map((b) => b.usedPercent)).toEqual([10, 20, 5])
+  })
+})
+
+function makeFakeProc() {
+  const proc = new EventEmitter() as any
+  proc.pid = 4242
+  proc.exitCode = null
+  proc.signalCode = null
+  proc.stdout = new PassThrough()
+  proc.stderr = new PassThrough()
+  proc.kill = () => {
+    proc.signalCode = "SIGTERM"
+    return true
+  }
+  return proc
+}
+
+async function readAll(stream: ReadableStream<any>) {
+  const reader = stream.getReader()
+  const parts: any[] = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    parts.push(value)
+  }
+  return parts
+}
+
+let root: string
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "claude-quota-"))
+  mkdirSync(join(root, ".claude1"))
+})
+afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+function makeBridge(lines: unknown[], onRateLimit?: (id: string) => void) {
+  return new ClaudeBridgeManager({
+    homeDir: root,
+    cwd: root,
+    platform: "linux",
+    onRateLimit,
+    execFileFn: (() => {}) as any,
+    spawnFn: (() => {
+      const proc = makeFakeProc()
+      queueMicrotask(() => {
+        for (const l of lines) proc.stdout.write(`${JSON.stringify(l)}\n`)
+        proc.stdout.end()
+        proc.stderr.end()
+        proc.exitCode = 0
+        proc.emit("close", 0)
+      })
+      return proc
+    }) as any,
+  })
+}
+
+describe("live quota through the bridge", () => {
+  test("records the snapshot and notifies", async () => {
+    const notified: string[] = []
+    const bridge = makeBridge(
+      [
+        { type: "rate_limit_event", rate_limit_info: recordedInfo(0.3, 0.5) },
+        { type: "result", subtype: "success", is_error: false, result: "ok" },
+      ],
+      (id) => notified.push(id),
+    )
+    await readAll(
+      (
+        await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+          headers: { "x-opencode-session-id": "s-q" },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        } as any)
+      ).stream,
+    )
+    expect(notified).toEqual(["claude1"])
+    expect(bridge.getRateLimitSnapshot("claude1")?.windows.five_hour.utilization).toBe(0.3)
+  })
+
+  test("a rejected limit ends the turn with a clear message instead of an error", async () => {
+    const bridge = makeBridge([
+      { type: "rate_limit_event", rate_limit_info: recordedInfo(1, 0.5, "rejected") },
+      { type: "result", subtype: "error", is_error: true, result: "Claude AI usage limit reached|1796416800" },
+    ])
+    const parts = await readAll(
+      (
+        await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+          headers: { "x-opencode-session-id": "s-limit" },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        } as any)
+      ).stream,
+    )
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+    expect(text).toContain("Claude 1: 5-hour limit reached")
+    expect(text).toContain("Switch to another Claude profile")
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "rate_limited" } })
+    expect(bridge.getState("s-limit", "claude1").lastError).toContain("5-hour limit reached")
+  })
+})

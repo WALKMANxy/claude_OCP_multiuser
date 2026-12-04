@@ -942,6 +942,11 @@ interface ClaudeMultiuserRpcEvents {
     handler: (event: { readonly data: ClaudeAuthChangedEvent }) => void | Promise<void>,
     options?: { readonly signal?: AbortSignal },
   ): () => void
+  on(
+    name: "usageChanged",
+    handler: (event: { readonly data: { readonly profileId: string } }) => void | Promise<void>,
+    options?: { readonly signal?: AbortSignal },
+  ): () => void
 }
 
 interface ClaudeMultiuserRpcClient {
@@ -1787,6 +1792,17 @@ export default Plugin.define({
             ) {
               void loadUsage(data.profileId, currentSessionTarget()?.directory, true)
             }
+          },
+          { signal: ctx.signal },
+        ),
+        rpcEvents.on(
+          "usageChanged",
+          (evt) => {
+            const profileId = evt?.data?.profileId
+            // Only refresh a card that has been shown; the server overlays the fresh
+            // stream snapshot on its cached /usage data, so this spawns nothing.
+            if (!profileId || !usageSignals.has(profileId)) return
+            void loadUsage(profileId, currentSessionTarget()?.directory, false)
           },
           { signal: ctx.signal },
         ),

@@ -34,6 +34,7 @@ import type {
 } from "./rpc.js"
 import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
 import { openStreamDebugLog } from "./debug-stream.js"
+import { formatResetTime, parseRateLimitInfo, type ClaudeRateLimitSnapshot } from "./usage.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 export const DEFAULT_HANDOFF_MAX_CHARS = 16_000
@@ -77,6 +78,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+  /** Called when a turn reports new rate-limit data for a profile (live quota card). */
+  readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
 }
 
 export type ProfileAuthLookup =
@@ -1066,7 +1069,9 @@ export class ClaudeBridgeManager {
   private readonly sessionMaps = new Map<string, Record<string, string>>()
   private readonly sessionSettings = new Map<string, Record<string, StoredSessionSettings>>()
   private readonly sessions = new Map<string, ManagedSession>()
-
+  /** Latest rate-limit snapshot per profile, from `rate_limit_event` stream lines. */
+  private readonly rateLimits = new Map<string, ClaudeRateLimitSnapshot>()
+  private readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
@@ -1078,6 +1083,7 @@ export class ClaudeBridgeManager {
     this.platform = options?.platform
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
+    this.onRateLimit = options?.onRateLimit
     this.spawnFn = options?.spawnFn
     this.execFileFn = options?.execFileFn
     this.resolveBinaryFn = options?.resolveBinaryFn
@@ -1425,6 +1431,39 @@ export class ClaudeBridgeManager {
     return this.getState(sessionID, profile.id)
   }
 
+  /** Latest rate-limit data Claude Code reported for a profile, if any. */
+  getRateLimitSnapshot(profileId: string): ClaudeRateLimitSnapshot | undefined {
+    return this.rateLimits.get(profileId)
+  }
+
+  private recordRateLimit(profileId: string, info: unknown): void {
+    const snapshot = parseRateLimitInfo(info)
+    if (!snapshot) return
+    this.rateLimits.set(profileId, snapshot)
+    try {
+      this.onRateLimit?.(profileId, snapshot)
+    } catch {}
+  }
+
+  /** A clear message when Claude Code rejected the turn on a usage limit, else null. */
+  private rateLimitMessage(profile: ClaudeProfileInfo): string | null {
+    const snapshot = this.rateLimits.get(profile.id)
+    if (!snapshot) return null
+    const names: Record<string, string> = { five_hour: "5-hour limit", seven_day: "weekly limit" }
+    const rejected = Object.entries(snapshot.windows).find(([, w]) => w.status === "rejected")
+    if (!rejected && snapshot.status !== "rejected") return null
+    const [name, window] = rejected ?? [snapshot.rateLimitType ?? "", { resetsAt: snapshot.resetsAt }]
+    const label = names[name] ?? "usage limit"
+    const resetsAt = window.resetsAt ?? snapshot.resetsAt
+    let when = ""
+    if (resetsAt !== undefined) {
+      const minutes = Math.max(0, Math.round((resetsAt * 1000 - Date.now()) / 60_000))
+      const relative = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`
+      when = `, resets ${formatResetTime(resetsAt)} (in ${relative})`
+    }
+    return `${profile.name}: ${label} reached${when}. Switch to another Claude profile to continue.`
+  }
+
   /** The foreign checkpoint this request must hand off for (annotated by its context hook). */
   private checkpointNeedingHandoff(profileId: string, sessionID: string, prompt: LanguageModelV3Prompt): string | undefined {
     const id = findForeignCheckpointAnnotation(prompt)
@@ -1767,6 +1806,11 @@ export class ClaudeBridgeManager {
                   bridge.setStoredClaudeSessionId(activeProfile, sessionID, msg.session_id)
                 }
 
+                if (msg?.type === "rate_limit_event") {
+                  bridge.recordRateLimit(activeProfile.id, msg.rate_limit_info)
+                  return
+                }
+
                 if (msg?.type !== "result") {
                   if (pendingResult) {
                     // More output after a result (e.g. the main agent re-running after a
@@ -1784,6 +1828,24 @@ export class ClaudeBridgeManager {
                 if (msg.is_error) {
                   finished = true
                   translator.finalize("failed")
+                  const limitText = bridge.rateLimitMessage(activeProfile)
+                  if (limitText) {
+                    // A usage limit, not a failure: say which limit and when it resets.
+                    if (!ephemeral) session.lastError = limitText
+                    const noticeId = `text-limit-${++blockCounter}`
+                    safeEnqueue({ type: "text-start", id: noticeId, providerMetadata: localStatusMeta })
+                    safeEnqueue({ type: "text-delta", id: noticeId, delta: limitText, providerMetadata: localStatusMeta })
+                    safeEnqueue({ type: "text-end", id: noticeId, providerMetadata: localStatusMeta })
+                    safeEnqueue({
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: "rate_limited" },
+                      usage: emptyUsage(),
+                      providerMetadata: localStatusMeta,
+                    })
+                    safeClose()
+                    bridge.killProc(child)
+                    return
+                  }
                   const errText = String(msg.result || stderrBuf || `${activeProfile.name} session failed`)
                   if (!ephemeral) session.lastError = errText
                   safeEnqueue({ type: "error", error: new Error(errText) })

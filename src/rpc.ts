@@ -130,6 +130,11 @@ export interface ClaudeAuthChangedEvent {
   readonly auth: ClaudeProfileAuthInfo
 }
 
+/** New rate-limit data arrived for a profile (a turn reported it); refresh its quota card. */
+export interface ClaudeUsageChangedEvent {
+  readonly profileId: string
+}
+
 export interface ClaudeSessionState {
   readonly sessionID: string
   readonly profileId: string
@@ -581,6 +586,16 @@ export const ClaudeMultiuserRpc = Rpc.define({
           auth: profileAuthInfoSchema,
         },
         required: ["profileId", "auth"],
+        additionalProperties: false,
+      } as const,
+    },
+    usageChanged: {
+      schema: {
+        type: "object",
+        properties: {
+          profileId: { type: "string" },
+        },
+        required: ["profileId"],
         additionalProperties: false,
       } as const,
     },

@@ -59,7 +59,7 @@ import {
   type ClaudeSubmitLoginCodeInput,
   type ClaudeSubmitLoginCodeOutput,
 } from "./rpc.js"
-import { createClaudeUsageFetcher, type ClaudeUsageRunner } from "./usage.js"
+import { applyRateLimitSnapshot, createClaudeUsageFetcher, type ClaudeUsageRunner } from "./usage.js"
 
 const PACKAGE_ID = "aisdk:claude-multiuser"
 const DEFAULT_WATCH_DEBOUNCE_MS = 150
@@ -321,6 +321,10 @@ export default Plugin.define({
       spawnFn: spawnFnOpt,
       execFileFn: execFileFnOpt,
       resolveBinaryFn: resolveBinaryFnOpt,
+      // Live quota: Claude Code reports rate-limit data on every turn; tell the GUI to refresh.
+      onRateLimit: (profileId) => {
+        void emitRpcEvent("usageChanged", { profileId })
+      },
     })
 
     const effectiveRegistryPath = bridge.getRegistryPath()
@@ -546,7 +550,7 @@ export default Plugin.define({
     let rpcReg: Awaited<ReturnType<typeof ctx.rpc.register<typeof ClaudeMultiuserRpc>>> | undefined
 
     const emitRpcEvent = async (
-      name: "profilesChanged" | "loginProgress" | "authChanged",
+      name: "profilesChanged" | "loginProgress" | "authChanged" | "usageChanged",
       data: Record<string, unknown>,
     ): Promise<void> => {
       const emit = rpcReg?.events?.emit as
@@ -820,7 +824,8 @@ export default Plugin.define({
 
       getUsage: async (input) => {
         const { profileId, force } = input as { profileId: string; force?: boolean }
-        return getUsage(profileId, Boolean(force))
+        // Session and weekly bars from the latest stream snapshot when it is newer.
+        return applyRateLimitSnapshot(await getUsage(profileId, Boolean(force)), bridge.getRateLimitSnapshot(profileId))
       },
 
       addProfile: async (input): Promise<ClaudeAddProfileOutput> => {

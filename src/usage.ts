@@ -379,3 +379,81 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
 
   return Object.assign(getUsage, { invalidate })
 }
+
+/** Latest rate-limit state Claude Code reported in its stream (`rate_limit_event`). */
+export interface ClaudeRateLimitSnapshot {
+  /** When the plugin received it (ms). */
+  readonly at: number
+  readonly status?: string
+  readonly rateLimitType?: string
+  readonly resetsAt?: number
+  /** Keyed by Claude Code's window name, e.g. `five_hour`, `seven_day`. */
+  readonly windows: Readonly<Record<string, { readonly utilization?: number; readonly resetsAt?: number; readonly status?: string }>>
+}
+
+/** Parses `rate_limit_event.rate_limit_info` into a snapshot (null when it has no usable data). */
+export function parseRateLimitInfo(info: unknown, at = Date.now()): ClaudeRateLimitSnapshot | null {
+  if (!info || typeof info !== "object") return null
+  const i = info as Record<string, any>
+  const windows: Record<string, { utilization?: number; resetsAt?: number; status?: string }> = {}
+  const unified = i.unifiedWindows
+  if (unified && typeof unified === "object") {
+    for (const [name, w] of Object.entries(unified as Record<string, any>)) {
+      if (!w || typeof w !== "object") continue
+      windows[name] = {
+        utilization: typeof w.utilization === "number" && Number.isFinite(w.utilization) ? w.utilization : undefined,
+        resetsAt: typeof w.resetsAt === "number" ? w.resetsAt : undefined,
+        status: typeof w.status === "string" ? w.status : undefined,
+      }
+    }
+  }
+  if (Object.keys(windows).length === 0 && typeof i.status !== "string") return null
+  return {
+    at,
+    status: typeof i.status === "string" ? i.status : undefined,
+    rateLimitType: typeof i.rateLimitType === "string" ? i.rateLimitType : undefined,
+    resetsAt: typeof i.resetsAt === "number" ? i.resetsAt : undefined,
+    windows,
+  }
+}
+
+/** Which `/usage` bucket each stream window updates. */
+const WINDOW_TO_BUCKET: Readonly<Record<string, string>> = {
+  five_hour: "current-session",
+  seven_day: "current-week-all-models",
+}
+
+export function formatResetTime(epochSeconds: number): string {
+  return new Date(epochSeconds * 1000).toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  })
+}
+
+/**
+ * Overlays a newer stream snapshot on the `/usage` buckets it covers (session and weekly
+ * bars), so the card updates during turns without spawning `claude -p /usage`.
+ */
+export function applyRateLimitSnapshot(
+  summary: ClaudeUsageSummary,
+  snapshot: ClaudeRateLimitSnapshot | undefined,
+): ClaudeUsageSummary {
+  if (!snapshot || snapshot.at <= summary.fetchedAt || summary.buckets.length === 0) return summary
+  let changed = false
+  const buckets = summary.buckets.map((bucket) => {
+    const windowName = Object.keys(WINDOW_TO_BUCKET).find((w) => WINDOW_TO_BUCKET[w] === bucket.id)
+    const w = windowName ? snapshot.windows[windowName] : undefined
+    if (!w || w.utilization === undefined) return bucket
+    changed = true
+    const usedPercent = clampPercent(w.utilization * 100)
+    return {
+      ...bucket,
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      resetLabel: w.resetsAt !== undefined ? formatResetTime(w.resetsAt) : bucket.resetLabel,
+    }
+  })
+  return changed ? { ...summary, buckets, fetchedAt: snapshot.at } : summary
+}
