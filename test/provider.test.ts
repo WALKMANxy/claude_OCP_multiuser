@@ -9,6 +9,7 @@ import {
   ORCHESTRATOR_PREFIX,
   TEXT_ONLY_HANDOFF_HEADER,
   buildClaudePrompt,
+  flattenClaudeToolPartsForForeignModel,
   discoverClaudeProfiles,
   hasUnseenForeignAssistantHistory,
   isCliSlashCommand,
@@ -905,5 +906,46 @@ describe("ClaudeBridgeManager tool and subagent visibility", () => {
     expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["found it"])
     expect(types.at(-1)).toBe("finish")
     bridge.disposeAll()
+  })
+})
+
+describe("flattenClaudeToolPartsForForeignModel", () => {
+  const ids = new Set(["claude1"])
+  const meta = { claude1: { claudeMultiuser: true } }
+
+  test("rewrites Claude provider-executed tool parts as text and leaves other parts alone", () => {
+    const messages: any[] = [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking.", providerMetadata: meta },
+          { type: "tool-call", id: "c1", name: "Bash", input: { command: "ls" }, providerExecuted: true, providerMetadata: meta },
+          { type: "tool-result", id: "c1", name: "Bash", result: { type: "text", value: "a.ts" }, providerExecuted: true },
+          { type: "text", text: "Done.", providerMetadata: meta },
+        ],
+      },
+      { role: "tool", content: [{ type: "tool-result", id: "c1", name: "Bash", result: { type: "json", value: { ok: 1 } }, providerExecuted: true }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", id: "ws", name: "web_search", input: {}, providerExecuted: true, providerMetadata: { anthropic: {} } },
+        ],
+      },
+    ]
+    flattenClaudeToolPartsForForeignModel(messages, ids)
+
+    expect(messages[1].content.map((p: any) => p.type)).toEqual(["text", "text", "text"])
+    expect(messages[1].content[1].text).toBe('[Claude Code ran Bash] {"command":"ls"}\n[Bash result] a.ts')
+    expect(messages[2]).toEqual({ role: "assistant", content: [{ type: "text", text: '[Bash result] {"ok":1}' }] })
+    // Another provider's own server tool is untouched.
+    expect(messages[3].content[0].type).toBe("tool-call")
+  })
+
+  test("is a no-op without Claude tool parts", () => {
+    const messages: any[] = [{ role: "assistant", content: [{ type: "text", text: "hi", providerMetadata: meta }] }]
+    const before = JSON.stringify(messages)
+    flattenClaudeToolPartsForForeignModel(messages, ids)
+    expect(JSON.stringify(messages)).toBe(before)
   })
 })

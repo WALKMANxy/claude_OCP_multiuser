@@ -526,6 +526,105 @@ export function sanitizeForClaudeModel(messages: any[]): void {
   }
 }
 
+const FOREIGN_TOOL_TEXT_MAX = 2_000
+
+function hasClaudeMultiuserMeta(holder: any, profileIds: ReadonlySet<string>): boolean {
+  for (const key of ["providerMetadata", "providerOptions"]) {
+    const meta = holder?.[key]
+    if (!meta || typeof meta !== "object") continue
+    for (const id of Object.keys(meta)) {
+      if (profileIds.has(id)) return true
+    }
+  }
+  return false
+}
+
+function foreignToolResultText(result: unknown): string {
+  const value = result && typeof result === "object" && "value" in (result as any) ? (result as any).value : result
+  if (typeof value === "string") return value
+  if (Array.isArray(value)) {
+    return value
+      .map((c: any) => (c?.type === "text" && typeof c.text === "string" ? c.text : `[${String(c?.type ?? "content")}]`))
+      .join("\n")
+  }
+  try {
+    return JSON.stringify(value) ?? ""
+  } catch {
+    return String(value)
+  }
+}
+
+function clip(text: string): string {
+  return text.length > FOREIGN_TOOL_TEXT_MAX ? `${text.slice(0, FOREIGN_TOOL_TEXT_MAX)}… [truncated]` : text
+}
+
+/**
+ * Claude turns store Claude Code's own tool calls as provider-executed `tool-call` /
+ * `tool-result` parts (`Bash`, `Read`, `Agent`, ...). Other providers cannot replay those
+ * (Anthropic would send them as unknown server tools, OpenAI Chat rejects them), so before a
+ * request to a non-Claude-multiuser model they are rewritten as plain text.
+ */
+export function flattenClaudeToolPartsForForeignModel(messages: any[], profileIds: ReadonlySet<string>): void {
+  if (profileIds.size === 0) return
+  const isOurMessage = (msg: any) =>
+    hasClaudeMultiuserMeta(msg, profileIds) ||
+    msg.content.some((part: any) => part && typeof part === "object" && hasClaudeMultiuserMeta(part, profileIds))
+
+  // Pass 1: ids of provider-executed calls made by a Claude multiuser profile.
+  const ourCallIds = new Set<string>()
+  for (const msg of messages) {
+    if (!msg || !Array.isArray(msg.content)) continue
+    const messageIsOurs = isOurMessage(msg)
+    for (const part of msg.content) {
+      if (part?.type !== "tool-call" || part.providerExecuted !== true) continue
+      if (hasClaudeMultiuserMeta(part, profileIds) || (messageIsOurs && !part.providerMetadata)) {
+        ourCallIds.add(String(part.id ?? part.toolCallId))
+      }
+    }
+  }
+  if (ourCallIds.size === 0) return
+
+  // Pass 2: rewrite those calls and their results, wherever the results are stored.
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]
+    if (!msg || !Array.isArray(msg.content)) continue
+
+    let changed = false
+    const next: any[] = []
+    for (const part of msg.content) {
+      const isTool = part?.type === "tool-call" || part?.type === "tool-result"
+      const ours = isTool && ourCallIds.has(String(part.id ?? part.toolCallId))
+      if (!ours) {
+        next.push(part)
+        continue
+      }
+      changed = true
+      const name = String(part.name ?? part.toolName ?? "tool")
+      if (part.type === "tool-call") {
+        let input: string
+        try {
+          input = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? {})
+        } catch {
+          input = "{}"
+        }
+        next.push({ type: "text", text: `[Claude Code ran ${name}] ${clip(input)}` })
+      } else {
+        next.push({ type: "text", text: `[${name} result] ${clip(foreignToolResultText(part.result))}` })
+      }
+    }
+    if (changed) {
+      const merged = mergeAdjacentTextParts(next)
+      const role =
+        msg.role === "tool" && !merged.some((p: any) => p?.type === "tool-result") ? "assistant" : msg.role
+      messages[i] = {
+        ...msg,
+        role,
+        content: merged.length > 0 ? merged : [{ type: "text", text: "[Prior assistant step]" }],
+      }
+    }
+  }
+}
+
 export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user") continue

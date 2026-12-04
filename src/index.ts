@@ -21,6 +21,7 @@ import {
 } from "./claude-binary.js"
 import {
   ClaudeBridgeManager,
+  flattenClaudeToolPartsForForeignModel,
   sanitizeForClaudeModel,
   summarizeTitleFromMessages,
   type ClaudeProfileOption,
@@ -446,6 +447,13 @@ export default Plugin.define({
           sanitizeForClaudeModel(input.messages as any[])
           input.system = []
           input.tools = {}
+        } else {
+          // Another model continues a thread that Claude profiles worked in: turn Claude
+          // Code's provider-executed tool parts into text that provider can replay.
+          flattenClaudeToolPartsForForeignModel(
+            input.messages as any[],
+            new Set(bridge.getProfiles().map((p) => p.id)),
+          )
         }
       }),
     )
