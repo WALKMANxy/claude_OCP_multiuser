@@ -3276,8 +3276,12 @@ export default Plugin.define({
 
     /** Highest percent used across a profile's limits, and one hover line per limit. */
     const quotaView = (profileId: string): { readonly percent: number; readonly lines: readonly string[] } | undefined => {
-      const live = getLiveQuotaSignal(profileId)[0]()
-      const usage = getUsageSignal(profileId)[0]()
+      // Signals are created untracked (like the pill's other signals) but read tracked, so the
+      // pill updates when new numbers arrive.
+      const [readLive] = untrack(() => getLiveQuotaSignal(profileId))
+      const [readUsage] = untrack(() => getUsageSignal(profileId))
+      const live = readLive()
+      const usage = readUsage()
       // `/usage` data (with the stream's newer numbers overlaid by the server) has every
       // bucket; the stream alone has the session and weekly windows.
       if (usage && !usage.error && usage.buckets.length > 0 && (!live || usage.fetchedAt >= live.at)) {
@@ -3345,7 +3349,7 @@ export default Plugin.define({
         // Quota circle (like Claude Desktop): fills with the most-used limit, yellow from 75%,
         // red from 90%; the hover text lists every limit. Without data yet: the plain icon.
         const baseTitle = `${profileName} — ${status}`
-        const quota = untrack(() => quotaView(providerID))
+        const quota = quotaView(providerID)
         if (!quota) {
           return { icon: "brain", label, title: baseTitle, tone }
         }
