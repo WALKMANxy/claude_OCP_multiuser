@@ -6,12 +6,14 @@ import type {
   LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3Usage,
+  SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { createHash } from "node:crypto"
+import { homedir, tmpdir } from "node:os"
+import { basename, extname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import {
   deleteEnvCaseInsensitive,
@@ -30,19 +32,17 @@ import type {
   ClaudeProfileInfo,
   ClaudeSessionState,
 } from "./rpc.js"
-import { ClaudeStreamTranslator } from "./stream-translator.js"
+import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 export const DEFAULT_HANDOFF_MAX_CHARS = 16_000
 
 export const ORCHESTRATOR_PREFIX = [
-  "Act as an orchestrator for this task.",
-  "Break non-trivial work down and delegate to focused subagents/subsessions as needed:",
-  "- research: codebase exploration, docs/API lookup, dependency discovery",
-  "- analysis: architecture trade-offs, root-cause debugging, design specs",
-  "- worker: focused code edits, refactors, test writing",
-  "- reviewer: diff review, edge-case checks, test/lint verification",
-  "Synthesize the results concisely for the user.",
+  "Do the work directly by default.",
+  "Use subagents only for large work that splits into independent parts you can run in parallel",
+  "(for example broad research across many areas, or edits in several unrelated places).",
+  "Each subagent starts with a fresh context and costs extra usage, so don't use them for small or sequential tasks.",
+  "When you do use them, synthesize their results concisely for the user.",
 ].join("\n")
 
 export const TEXT_ONLY_HANDOFF_HEADER =
@@ -71,6 +71,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly env?: NodeJS.ProcessEnv
   readonly platform?: NodeJS.Platform
   readonly maxHandoffChars?: number
+  /** Grace period after a successful `result` line before the turn is ended anyway. */
+  readonly resultGraceMs?: number
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -208,6 +210,71 @@ export function buildClaudeSpawnEnv(
   return env
 }
 
+/** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
+export const RESULT_GRACE_MS = 15_000
+
+/**
+ * Turn usage for OpenCode. Input is the last main-thread API call's input (the real context
+ * size); `result.usage` from Claude Code sums every call of the turn, which inflates the
+ * context several-fold on tool-heavy turns and makes OpenCode compact far too early.
+ */
+export function buildTurnUsage(
+  lastCall: MainCallUsage | null,
+  totalOutputTokens: number,
+  resultUsage: any,
+): LanguageModelV3Usage {
+  if (lastCall) {
+    const total = lastCall.inputTokens + lastCall.cacheReadTokens + lastCall.cacheWriteTokens
+    const output = totalOutputTokens || lastCall.outputTokens
+    return {
+      inputTokens: {
+        total: total || undefined,
+        noCache: lastCall.inputTokens,
+        cacheRead: lastCall.cacheReadTokens,
+        cacheWrite: lastCall.cacheWriteTokens,
+      },
+      outputTokens: { total: output, text: output, reasoning: undefined },
+    }
+  }
+  const u = resultUsage ?? {}
+  if (!resultUsage) return emptyUsage()
+  const inputTotal = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+  return {
+    inputTokens: {
+      total: inputTotal || undefined,
+      noCache: u.input_tokens,
+      cacheRead: u.cache_read_input_tokens,
+      cacheWrite: u.cache_creation_input_tokens,
+    },
+    outputTokens: { total: u.output_tokens, text: u.output_tokens, reasoning: undefined },
+  }
+}
+
+export const COMPACTION_DIGEST_HEADER =
+  "Claude Code keeps this conversation's full context in its own resumable session and compacts it itself, so no model call was made for this compaction. Plain-text digest of recent turns, for other models:"
+
+/** Local answer to an OpenCode compaction request (see doStream). */
+export function buildCompactionDigest(
+  prompt: LanguageModelV3Prompt,
+  profileId: string,
+  maxChars: number,
+): string {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  // The last user message is OpenCode's compaction instruction, not conversation.
+  let lastUserIdx = -1
+  for (let i = nonSystem.length - 1; i >= 0; i--) {
+    if (nonSystem[i]?.role === "user") {
+      lastUserIdx = i
+      break
+    }
+  }
+  const history = lastUserIdx >= 0 ? nonSystem.slice(0, lastUserIdx) : nonSystem
+  const lines = buildHandoffHistory(history, { maxChars, profileId })
+  return lines.length > 0
+    ? `${COMPACTION_DIGEST_HEADER}\n\n${lines.join("\n\n")}`
+    : COMPACTION_DIGEST_HEADER.replace(/ Plain-text digest.*$/, "")
+}
+
 function emptyUsage(): LanguageModelV3Usage {
   return {
     inputTokens: {
@@ -251,6 +318,39 @@ function saveSessionMap(configDir: string, map: Record<string, string>): void {
   }
 }
 
+const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
+
+/** Per-session settings that must survive plugin reloads and service restarts. */
+interface StoredSessionSettings {
+  chrome?: boolean
+}
+
+function loadSessionSettings(configDir: string): Record<string, StoredSessionSettings> {
+  try {
+    const raw = readFileSync(join(configDir, SESSION_SETTINGS_FILENAME), "utf8")
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    const out: Record<string, StoredSessionSettings> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === "object" && typeof (v as any).chrome === "boolean") {
+        out[k] = { chrome: (v as any).chrome }
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveSessionSettings(configDir: string, map: Record<string, StoredSessionSettings>): void {
+  try {
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(map, null, 2), "utf8")
+  } catch {
+    // Non-fatal; the in-memory value still applies for this process
+  }
+}
+
 function killProcessTree(
   proc: ChildProcess,
   execFileFn: typeof childProcess.execFile = childProcess.execFile,
@@ -277,7 +377,7 @@ function extractTextOnly(content: unknown): string {
     .trim()
 }
 
-function extractCurrentUserPromptText(content: unknown): string {
+function extractCurrentUserPromptText(content: unknown, saveAttachment?: SaveAttachment): string {
   if (typeof content === "string") return content.trim()
   if (!Array.isArray(content)) return ""
   const chunks: string[] = []
@@ -288,10 +388,72 @@ function extractCurrentUserPromptText(content: unknown): string {
     } else if (part.type === "file") {
       const label = part.filename ? String(part.filename) : "file"
       const mediaType = typeof part.mediaType === "string" ? part.mediaType : "application/octet-stream"
-      chunks.push(`[Attached file: ${label} (${mediaType})]`)
+      let location: string | null = null
+      try {
+        location = saveAttachment?.({ data: part.data, mediaType, filename: part.filename }) ?? null
+      } catch {
+        location = null
+      }
+      chunks.push(
+        location
+          ? `[Attached file: ${label} (${mediaType}) at ${location}. Open it with the Read tool.]`
+          : `[Attached file: ${label} (${mediaType}); its content could not be passed to Claude Code]`,
+      )
     }
   }
   return chunks.join("\n").trim()
+}
+
+const EXTENSION_BY_MEDIA_TYPE: Readonly<Record<string, string>> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "image/svg+xml": ".svg",
+  "application/pdf": ".pdf",
+  "application/json": ".json",
+  "text/plain": ".txt",
+  "text/markdown": ".md",
+  "text/csv": ".csv",
+}
+
+/** Decodes an AI SDK file part payload; returns a URL string for remote http(s) files. */
+export function attachmentBytes(data: unknown): Uint8Array | string | null {
+  if (data instanceof Uint8Array) return data
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (data instanceof URL) {
+    if (data.protocol === "data:") return attachmentBytes(data.href)
+    return data.protocol === "http:" || data.protocol === "https:" ? data.href : null
+  }
+  if (typeof data !== "string" || !data) return null
+  if (/^https?:\/\//i.test(data)) return data
+  const dataUrl = /^data:([^,]*?),(.*)$/s.exec(data)
+  if (dataUrl) {
+    const isBase64 = /;base64$/i.test(dataUrl[1])
+    return isBase64
+      ? new Uint8Array(Buffer.from(dataUrl[2], "base64"))
+      : new Uint8Array(Buffer.from(decodeURIComponent(dataUrl[2]), "utf8"))
+  }
+  return new Uint8Array(Buffer.from(data, "base64"))
+}
+
+/** Writes attachments under `dir` (content-addressed, so re-sent files are not duplicated). */
+export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAttachment {
+  return ({ data, mediaType, filename }) => {
+    const payload = attachmentBytes(data)
+    if (payload === null) return null
+    if (typeof payload === "string") return payload
+    const hash = createHash("sha256").update(payload).digest("hex").slice(0, 12)
+    const ext = EXTENSION_BY_MEDIA_TYPE[mediaType.toLowerCase()] ?? ""
+    const rawName = (filename && basename(String(filename))) || `attachment${ext}`
+    const safeName = rawName.replace(/[^\w.-]+/g, "_").slice(-80) || `attachment${ext}`
+    const name = extname(safeName) || !ext ? safeName : `${safeName}${ext}`
+    const filePath = join(dir, `${hash}-${name}`)
+    mkdirSync(dir, { recursive: true })
+    if (!existsSync(filePath)) writeFileSync(filePath, payload)
+    onSaved?.()
+    return filePath
+  }
 }
 
 function isLocalStatusMessage(msg: LanguageModelV3Prompt[number], profileId: string): boolean {
@@ -380,50 +542,23 @@ function latestUserMessageText(prompt: LanguageModelV3Prompt): string | null {
   return extractTextOnly(last.content)
 }
 
+/** Saves an attachment and returns a file path or URL Claude can open, or null to skip it. */
+export type SaveAttachment = (part: {
+  readonly data: unknown
+  readonly mediaType: string
+  readonly filename?: string
+}) => string | null
+
 /**
- * Builds the CLI prompt string for `claude -p`.
- * - Resumed same-profile sessions send only the latest user request.
- * - New sessions (or cross-model handoffs) prepend the orchestrator prefix and, when prior
- *   turns exist, a plain-text-only historical summary capped at `maxHandoffChars`.
+ * Plain-text history of the given messages for a cross-model handoff or a compaction digest,
+ * keeping the most recent lines within `maxChars`. Local status replies and /chrome commands are skipped.
  */
-export function buildClaudePrompt(
-  prompt: LanguageModelV3Prompt,
-  options: {
-    readonly isResuming: boolean
-    readonly maxHandoffChars?: number
-    readonly profileId?: string
-  },
-): string {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return options.isResuming ? "Continue." : `${ORCHESTRATOR_PREFIX}\n\nUser request:\nHello.`
-  }
-
-  let lastUserIdx = -1
-  for (let i = nonSystem.length - 1; i >= 0; i--) {
-    if (nonSystem[i]?.role === "user") {
-      lastUserIdx = i
-      break
-    }
-  }
-
-  const latestUserText =
-    lastUserIdx >= 0 ? extractCurrentUserPromptText(nonSystem[lastUserIdx].content) : ""
-
-  // Claude Code only triggers its slash commands and skills when the prompt starts with
-  // `/`, so send them raw: no orchestrator prefix and no handoff history.
-  if (isCliSlashCommand(latestUserText)) {
-    return latestUserText.trim()
-  }
-
-  if (options.isResuming) {
-    return latestUserText || "Continue."
-  }
-
-  const maxChars = options.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+export function buildHandoffHistory(
+  messages: readonly LanguageModelV3Prompt[number][],
+  options: { readonly maxChars: number; readonly profileId?: string },
+): string[] {
   const lines: string[] = []
-  for (const msg of priorMsgs) {
+  for (const msg of messages) {
     if (msg.role !== "user" && msg.role !== "assistant") continue
     if (options.profileId && isLocalStatusMessage(msg, options.profileId)) continue
     const text = extractTextOnly(msg.content)
@@ -432,7 +567,7 @@ export function buildClaudePrompt(
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
   }
 
-  const budget = Math.max(0, maxChars - TEXT_ONLY_HANDOFF_HEADER.length)
+  const budget = Math.max(0, options.maxChars - TEXT_ONLY_HANDOFF_HEADER.length)
   let total = lines.reduce((sum, line) => sum + line.length + 2, 0)
   while (lines.length > 1 && total > budget) {
     const dropped = lines.shift()!
@@ -445,8 +580,64 @@ export function buildClaudePrompt(
       lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
     }
   }
+  return lines
+}
 
-  const parts = [ORCHESTRATOR_PREFIX]
+/**
+ * Builds the CLI prompt string for `claude -p`.
+ * - Resumed same-profile sessions send only the latest user request.
+ * - New sessions (or cross-model handoffs) prepend the orchestrator prefix (unless
+ *   `orchestrator: false`) and, when prior turns exist, a plain-text-only historical summary
+ *   capped at `maxHandoffChars`.
+ * - Attachments of the latest user message are saved through `saveAttachment` and referenced
+ *   by path so Claude can open them with its Read tool.
+ */
+export function buildClaudePrompt(
+  prompt: LanguageModelV3Prompt,
+  options: {
+    readonly isResuming: boolean
+    readonly maxHandoffChars?: number
+    readonly profileId?: string
+    readonly orchestrator?: boolean
+    readonly saveAttachment?: SaveAttachment
+  },
+): string {
+  const prefix = options.orchestrator === false ? [] : [ORCHESTRATOR_PREFIX]
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  if (nonSystem.length === 0) {
+    return options.isResuming ? "Continue." : [...prefix, "User request:\nHello."].join("\n\n")
+  }
+
+  let lastUserIdx = -1
+  for (let i = nonSystem.length - 1; i >= 0; i--) {
+    if (nonSystem[i]?.role === "user") {
+      lastUserIdx = i
+      break
+    }
+  }
+
+  const latestUserText =
+    lastUserIdx >= 0
+      ? extractCurrentUserPromptText(nonSystem[lastUserIdx].content, options.saveAttachment)
+      : ""
+
+  // Claude Code only triggers its slash commands and skills when the prompt starts with
+  // `/`, so send them raw: no orchestrator prefix and no handoff history.
+  if (isCliSlashCommand(latestUserText)) {
+    return latestUserText.trim()
+  }
+
+  if (options.isResuming) {
+    return latestUserText || "Continue."
+  }
+
+  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const lines = buildHandoffHistory(priorMsgs, {
+    maxChars: options.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS,
+    profileId: options.profileId,
+  })
+
+  const parts = [...prefix]
   if (lines.length > 0) {
     parts.push(`${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}`)
   }
@@ -462,7 +653,9 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
       part?.type === "text" &&
       prev?.type === "text" &&
       !part.providerMetadata &&
-      !prev.providerMetadata
+      !prev.providerMetadata &&
+      !part.providerOptions &&
+      !prev.providerOptions
     ) {
       out[out.length - 1] = {
         ...prev,
@@ -479,7 +672,7 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
  * Rewrites internal OpenCode message parts (`compaction`, `effort`, provider `media` refs)
  * into plain text before AI SDK prompt serialization.
  */
-export function sanitizeForClaudeModel(messages: any[]): void {
+export function sanitizeForClaudeModel(messages: any[], profileId?: string): void {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
@@ -498,6 +691,11 @@ export function sanitizeForClaudeModel(messages: any[]): void {
           text: part.text
             ? `[Prior conversation summary]\n${String(part.text)}`
             : "[Prior conversation checkpoint]",
+          // A compaction is not another model's reply: keep it from forcing a handoff
+          // (which would drop the resumable Claude session and its prompt cache).
+          ...(profileId
+            ? { providerOptions: { [profileId]: { claudeMultiuser: true, compactionDigest: true } } }
+            : {}),
         })
         continue
       }
@@ -646,6 +844,7 @@ export class ClaudeBridgeManager {
   private readonly env?: NodeJS.ProcessEnv
   private readonly platform?: NodeJS.Platform
   private readonly maxHandoffChars: number
+  private readonly resultGraceMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -655,6 +854,7 @@ export class ClaudeBridgeManager {
   private readonly profiles = new Map<string, ClaudeProfileInfo>()
   private readonly metadataById = new Map<string, ClaudeProfileMetadata>()
   private readonly sessionMaps = new Map<string, Record<string, string>>()
+  private readonly sessionSettings = new Map<string, Record<string, StoredSessionSettings>>()
   private readonly sessions = new Map<string, ManagedSession>()
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
@@ -666,6 +866,7 @@ export class ClaudeBridgeManager {
     this.env = options?.env
     this.platform = options?.platform
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
+    this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.spawnFn = options?.spawnFn
     this.execFileFn = options?.execFileFn
     this.resolveBinaryFn = options?.resolveBinaryFn
@@ -753,8 +954,10 @@ export class ClaudeBridgeManager {
       if (prev && prev.configDir !== profile.configDir) {
         this.disposeProfileSessionsAndProcs(profile.id)
         this.sessionMaps.set(profile.id, loadSessionMap(profile.configDir))
+        this.sessionSettings.set(profile.id, loadSessionSettings(profile.configDir))
       } else if (!this.sessionMaps.has(profile.id)) {
         this.sessionMaps.set(profile.id, loadSessionMap(profile.configDir))
+        this.sessionSettings.set(profile.id, loadSessionSettings(profile.configDir))
       }
 
       this.profiles.set(profile.id, profile)
@@ -802,6 +1005,7 @@ export class ClaudeBridgeManager {
   disposeProfile(profileId: string): void {
     this.disposeProfileSessionsAndProcs(profileId)
     this.sessionMaps.delete(profileId)
+    this.sessionSettings.delete(profileId)
     this.profiles.delete(profileId)
     this.metadataById.delete(profileId)
     this.profileList = this.profileList.filter((p) => p.id !== profileId)
@@ -828,7 +1032,7 @@ export class ClaudeBridgeManager {
         profile,
         mode: "auto",
         modeExplicit: false,
-        chrome: false,
+        chrome: this.sessionSettings.get(profile.id)?.[sessionID]?.chrome ?? false,
         lastError: null,
       }
       this.sessions.set(key, session)
@@ -865,6 +1069,19 @@ export class ClaudeBridgeManager {
     if (!(sessionID in map)) return
     delete map[sessionID]
     saveSessionMap(profile.configDir, map)
+  }
+
+  /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
+  storeChrome(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
+    let settings = this.sessionSettings.get(profile.id)
+    if (!settings) {
+      settings = {}
+      this.sessionSettings.set(profile.id, settings)
+    }
+    if (Boolean(settings[sessionID]?.chrome) === enabled) return
+    if (enabled) settings[sessionID] = { ...settings[sessionID], chrome: true }
+    else delete settings[sessionID]
+    saveSessionSettings(profile.configDir, settings)
   }
 
   private spawnClaude(
@@ -944,6 +1161,7 @@ export class ClaudeBridgeManager {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
     session.chrome = Boolean(enabled)
+    this.storeChrome(profile, sessionID, session.chrome)
     return this.getState(sessionID, profileId)
   }
 
@@ -977,6 +1195,7 @@ export class ClaudeBridgeManager {
     for (const profile of this.profileList) {
       this.interruptSession(sessionID, profile.id)
       this.clearStoredClaudeSessionId(profile, sessionID)
+      this.storeChrome(profile, sessionID, false)
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
     }
   }
@@ -1005,19 +1224,24 @@ export class ClaudeBridgeManager {
     const localStatusMeta = { [profileId]: { localStatus: true } } as const
 
     /** A reply generated by the plugin itself; tagged so it never reaches Claude's history. */
-    const localStatusReply = (message: string, raw: string) => {
+    const compactionMeta = { [profileId]: { claudeMultiuser: true, compactionDigest: true } } as const
+    const localStatusReply = (
+      message: string,
+      raw: string,
+      meta: SharedV3ProviderMetadata = localStatusMeta,
+    ) => {
       const stream = new ReadableStream<LanguageModelV3StreamPart>({
         start(controller) {
           const textId = `text-local-${raw}`
           controller.enqueue({ type: "stream-start", warnings: [] })
-          controller.enqueue({ type: "text-start", id: textId, providerMetadata: localStatusMeta })
-          controller.enqueue({ type: "text-delta", id: textId, delta: message, providerMetadata: localStatusMeta })
-          controller.enqueue({ type: "text-end", id: textId, providerMetadata: localStatusMeta })
+          controller.enqueue({ type: "text-start", id: textId, providerMetadata: meta })
+          controller.enqueue({ type: "text-delta", id: textId, delta: message, providerMetadata: meta })
+          controller.enqueue({ type: "text-end", id: textId, providerMetadata: meta })
           controller.enqueue({
             type: "finish",
             finishReason: { unified: "stop", raw },
             usage: emptyUsage(),
-            providerMetadata: localStatusMeta,
+            providerMetadata: meta,
           })
           controller.close()
         },
@@ -1048,14 +1272,27 @@ export class ClaudeBridgeManager {
         const sessionID = headers["x-opencode-session-id"]?.trim() || `anon-${Date.now()}`
         const variant = headers["x-opencode-variant"]?.trim() || "medium"
         const agent = headers["x-opencode-agent"]?.trim() || "build"
+        const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
-
         const promptMessages = options.prompt ?? []
-        const chromeCommand = parseChromeCommand(latestUserMessageText(promptMessages) ?? "")
+
+        if (requestKind === "compaction") {
+          // Claude Code keeps the full context in its own resumable session and compacts it
+          // itself, so a model call here would only re-read the whole session at full cost.
+          // Answer with a plain-text digest that other models can use after a handoff.
+          return localStatusReply(buildCompactionDigest(promptMessages, activeProfile.id, bridge.maxHandoffChars), "compaction_local", compactionMeta)
+        }
+
+        // Titles and other one-off generations must not run inside (or interrupt) the
+        // session's resumable Claude conversation.
+        const ephemeral = requestKind === "title" || requestKind === "generate"
+
+        const chromeCommand = ephemeral ? null : parseChromeCommand(latestUserMessageText(promptMessages) ?? "")
         if (chromeCommand) {
           const enabled = chromeCommand === "toggle" ? !session.chrome : chromeCommand === "on"
           session.chrome = enabled
+          bridge.storeChrome(activeProfile, sessionID, enabled)
           return localStatusReply(
             enabled
               ? "Claude in Chrome is now on for this session. Make sure the Claude in Chrome extension is installed and connected."
@@ -1064,12 +1301,12 @@ export class ClaudeBridgeManager {
           )
         }
 
-        if (session.activeProc) {
+        if (!ephemeral && session.activeProc) {
           bridge.interruptSession(sessionID, activeProfile.id)
         }
 
-        const needsHandoff = hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id)
-        let resumeSessionId = bridge.getStoredClaudeSessionId(activeProfile.id, sessionID)
+        const needsHandoff = !ephemeral && hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id)
+        let resumeSessionId = ephemeral ? null : bridge.getStoredClaudeSessionId(activeProfile.id, sessionID)
 
         if (resumeSessionId && needsHandoff) {
           bridge.clearStoredClaudeSessionId(activeProfile, sessionID)
@@ -1082,10 +1319,18 @@ export class ClaudeBridgeManager {
             ? "plan"
             : session.mode
 
+        const attachmentDir = join(tmpdir(), "claude-multiuser-attachments", sessionID.replace(/[^\w.-]+/g, "_"))
+        let savedAttachments = false
         const promptText = buildClaudePrompt(promptMessages, {
           isResuming: Boolean(resumeSessionId),
           maxHandoffChars: bridge.maxHandoffChars,
           profileId: activeProfile.id,
+          orchestrator: !ephemeral,
+          saveAttachment: ephemeral
+            ? undefined
+            : createAttachmentSaver(attachmentDir, () => {
+                savedAttachments = true
+              }),
         })
 
         const cliArgs = [
@@ -1096,15 +1341,22 @@ export class ClaudeBridgeManager {
           "--verbose",
           "--include-partial-messages",
           "--model",
-          modelID,
+          requestKind === "title" ? "haiku" : modelID,
           "--effort",
           variant,
           "--permission-mode",
           mapApprovalModeToCliFlag(effectiveMode),
         ]
 
-        if (session.chrome) {
+        if (ephemeral) {
+          cliArgs.push("--no-session-persistence")
+        } else if (session.chrome) {
           cliArgs.push("--chrome")
+        }
+
+        if (savedAttachments) {
+          // Lets Claude read the saved attachments in every approval mode.
+          cliArgs.push("--add-dir", attachmentDir)
         }
 
         if (resumeSessionId) {
@@ -1128,8 +1380,10 @@ export class ClaudeBridgeManager {
               controller.close()
               return
             }
-            session.activeProc = child
-            session.lastError = null
+            if (!ephemeral) {
+              session.activeProc = child
+              session.lastError = null
+            }
             bridge.activeProcs.add(child)
 
             let closed = false
@@ -1138,6 +1392,9 @@ export class ClaudeBridgeManager {
             let blockCounter = 0
             let stderrBuf = ""
             let rl: ReturnType<typeof createInterface> | undefined
+            /** Last successful `result` line; the turn ends when the process exits. */
+            let pendingResult: any = null
+            let resultGraceTimer: ReturnType<typeof setTimeout> | undefined
 
             const safeEnqueue = (part: LanguageModelV3StreamPart) => {
               if (closed) return
@@ -1151,6 +1408,10 @@ export class ClaudeBridgeManager {
             const translator = new ClaudeStreamTranslator(safeEnqueue, profileMeta)
 
             const cleanupProc = () => {
+              if (resultGraceTimer) {
+                clearTimeout(resultGraceTimer)
+                resultGraceTimer = undefined
+              }
               if (session.activeProc === child) {
                 session.activeProc = undefined
               }
@@ -1230,76 +1491,70 @@ export class ClaudeBridgeManager {
                   return
                 }
 
-                if (typeof msg?.session_id === "string" && msg.session_id.length > 0) {
+                if (!ephemeral && typeof msg?.session_id === "string" && msg.session_id.length > 0) {
                   bridge.setStoredClaudeSessionId(activeProfile, sessionID, msg.session_id)
                 }
 
                 if (msg?.type !== "result") {
+                  if (pendingResult && resultGraceTimer) {
+                    // More output after a result (e.g. the main agent re-running after a
+                    // background subagent finished): keep streaming until the process exits.
+                    clearTimeout(resultGraceTimer)
+                    resultGraceTimer = undefined
+                  }
                   translator.handle(msg)
                   return
                 }
 
-                if (msg?.type === "result") {
+                if (msg.is_error) {
                   finished = true
-                  translator.finalize(msg.is_error ? "failed" : "completed")
-
-                  if (msg.is_error) {
-                    const errText = String(msg.result || stderrBuf || `${activeProfile.name} session failed`)
-                    session.lastError = errText
-                    safeEnqueue({
-                      type: "error",
-                      error: new Error(errText),
-                    })
-                    safeClose()
-                    return
-                  }
-
-                  if (!translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
-                    const id = `text-result-${++blockCounter}`
-                    safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
-                    safeEnqueue({
-                      type: "text-delta",
-                      id,
-                      delta: msg.result,
-                      providerMetadata: profileMeta,
-                    })
-                    safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
-                  }
-
-                  const u = msg.usage ?? {}
-                  const inputTotal =
-                    (u.input_tokens ?? 0) +
-                    (u.cache_read_input_tokens ?? 0) +
-                    (u.cache_creation_input_tokens ?? 0)
-
-                  session.lastError = null
-                  const finishReason: LanguageModelV3FinishReason = {
-                    unified: "stop",
-                    raw: typeof msg.subtype === "string" ? msg.subtype : "success",
-                  }
-                  const usage: LanguageModelV3Usage = {
-                    inputTokens: {
-                      total: inputTotal || undefined,
-                      noCache: u.input_tokens,
-                      cacheRead: u.cache_read_input_tokens,
-                      cacheWrite: u.cache_creation_input_tokens,
-                    },
-                    outputTokens: {
-                      total: u.output_tokens,
-                      text: u.output_tokens,
-                      reasoning: undefined,
-                    },
-                  }
-
-                  safeEnqueue({
-                    type: "finish",
-                    finishReason,
-                    usage,
-                    providerMetadata: profileMeta,
-                  })
+                  translator.finalize("failed")
+                  const errText = String(msg.result || stderrBuf || `${activeProfile.name} session failed`)
+                  if (!ephemeral) session.lastError = errText
+                  safeEnqueue({ type: "error", error: new Error(errText) })
                   safeClose()
+                  bridge.killProc(child)
+                  return
                 }
+
+                // Don't end the turn at the first result: Claude Code can emit another run
+                // afterwards. Finish when the process exits, or after a grace period if it
+                // stays alive with nothing more to say.
+                pendingResult = msg
+                if (resultGraceTimer) clearTimeout(resultGraceTimer)
+                resultGraceTimer = setTimeout(() => {
+                  resultGraceTimer = undefined
+                  if (closed || finished) return
+                  finishFromResult("result_timeout")
+                  bridge.killProc(child)
+                }, bridge.resultGraceMs)
               })
+            }
+
+            const finishFromResult = (rawFallback: string) => {
+              if (finished || closed) return
+              finished = true
+              const msg = pendingResult ?? {}
+              translator.finalize("completed")
+
+              if (!translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+                const id = `text-result-${++blockCounter}`
+                safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
+                safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
+                safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
+              }
+
+              if (!ephemeral) session.lastError = null
+              safeEnqueue({
+                type: "finish",
+                finishReason: {
+                  unified: "stop",
+                  raw: typeof msg.subtype === "string" ? msg.subtype : rawFallback,
+                },
+                usage: buildTurnUsage(translator.lastCallUsage, translator.totalOutputTokens, msg.usage),
+                providerMetadata: profileMeta,
+              })
+              safeClose()
             }
 
             child.on("error", (err) => {
@@ -1307,34 +1562,35 @@ export class ClaudeBridgeManager {
                 cleanupProc()
                 return
               }
-              session.lastError = err instanceof Error ? err.message : String(err)
+              if (!ephemeral) session.lastError = err instanceof Error ? err.message : String(err)
               translator.finalize("failed")
               safeEnqueue({ type: "error", error: err })
               safeClose()
             })
 
             child.on("close", (code) => {
-              if (!finished && !closed && !terminatedExternally) {
-                translator.finalize(code && code !== 0 ? "failed" : "completed")
-                if (code && code !== 0) {
-                  const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
-                  session.lastError = errMsg
-                  safeEnqueue({
-                    type: "error",
-                    error: new Error(errMsg),
-                  })
-                } else {
-                  safeEnqueue({
-                    type: "finish",
-                    finishReason: { unified: "stop", raw: "eof" },
-                    usage: emptyUsage(),
-                    providerMetadata: profileMeta,
-                  })
-                }
-                safeClose()
-              } else {
+              if (finished || closed || terminatedExternally) {
                 cleanupProc()
+                return
               }
+              if (pendingResult) {
+                finishFromResult("success")
+                return
+              }
+              translator.finalize(code && code !== 0 ? "failed" : "completed")
+              if (code && code !== 0) {
+                const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
+                if (!ephemeral) session.lastError = errMsg
+                safeEnqueue({ type: "error", error: new Error(errMsg) })
+              } else {
+                safeEnqueue({
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "eof" },
+                  usage: buildTurnUsage(translator.lastCallUsage, translator.totalOutputTokens, undefined),
+                  providerMetadata: profileMeta,
+                })
+              }
+              safeClose()
             })
           },
           cancel() {

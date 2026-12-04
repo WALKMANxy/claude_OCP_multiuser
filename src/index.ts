@@ -444,7 +444,7 @@ export default Plugin.define({
     hookRegs.push(
       await ctx.session.hook("context", (input) => {
         if (bridge.hasProfile(input.model.providerID)) {
-          sanitizeForClaudeModel(input.messages as any[])
+          sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
           input.system = []
           input.tools = {}
         } else {

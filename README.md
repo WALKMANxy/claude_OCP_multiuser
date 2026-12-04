@@ -135,8 +135,16 @@ All profile management commands work from any OpenCode session (including Codex 
 
 Every turn runs a fresh `claude -p` process, so interactive CLI toggles don't persist. The plugin keeps them per OpenCode session instead:
 
-- **Claude in Chrome**: turn it on with the popover toggle, `/claude-chrome`, or by sending `/chrome on`, `/chrome off` or `/chrome` (toggle) as a chat message. Chat commands are answered locally without calling Claude and are left out of handoff history. While on, each turn passes `--chrome`; while off nothing is passed, so your own Claude settings apply. The setting survives `/claude-reset` but is kept in memory only, so it resets when OpenCode or the plugin restarts. The Claude in Chrome extension must be installed and connected.
+- **Claude in Chrome**: turn it on with the popover toggle, `/claude-chrome`, or by sending `/chrome on`, `/chrome off` or `/chrome` (toggle) as a chat message. Chat commands are answered locally without calling Claude and are left out of handoff history. While on, each turn passes `--chrome`; while off nothing is passed, so your own Claude settings apply. The setting survives `/claude-reset`, plugin reloads and service restarts (stored per session in `<configDir>/opencode-session-settings.json`). The Claude in Chrome extension must be installed and connected.
 - **Other slash commands**: a message that starts with `/name` (for example `/review src` or a custom skill like `/my-plugin:skill`) is sent to `claude -p` as-is, without the orchestrator prefix or handoff history, so Claude Code's own commands and skills run. Interactive-only CLI commands don't work in `-p` mode. Commands that OpenCode itself handles (like `/claude-reset`) never reach Claude.
+
+### Turns, Context and Quota
+
+- **Real context size**: each turn reports the last API call's input as the context size. Claude Code's own `result` usage sums every call of the turn, which made tool-heavy turns look many times larger and could trigger needless OpenCode compactions.
+- **Compaction**: Claude Code keeps the full context in its own resumable session and compacts it itself (`autoCompactWindow`). OpenCode compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch the thread to another model); they never spend quota or touch the Claude session.
+- **Titles and one-off generations** run in a separate, non-persisted `claude -p` (titles on Haiku), so they never interrupt or enter the resumable session.
+- **Attachments**: files and images attached to a message are saved under the system temp folder (`claude-multiuser-attachments/<session>`) and passed to Claude by path (with `--add-dir`), so it can open them with its Read tool.
+- **Subagents**: new sessions are told to work directly and use subagents only for large, parallelizable work, since each subagent starts with a fresh context. Claude's tool calls and subagent progress appear in OpenCode as tool cards and short progress lines.
 
 ---
 

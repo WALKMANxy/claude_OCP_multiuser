@@ -15,6 +15,13 @@ interface PendingToolInput {
   finalInput?: unknown
 }
 
+export interface MainCallUsage {
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+}
+
 interface EmittedToolCall {
   readonly name: string
   resolved: boolean
@@ -134,6 +141,9 @@ export class ClaudeStreamTranslator {
   /** tool_use id of a background task -> "Subagent" or "Background task". */
   private readonly taskKinds = new Map<string, string>()
   private progressQueue: string[] = []
+  private lastCall: MainCallUsage | null = null
+  private outputTokensTotal = 0
+  private callOutputCounted = 0
 
   constructor(
     private readonly emit: (part: LanguageModelV3StreamPart) => void,
@@ -142,6 +152,50 @@ export class ClaudeStreamTranslator {
 
   get emittedAnyText(): boolean {
     return this.anyText
+  }
+
+  /**
+   * Usage of the last main-thread API call: its input is the real context size. Claude Code's
+   * `result.usage` instead sums every call of the turn (each tool round re-reads the context),
+   * which makes the context look many times larger than it is.
+   */
+  get lastCallUsage(): MainCallUsage | null {
+    return this.lastCall
+  }
+
+  /** Output tokens of all main-thread API calls of the turn. */
+  get totalOutputTokens(): number {
+    return this.outputTokensTotal
+  }
+
+  private recordUsage(usage: any, phase: "start" | "delta"): void {
+    if (!usage || typeof usage !== "object") return
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined)
+    if (phase === "start") {
+      this.callOutputCounted = 0
+      this.lastCall = {
+        inputTokens: num(usage.input_tokens) ?? 0,
+        cacheReadTokens: num(usage.cache_read_input_tokens) ?? 0,
+        cacheWriteTokens: num(usage.cache_creation_input_tokens) ?? 0,
+        outputTokens: num(usage.output_tokens) ?? 0,
+      }
+    } else if (this.lastCall) {
+      // message_delta carries cumulative counts for the current call.
+      const input = num(usage.input_tokens)
+      const read = num(usage.cache_read_input_tokens)
+      const write = num(usage.cache_creation_input_tokens)
+      if (input !== undefined) this.lastCall.inputTokens = input
+      if (read !== undefined) this.lastCall.cacheReadTokens = read
+      if (write !== undefined) this.lastCall.cacheWriteTokens = write
+    }
+    const out = num(usage.output_tokens)
+    if (out !== undefined && this.lastCall) {
+      this.lastCall.outputTokens = out
+      if (out > this.callOutputCounted) {
+        this.outputTokensTotal += out - this.callOutputCounted
+        this.callOutputCounted = out
+      }
+    }
   }
 
   /** Handles one parsed stream-json line. Returns true if the line was consumed. */
@@ -238,7 +292,11 @@ export class ClaudeStreamTranslator {
 
   private handleStreamEvent(ev: any): void {
     switch (ev.type) {
+      case "message_delta":
+        this.recordUsage(ev.usage, "delta")
+        return
       case "message_start":
+        this.recordUsage(ev.message?.usage, "start")
         // A new message (or a retry of an interrupted one): tool inputs still streaming from
         // the previous message never completed, so end them without emitting a call.
         this.discardPendingInputs()
