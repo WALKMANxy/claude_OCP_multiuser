@@ -168,6 +168,8 @@ interface ManagedSession {
   chrome: boolean
   /** Code Mode: OpenCode's tools relayed to Claude over MCP. On by default; survives resetSession. */
   codeMode: boolean
+  /** Bumped by every explicit Chrome switch: a browser request answered after one doesn't count. */
+  chromeEpoch?: number
   /** Claude Code loaded its browser tools on its own (the profile's "Enabled by default"). */
   chromeByDefault?: boolean
   /**
@@ -1332,6 +1334,12 @@ export class ClaudeBridgeManager {
   private readonly approvalKeys = new Set<string>()
   /** Settings a new chat starts with (see setChatDefaults). */
   private chatDefaults: { codeMode: boolean; mode: ClaudeApprovalMode } = { codeMode: true, mode: "auto" }
+  /**
+   * Whether `use_browser` is offered: only once OpenCode's agents ask for `claude.*` actions
+   * (the plugin's agent transform ran), so a model-initiated browser request always reaches a
+   * real prompt or the user's own rule, never a host catch-all allow.
+   */
+  private browserRequestsEnabled = false
   /** Turns that already asked for the browser (one request per turn). */
   private readonly browserAsked = new WeakSet<RelayTurnHandle>()
   /** Relay keys whose turn offers `use_browser` (Claude in Chrome not loaded yet). */
@@ -1608,7 +1616,8 @@ export class ClaudeBridgeManager {
   }
 
   /** Changes one thread's settings, field by field, on disk and in memory. */
-  private updateSettings(profile: ClaudeProfileInfo, sessionID: string, change: (entry: StoredSessionSettings) => void): void {
+  /** False when the change couldn't be written (then nothing changes, in memory either). */
+  private updateSettings(profile: ClaudeProfileInfo, sessionID: string, change: (entry: StoredSessionSettings) => void): boolean {
     let settings = this.sessionSettings.get(profile.id)
     if (!settings) {
       settings = {}
@@ -1622,15 +1631,17 @@ export class ClaudeBridgeManager {
         : entry
     }
     let next = apply(settings[sessionID])
-    updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
+    const written = updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
       next = apply(onDisk[sessionID])
       // Compared with the disk, not this instance's copy (another one may have changed it).
       if (JSON.stringify(next) === JSON.stringify(onDisk[sessionID])) return false
       if (next) onDisk[sessionID] = next
       else delete onDisk[sessionID]
     })
+    if (!written) return false
     if (next) settings[sessionID] = next
     else delete settings[sessionID]
+    return true
   }
 
   /**
@@ -1660,8 +1671,8 @@ export class ClaudeBridgeManager {
   }
 
   /** Persists the chat's approval mode (so a reload never falls back to a looser one). */
-  private storeMode(profile: ClaudeProfileInfo, sessionID: string, mode: ClaudeApprovalMode, explicit: boolean): void {
-    this.updateSettings(profile, sessionID, (entry) => {
+  private storeMode(profile: ClaudeProfileInfo, sessionID: string, mode: ClaudeApprovalMode, explicit: boolean): boolean {
+    return this.updateSettings(profile, sessionID, (entry) => {
       entry.mode = mode
       if (explicit) entry.modeExplicit = true
       else delete entry.modeExplicit
@@ -1682,10 +1693,14 @@ export class ClaudeBridgeManager {
   }
 
   /** Persists the thread's OpenCode tools choice (explicitly, so later default changes don't apply). */
-  storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
-    this.updateSettings(profile, sessionID, (entry) => {
+  storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): boolean {
+    return this.updateSettings(profile, sessionID, (entry) => {
       entry.codeMode = enabled
     })
+  }
+
+  setBrowserRequestsEnabled(enabled: boolean): void {
+    this.browserRequestsEnabled = enabled
   }
 
   /** What new chats start with (the manage window's defaults); unused new chats follow it. */
@@ -1701,14 +1716,23 @@ export class ClaudeBridgeManager {
   /** A new chat is used (first turn or a picked setting): store the defaults it started with. */
   private lockChatDefaults(session: ManagedSession): void {
     if (!session.defaultsPending) return
-    session.defaultsPending = false
-    this.storeCodeMode(session.profile, session.sessionID, session.codeMode)
-    this.storeMode(session.profile, session.sessionID, session.mode, false)
+    // One write for both; if it fails the chat keeps following the defaults (nothing half-stored).
+    const stored = this.updateSettings(session.profile, session.sessionID, (entry) => {
+      entry.codeMode = session.codeMode
+      entry.mode = session.mode
+      delete entry.modeExplicit
+    })
+    if (stored) session.defaultsPending = false
+  }
+
+  /** A setting the user picked couldn't be saved: say so rather than run with something else later. */
+  private settingNotSaved(profile: ClaudeProfileInfo): Error {
+    return new Error(`Couldn't save this chat's setting in ${profile.name}'s folder; nothing was changed. Try again.`)
   }
 
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
-  storeChrome(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
-    this.updateSettings(profile, sessionID, (entry) => {
+  storeChrome(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): boolean {
+    return this.updateSettings(profile, sessionID, (entry) => {
       if (enabled) entry.chrome = true
       else delete entry.chrome
     })
@@ -1844,17 +1868,18 @@ export class ClaudeBridgeManager {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
     this.lockChatDefaults(session)
+    if (!this.storeMode(profile, sessionID, mode, true)) throw this.settingNotSaved(profile)
     session.mode = mode
     session.modeExplicit = true
-    this.storeMode(profile, sessionID, mode, true)
     return this.getState(sessionID, profileId)
   }
 
   setChrome(sessionID: string, profileId: string, enabled: boolean): ClaudeSessionState {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
+    if (!this.storeChrome(profile, sessionID, Boolean(enabled))) throw this.settingNotSaved(profile)
     session.chrome = Boolean(enabled)
-    this.storeChrome(profile, sessionID, session.chrome)
+    session.chromeEpoch = (session.chromeEpoch ?? 0) + 1
     return this.getState(sessionID, profileId)
   }
 
@@ -1862,8 +1887,8 @@ export class ClaudeBridgeManager {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
     this.lockChatDefaults(session)
+    if (!this.storeCodeMode(profile, sessionID, Boolean(enabled))) throw this.settingNotSaved(profile)
     session.codeMode = Boolean(enabled)
-    this.storeCodeMode(profile, sessionID, session.codeMode)
 
     return this.getState(sessionID, profileId)
   }
@@ -2042,9 +2067,10 @@ export class ClaudeBridgeManager {
     if (session.chrome || session.chromeByDefault) return text("Claude in Chrome is already on for this conversation.")
     if (!turn.toolsAllowed) return text("OpenCode's step limit for this turn is reached: finish the answer without it.")
     if (this.browserAsked.has(turn)) return text("The user was already asked in this turn. Don't ask again; continue without the browser.")
-    if (!this.assertPermission) return text("The browser can't be requested here. The user can send /chrome on.")
+    if (!this.assertPermission || !this.browserRequestsEnabled) return text("The browser can't be requested here. The user can send /chrome on.")
     this.browserAsked.add(turn)
     const generation = session.generation
+    const chromeEpoch = session.chromeEpoch ?? 0
     const reason = typeof (args as { reason?: unknown })?.reason === "string" ? String((args as { reason: string }).reason).slice(0, 300) : ""
     const requestId = randomUUID()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -2078,11 +2104,17 @@ export class ClaudeBridgeManager {
       )
     }
     // Only the turn that asked, still current and not reset meanwhile, can turn it on.
-    if (this.relayTurns.get(key) !== turn || turn.ended || session.generation !== generation || this.sessions.get(this.sessionKey(profileId, sessionID)) !== session) {
-      return text("This turn ended before the answer arrived; nothing was changed.")
+    if (
+      this.relayTurns.get(key) !== turn ||
+      turn.ended ||
+      session.generation !== generation ||
+      (session.chromeEpoch ?? 0) !== chromeEpoch ||
+      this.sessions.get(this.sessionKey(profileId, sessionID)) !== session
+    ) {
+      return text("This turn ended, or Chrome was switched meanwhile, before the answer arrived; nothing was changed.")
     }
+    if (!this.storeChrome(profile, sessionID, true)) return text("Couldn't save the browser setting; nothing was changed. The user can send /chrome on.")
     session.chrome = true
-    this.storeChrome(profile, sessionID, true)
     return text(
       "Allowed. Claude in Chrome is on for this conversation from the user's next message (browser tools load when a turn starts). Finish this turn by telling the user, in one short line, to send any message (for example \"continue\") to start with their browser; mention that Chrome must be open with the Claude extension signed in to this account.",
     )
@@ -2319,8 +2351,12 @@ export class ClaudeBridgeManager {
         const chromeCommand = ephemeral ? null : parseChromeCommand(latestUserMessageText(promptMessages) ?? "")
         if (chromeCommand) {
           const enabled = chromeCommand === "toggle" ? !session.chrome : chromeCommand === "on"
+          // Any explicit switch invalidates a browser request still waiting for an answer.
+          session.chromeEpoch = (session.chromeEpoch ?? 0) + 1
+          if (!bridge.storeChrome(activeProfile, sessionID, enabled)) {
+            return localStatusReply("Couldn't save the Chrome setting for this chat; nothing was changed. Try again.", "chrome_toggle")
+          }
           session.chrome = enabled
-          bridge.storeChrome(activeProfile, sessionID, enabled)
           return localStatusReply(
             enabled
               ? "Claude in Chrome is now on for this chat. Make sure Chrome is open with the Claude extension signed in to this account."
@@ -2376,7 +2412,8 @@ export class ClaudeBridgeManager {
           !ephemeral && Boolean(bridge.assertPermission) && (effectiveMode === "default" || effectiveMode === "accept-edits")
         // Throwaway title/generate runs never touch the main turn's approvals.
         // Claude in Chrome on request: until the thread has it, Claude gets `use_browser`.
-        const offerBrowser = !ephemeral && Boolean(bridge.assertPermission) && !session.chrome && !session.chromeByDefault
+        const offerBrowser =
+          !ephemeral && bridge.browserRequestsEnabled && Boolean(bridge.assertPermission) && !session.chrome && !session.chromeByDefault
         if (!ephemeral) {
           if (approvalsNeeded) bridge.approvalKeys.add(relayKey(activeProfile.id, sessionID))
           else bridge.approvalKeys.delete(relayKey(activeProfile.id, sessionID))

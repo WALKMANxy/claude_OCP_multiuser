@@ -364,14 +364,9 @@ export default Plugin.define({
       // A malformed registry is reported by the profile sync; the shipped defaults apply.
     }
     const saveChatDefaults = async (patch: Partial<ClaudeChatDefaults>, onlyIfRemember = false): Promise<ClaudeChatDefaults> => {
-      const next = await updateChatDefaults(effectiveRegistryPath, patch, {
-        onlyIfRemember,
-        // Our own write, hashed under the lock (no other writer in between): the registry
-        // watcher must not treat it as an external change.
-        afterWrite: () => {
-          lastSyncedRegistryHash = computeRegistryFileHash(effectiveRegistryPath)
-        },
-      })
+      // The registry watcher sees this write like any other and reconciles the whole file
+      // (profiles included), so a profile change made meanwhile is never marked as applied.
+      const next = await updateChatDefaults(effectiveRegistryPath, patch, { onlyIfRemember })
       applyChatDefaults(next)
       return next
     }
@@ -468,6 +463,9 @@ export default Plugin.define({
                 insertDefaultAsk(a.permissions as any, CLAUDE_APPROVAL_ACTIONS)
               })
             }
+            // Only now does a model-initiated browser request reach a real prompt (instead of a
+            // catch-all allow): offer use_browser from here on.
+            bridge.setBrowserRequestsEnabled(true)
           })) as any,
         )
         void ctx.agent.reload?.().catch(() => {})
@@ -882,7 +880,7 @@ export default Plugin.define({
         }
         const state = bridge.setMode(sessionID, profileId, mode)
         // "Remember my last choice" is checked under the registry lock, against the file.
-        if (chatDefaults.remember) await saveChatDefaults({ mode }, true)
+        await saveChatDefaults({ mode }, true)
         return state
       },
 
@@ -898,7 +896,7 @@ export default Plugin.define({
       setCodeMode: async (input) => {
         const { sessionID, profileId, enabled } = input as { sessionID: string; profileId: string; enabled: boolean }
         const state = bridge.setCodeMode(sessionID, profileId, Boolean(enabled))
-        if (chatDefaults.remember) await saveChatDefaults({ codeMode: Boolean(enabled) }, true)
+        await saveChatDefaults({ codeMode: Boolean(enabled) }, true)
         return state
       },
 

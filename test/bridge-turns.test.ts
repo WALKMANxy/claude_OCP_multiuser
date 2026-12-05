@@ -334,6 +334,15 @@ describe("session map persistence", () => {
     b.disposeAll()
   })
 
+  test("a picked setting that can't be saved fails and changes nothing", () => {
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    a.setMode("t", "claude1", "default")
+    writeFileSync(join(root, ".claude1", "opencode-session-settings.json"), "{not json")
+    expect(() => a.setMode("t", "claude1", "auto")).toThrow(/Couldn't save/)
+    expect(a.getState("t", "claude1").mode).toBe("default")
+    a.disposeAll()
+  })
+
   test("a reset whose deletion can't be written says so", () => {
     const file = join(root, ".claude1", "opencode-sessions.json")
     const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })

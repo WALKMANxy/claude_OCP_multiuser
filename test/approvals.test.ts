@@ -69,6 +69,8 @@ function makeBridge(assertPermission?: (input: any) => Promise<void>) {
       return proc
     }) as any,
   })
+  // As after the plugin's agent transform ran (claude.* asks).
+  bridge.setBrowserRequestsEnabled(true)
   return { bridge, procs, spawns, asked }
 }
 let toolSeq = 0
@@ -268,6 +270,35 @@ describe("Claude in Chrome on request", () => {
     expect(bridge.getState("br3", "claude1").chrome).toBe(false)
     bridge.disposeAll()
   })
+  test("not offered until OpenCode's agents ask for claude.* actions", async () => {
+    const { bridge, procs } = makeBridge(async () => {})
+    bridge.setBrowserRequestsEnabled(false)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br4" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    expect((bridge as any).relayToolsFor("claude1|br4").map((t: any) => t.name)).not.toContain("use_browser")
+    exit(procs[0])
+    await reading
+    bridge.disposeAll()
+  })
+
+  test("/chrome while a request is pending invalidates it", async () => {
+    let allow!: () => void
+    const { bridge, procs } = makeBridge(() => new Promise<void>((r) => (allow = r)))
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br5" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const pending = (bridge as any).handleRelayCall("claude1|br5", "use_browser", { reason: "x" }, new AbortController().signal)
+    await tick()
+    bridge.setChrome("br5", "claude1", false)
+    allow()
+    expect((await pending).content[0].text).toMatch(/nothing was changed/)
+    expect(bridge.getState("br5", "claude1").chrome).toBe(false)
+    exit(procs[0])
+    await reading
+    bridge.disposeAll()
+  })
+
   test("declined: no Chrome", async () => {
     const { bridge, procs, spawns } = makeBridge(async () => {
       throw new Error("rejected")
