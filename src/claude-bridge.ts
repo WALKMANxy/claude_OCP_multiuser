@@ -655,22 +655,24 @@ function loadSessionMap(configDir: string): Record<string, string> {
  * atomically. A file that exists but can't be read or parsed is left alone rather than replaced
  * by a copy missing everyone else's entries. `mutate` returns false when nothing changed.
  */
-function updateJsonFile(configDir: string, filename: string, mutate: (onDisk: Record<string, any>) => void | false): void {
+function updateJsonFile(configDir: string, filename: string, mutate: (onDisk: Record<string, any>) => void | false): boolean {
   const filePath = join(configDir, filename)
   try {
     let onDisk: Record<string, any> = {}
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8"))
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false
       onDisk = parsed
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return false
     }
-    if (mutate(onDisk) === false) return
+    if (mutate(onDisk) === false) return true
     createPrivateDir(configDir)
     writePrivateFileAtomic(filePath, JSON.stringify(onDisk, null, 2))
+    return true
   } catch {
-    // Non-fatal; the in-memory value still applies for this process
+    // The in-memory value still applies for this process; callers that must persist check.
+    return false
   }
 }
 const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
@@ -1518,12 +1520,13 @@ export class ClaudeBridgeManager {
         profile,
         mode: "auto",
         modeExplicit: false,
-        chrome: this.sessionSettings.get(profile.id)?.[sessionID]?.chrome ?? false,
-        codeMode: this.sessionSettings.get(profile.id)?.[sessionID]?.codeMode !== false,
+        chrome: false,
+        codeMode: true,
         lastError: null,
         generation: 0,
       }
       this.sessions.set(key, session)
+      this.refreshSessionSettings(session)
     } else {
       session.profile = profile
     }
@@ -1561,10 +1564,11 @@ export class ClaudeBridgeManager {
     })
   }
 
-  private clearStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string): void {
+  /** False when the on-disk entry could not be removed (the next turn would still resume it). */
+  private clearStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string): boolean {
     delete this.getSessionMap(profile.id)[sessionID]
     // Always on disk too: this instance may never have loaded the entry another one wrote.
-    updateJsonFile(profile.configDir, SESSION_STORE_FILENAME, (onDisk) => {
+    return updateJsonFile(profile.configDir, SESSION_STORE_FILENAME, (onDisk) => {
       if (!(sessionID in onDisk)) return false
       delete onDisk[sessionID]
     })
@@ -1585,17 +1589,31 @@ export class ClaudeBridgeManager {
     let next = apply(settings[sessionID])
     updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
       next = apply(onDisk[sessionID])
+      // Compared with the disk, not this instance's copy (another one may have changed it).
+      if (JSON.stringify(next) === JSON.stringify(onDisk[sessionID])) return false
       if (next) onDisk[sessionID] = next
-      else if (sessionID in onDisk) delete onDisk[sessionID]
-      else return false
+      else delete onDisk[sessionID]
     })
     if (next) settings[sessionID] = next
     else delete settings[sessionID]
   }
 
+  /**
+   * Re-reads a thread's Chrome and Code Mode settings from the profile's file (another plugin
+   * instance, in another OpenCode location, may have changed them).
+   */
+  private refreshSessionSettings(session: ManagedSession): void {
+    const entry = loadSessionSettings(session.profile.configDir)[session.sessionID]
+    const settings = this.sessionSettings.get(session.profile.id) ?? {}
+    this.sessionSettings.set(session.profile.id, settings)
+    if (entry) settings[session.sessionID] = entry
+    else delete settings[session.sessionID]
+    session.chrome = entry?.chrome ?? false
+    session.codeMode = entry?.codeMode !== false
+  }
+
   /** Persists the Code Mode toggle; only "off" is stored (on is the default). */
   storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
-    if ((this.sessionSettings.get(profile.id)?.[sessionID]?.codeMode !== false) === enabled) return
     this.updateSettings(profile, sessionID, (entry) => {
       if (enabled) delete entry.codeMode
       else entry.codeMode = false
@@ -1604,7 +1622,6 @@ export class ClaudeBridgeManager {
 
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
   storeChrome(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
-    if (Boolean(this.sessionSettings.get(profile.id)?.[sessionID]?.chrome) === enabled) return
     this.updateSettings(profile, sessionID, (entry) => {
       if (enabled) entry.chrome = true
       else delete entry.chrome
@@ -1973,7 +1990,9 @@ export class ClaudeBridgeManager {
     const session = this.getOrCreateSession(sessionID, profile)
     session.lastError = null
     session.generation += 1
-    this.clearStoredClaudeSessionId(profile, sessionID)
+    if (!this.clearStoredClaudeSessionId(profile, sessionID)) {
+      throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
+    }
     // A new Claude session gets a new relay token.
     this.relay.revokeSession(relayKey(profile.id, sessionID))
     return this.getState(sessionID, profile.id)
@@ -2122,6 +2141,9 @@ export class ClaudeBridgeManager {
         const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
+        if (requestKind === "primary" && !session.activeProc && !bridge.relayTurns.has(relayKey(activeProfile.id, sessionID))) {
+          bridge.refreshSessionSettings(session)
+        }
         const startGeneration = session.generation
         const promptMessages = options.prompt ?? []
 
@@ -2214,8 +2236,12 @@ export class ClaudeBridgeManager {
           if (bridge.sessions.get(bridge.sessionKey(activeProfile.id, sessionID)) !== session || bridge.profiles.get(activeProfile.id)?.configDir !== activeProfile.configDir) {
             return localStatusReply("This session was closed.", "session_closed")
           }
-          if (session.generation !== startGeneration) {
-            // Reset while the relay started: this turn chose its --resume before the reset.
+          // Reset while the relay started (here, or by another plugin instance): this turn
+          // chose its --resume before the reset.
+          if (
+            session.generation !== startGeneration ||
+            (resumeSessionId !== null && bridge.getStoredClaudeSessionId(activeProfile.id, sessionID) !== resumeSessionId)
+          ) {
             return localStatusReply("This session was reset. Send your message again to start fresh.", "session_reset")
           }
           try {

@@ -328,7 +328,8 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
   const folderOf = new Map<string, string>()
   const inFlight = new Map<string, Promise<ClaudeUsageSummary>>()
   /** Bumped by invalidate: a fetch that started earlier (another account) must not be cached. */
-  let generation = 0
+  const generations = new Map<string, number>()
+  const generationOf = (profileId: string) => generations.get(profileId) ?? 0
 
   const getUsage = async function getUsage(profileId: string, force = false): Promise<ClaudeUsageSummary> {
     const profile = resolveProfile(profileId)
@@ -337,8 +338,8 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
     }
 
     if (folderOf.get(profileId) !== profile.configDir) {
-      cache.delete(profileId)
-      failures.delete(profileId)
+      // Another login now: nothing from the previous folder, including a fetch still running.
+      invalidate(profileId)
       folderOf.set(profileId, profile.configDir)
     }
     const cached = cache.get(profileId)
@@ -355,8 +356,8 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
       return existingInFlight
     }
 
-    const startGeneration = generation
-    const current = () => generation === startGeneration
+    const startGeneration = generationOf(profileId)
+    const current = () => generationOf(profileId) === startGeneration && folderOf.get(profileId) === profile.configDir
     const fail = (summary: ClaudeUsageSummary): ClaudeUsageSummary => {
       if (current()) failures.set(profileId, summary)
       return summary
@@ -400,13 +401,14 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
     return promise
   }
 
-  const invalidate = (profileId?: string): void => {
-    generation += 1
+  function invalidate(profileId?: string): void {
     if (profileId) {
+      generations.set(profileId, generationOf(profileId) + 1)
       cache.delete(profileId)
       failures.delete(profileId)
       inFlight.delete(profileId)
     } else {
+      for (const id of new Set([...generations.keys(), ...cache.keys(), ...inFlight.keys()])) generations.set(id, generationOf(id) + 1)
       cache.clear()
       failures.clear()
       inFlight.clear()
@@ -414,6 +416,8 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
   }
 
   const peek = (profileId: string): ClaudeUsageSummary | undefined => {
+    const folder = resolveProfile(profileId)?.configDir
+    if (folder === undefined || folderOf.get(profileId) !== folder) return undefined
     const cached = cache.get(profileId)
     return cached && !cached.error ? cached : undefined
   }

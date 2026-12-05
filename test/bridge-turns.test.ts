@@ -293,6 +293,31 @@ describe("session map persistence", () => {
     for (const m of [a, b, c]) m.disposeAll()
   })
 
+  test("conflicting writes to the same setting from two loaded instances; turns pick up the other's change", () => {
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    expect(a.getState("t", "claude1").chrome).toBe(false)
+    expect(b.getState("t", "claude1").chrome).toBe(false)
+    a.setChrome("t", "claude1", true)
+    // B still believes it's off, but its explicit "off" must reach the disk.
+    b.setChrome("t", "claude1", false)
+    expect(JSON.parse(readFileSync(join(root, ".claude1", "opencode-session-settings.json"), "utf8")).t).toBeUndefined()
+    b.setCodeMode("t", "claude1", false)
+    ;(a as any).refreshSessionSettings((a as any).sessions.get((a as any).sessionKey("claude1", "t")))
+    expect(a.getState("t", "claude1")).toMatchObject({ chrome: false, codeModeEnabled: false })
+    a.disposeAll()
+    b.disposeAll()
+  })
+
+  test("a reset whose deletion can't be written says so", () => {
+    const file = join(root, ".claude1", "opencode-sessions.json")
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    ;(a as any).setStoredClaudeSessionId((a as any).profiles.get("claude1"), "t", "S1")
+    writeFileSync(file, "{not json")
+    expect(() => a.resetSession("t", "claude1")).toThrow(/Couldn't reset/)
+    a.disposeAll()
+  })
+
   test("settings merge per field across instances", () => {
     const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
     const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })

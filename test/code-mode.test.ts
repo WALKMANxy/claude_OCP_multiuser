@@ -138,6 +138,21 @@ describe("reset during relay startup", () => {
     expect(JSON.stringify(parts)).toContain("was reset")
     bridge.disposeAll()
   })
+
+  test("also when another plugin instance resets the thread meanwhile", async () => {
+    const { bridge, spawns } = makeBridge()
+    const other = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    ;(bridge as any).setStoredClaudeSessionId((bridge as any).profiles.get("claude1"), "rr2", "old-session")
+    bridge.updateToolSnapshot("claude1", "rr2", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const pending = lm.doStream({ headers: { "x-opencode-session-id": "rr2" }, prompt: [user("go")] } as any)
+    other.resetSession("rr2", "claude1")
+    const parts = await readAll((await pending).stream)
+    expect(spawns).toHaveLength(0)
+    expect(JSON.stringify(parts)).toContain("was reset")
+    bridge.disposeAll()
+    other.disposeAll()
+  })
 })
 
 describe("profile removal", () => {

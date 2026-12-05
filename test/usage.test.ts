@@ -275,6 +275,32 @@ describe("createClaudeUsageFetcher", () => {
     expect(calls).toBe(3)
   })
 
+  test("a folder change while a fetch runs: the old fetch is neither joined nor cached", async () => {
+    const releases: Array<() => void> = []
+    const seen: string[] = []
+    let dir = "/tmp/A"
+    const getUsage = createClaudeUsageFetcher({
+      resolveProfile: () => ({ id: "claude1", configDir: dir }),
+      runner: async ({ configDir }) => {
+        seen.push(configDir)
+        await new Promise<void>((r) => releases.push(r))
+        return { stdout: REAL_CLAUDE_USAGE_JSON, stderr: "", code: 0 }
+      },
+    })
+    const a = getUsage("claude1")
+    await new Promise((r) => setTimeout(r, 5))
+    dir = "/tmp/B"
+    const b = getUsage("claude1")
+    await new Promise((r) => setTimeout(r, 5))
+    expect(seen).toEqual(["/tmp/A", "/tmp/B"])
+    releases[0]()
+    await a
+    expect(getUsage.peek("claude1")).toBeUndefined()
+    releases[1]()
+    await b
+    expect(getUsage.peek("claude1")).toBeDefined()
+  })
+
   test("passive reads use a result for 10 minutes by default, and back off 60s after a failure", async () => {
     let clock = 0
     let fail = true
