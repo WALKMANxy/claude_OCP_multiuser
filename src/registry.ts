@@ -632,12 +632,24 @@ function normalizeRegistry(raw: unknown): ClaudeMultiuserRegistry {
 }
 
 /** Updates the defaults for new chats (under the registry lock) and returns the effective ones. */
-export async function updateChatDefaults(registryPath: string, patch: Partial<ClaudeChatDefaults>): Promise<ClaudeChatDefaults> {
+export async function updateChatDefaults(
+  registryPath: string,
+  patch: Partial<ClaudeChatDefaults>,
+  options?: {
+    /** Apply only if "remember my last choice" is on in the file (checked under the lock). */
+    readonly onlyIfRemember?: boolean
+    /** Runs under the lock right after the write (e.g. to record the file's new hash). */
+    readonly afterWrite?: () => void
+  },
+): Promise<ClaudeChatDefaults> {
   const clean = normalizeChatDefaults(patch) ?? {}
   return withRegistryLock(registryPath, async () => {
     const registry = readRegistry(registryPath)
+    const current = resolveChatDefaults(registry)
+    if (options?.onlyIfRemember && !current.remember) return current
     const chatDefaults = { ...(registry.chatDefaults ?? {}), ...clean }
     await writeRegistryAtomicUnlocked(registryPath, { ...registry, chatDefaults })
+    options?.afterWrite?.()
     return resolveChatDefaults({ chatDefaults })
   })
 }

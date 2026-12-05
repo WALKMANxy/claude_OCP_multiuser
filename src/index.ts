@@ -363,10 +363,15 @@ export default Plugin.define({
     } catch {
       // A malformed registry is reported by the profile sync; the shipped defaults apply.
     }
-    const saveChatDefaults = async (patch: Partial<ClaudeChatDefaults>): Promise<ClaudeChatDefaults> => {
-      const next = await updateChatDefaults(effectiveRegistryPath, patch)
-      // Our own write: the registry watcher must not treat it as an external change.
-      lastSyncedRegistryHash = computeRegistryFileHash(effectiveRegistryPath)
+    const saveChatDefaults = async (patch: Partial<ClaudeChatDefaults>, onlyIfRemember = false): Promise<ClaudeChatDefaults> => {
+      const next = await updateChatDefaults(effectiveRegistryPath, patch, {
+        onlyIfRemember,
+        // Our own write, hashed under the lock (no other writer in between): the registry
+        // watcher must not treat it as an external change.
+        afterWrite: () => {
+          lastSyncedRegistryHash = computeRegistryFileHash(effectiveRegistryPath)
+        },
+      })
       applyChatDefaults(next)
       return next
     }
@@ -876,7 +881,8 @@ export default Plugin.define({
           mode: ClaudeApprovalMode
         }
         const state = bridge.setMode(sessionID, profileId, mode)
-        if (chatDefaults.remember && chatDefaults.mode !== mode) await saveChatDefaults({ mode })
+        // "Remember my last choice" is checked under the registry lock, against the file.
+        if (chatDefaults.remember) await saveChatDefaults({ mode }, true)
         return state
       },
 
@@ -892,7 +898,7 @@ export default Plugin.define({
       setCodeMode: async (input) => {
         const { sessionID, profileId, enabled } = input as { sessionID: string; profileId: string; enabled: boolean }
         const state = bridge.setCodeMode(sessionID, profileId, Boolean(enabled))
-        if (chatDefaults.remember && chatDefaults.codeMode !== Boolean(enabled)) await saveChatDefaults({ codeMode: Boolean(enabled) })
+        if (chatDefaults.remember) await saveChatDefaults({ codeMode: Boolean(enabled) }, true)
         return state
       },
 

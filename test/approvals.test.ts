@@ -222,33 +222,53 @@ describe("approval review fixes", () => {
 })
 
 describe("Claude in Chrome on request", () => {
-  test("allowed: the thread keeps Chrome and continues with --chrome after the turn ends", async () => {
+  test("allowed: one-shot, the chat gets --chrome from the next message; one request per turn", async () => {
     const { bridge, procs, spawns, asked } = makeBridge(async () => {})
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br1" }, prompt: [user("run the e2e tests in my real browser")] } as any)).stream)
     await tick()
     expect(spawns[0]).not.toContain("--chrome")
-    const res = await (bridge as any).handleRelayCall("claude1|br1", "use_browser", { reason: "e2e tests" }, new AbortController().signal)
+    const call = () => (bridge as any).handleRelayCall("claude1|br1", "use_browser", { reason: "e2e tests" }, new AbortController().signal)
+    const res = await call()
     expect(res.content[0].text).toMatch(/^Allowed/)
-    expect(asked[0]).toMatchObject({ action: "claude.browser", resources: ["Claude in Chrome"], save: ["Claude in Chrome"] })
-    // Claude ends its turn; the follow-up on the same session loads the browser tools.
+    expect(asked[0]).toMatchObject({ action: "claude.browser", resources: ["Claude in Chrome"] })
+    // Nothing saved for other chats or profiles.
+    expect(asked[0].save).toBeUndefined()
+    expect(bridge.getState("br1", "claude1").chrome).toBe(true)
     procs[0].stdout.write(`${JSON.stringify({ type: "system", subtype: "init", session_id: "cs-br" })}\n`)
-    procs[0].stdout.write(`${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Connecting." })}\n`)
+    procs[0].stdout.write(`${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Send any message to start." })}\n`)
     exit(procs[0])
-    await tick(30)
-    expect(spawns).toHaveLength(2)
+    await reading
+    // No automatic continuation; the user's next message loads the browser tools.
+    expect(spawns).toHaveLength(1)
+    const next = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br1" }, prompt: [user("run the e2e tests in my real browser"), { role: "assistant", content: [{ type: "text", text: "Send any message to start." }], providerOptions: { claude1: { claudeMultiuser: true } } }, user("continue")] } as any)).stream)
+    await tick()
     expect(spawns[1]).toContain("--chrome")
     expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-br")
-    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toContain("Claude in Chrome is now loaded")
-    expect(bridge.getState("br1", "claude1").chrome).toBe(true)
-    // No more request tool once the thread has Chrome.
     expect((bridge as any).relayToolsFor("claude1|br1").map((t: any) => t.name)).not.toContain("use_browser")
     exit(procs[1])
-    await reading
+    await next
     bridge.disposeAll()
   })
 
-  test("declined: no Chrome, no follow-up", async () => {
+  test("asked once per turn; an answer after the turn ended changes nothing", async () => {
+    let allow!: () => void
+    const { bridge, procs } = makeBridge(() => new Promise<void>((r) => (allow = r)))
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br3" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const pending = (bridge as any).handleRelayCall("claude1|br3", "use_browser", { reason: "x" }, new AbortController().signal)
+    await tick()
+    const again = await (bridge as any).handleRelayCall("claude1|br3", "use_browser", { reason: "x" }, new AbortController().signal)
+    expect(again.content[0].text).toMatch(/already asked/)
+    exit(procs[0])
+    await reading
+    allow()
+    expect((await pending).content[0].text).toMatch(/turn ended/)
+    expect(bridge.getState("br3", "claude1").chrome).toBe(false)
+    bridge.disposeAll()
+  })
+  test("declined: no Chrome", async () => {
     const { bridge, procs, spawns } = makeBridge(async () => {
       throw new Error("rejected")
     })

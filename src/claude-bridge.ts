@@ -170,6 +170,11 @@ interface ManagedSession {
   codeMode: boolean
   /** Claude Code loaded its browser tools on its own (the profile's "Enabled by default"). */
   chromeByDefault?: boolean
+  /**
+   * A new chat that hasn't run a turn or had a setting picked yet: it shows (and follows) the
+   * current chat defaults, and stores them only when it is first used.
+   */
+  defaultsPending?: boolean
   lastError: string | null
   activeProc?: ChildProcess
   /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
@@ -208,8 +213,8 @@ interface RelayTurnHandle {
   ): ReadableStream<LanguageModelV3StreamPart>
   /** Another request superseded this turn: cancel pending calls and stop it. */
   abandon(reason: string): void
-  /** A message for a follow-up turn on the same Claude session once this one ends cleanly. */
-  queueFollowUp(message: unknown): void
+  /** False once OpenCode's step limit is reached (toolChoice none). */
+  readonly toolsAllowed: boolean
 }
 
 
@@ -691,6 +696,9 @@ interface StoredSessionSettings {
   chrome?: boolean
   /** OpenCode tools (Code Mode). Missing (threads from before chat defaults existed) means on. */
   codeMode?: boolean
+  /** Approval mode, and whether the user picked it (else OpenCode's plan agent may use Plan). */
+  mode?: ClaudeApprovalMode
+  modeExplicit?: boolean
   /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
   handledCheckpoints?: string[]
 }
@@ -702,6 +710,8 @@ function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   if (!v || typeof v !== "object") return entry
   if (typeof (v as any).chrome === "boolean") entry.chrome = (v as any).chrome
   if (typeof (v as any).codeMode === "boolean") entry.codeMode = (v as any).codeMode
+  if (["auto", "accept-edits", "default", "plan"].includes((v as any).mode)) entry.mode = (v as any).mode
+  if ((v as any).modeExplicit === true) entry.modeExplicit = true
   const handled = (v as any).handledCheckpoints
   if (Array.isArray(handled)) {
     entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
@@ -717,7 +727,7 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     const out: Record<string, StoredSessionSettings> = {}
     for (const [k, v] of Object.entries(parsed)) {
       const entry = normalizeSessionSettings(v)
-      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
+      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.mode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
     }
     return out
   } catch {
@@ -1322,6 +1332,8 @@ export class ClaudeBridgeManager {
   private readonly approvalKeys = new Set<string>()
   /** Settings a new chat starts with (see setChatDefaults). */
   private chatDefaults: { codeMode: boolean; mode: ClaudeApprovalMode } = { codeMode: true, mode: "auto" }
+  /** Turns that already asked for the browser (one request per turn). */
+  private readonly browserAsked = new WeakSet<RelayTurnHandle>()
   /** Relay keys whose turn offers `use_browser` (Claude in Chrome not loaded yet). */
   private readonly browserKeys = new Set<string>()
   /**
@@ -1540,12 +1552,13 @@ export class ClaudeBridgeManager {
       }
       this.sessions.set(key, session)
       this.refreshSessionSettings(session)
-      // A chat this profile has never seen starts from the chat defaults; its choice is stored so
-      // later default changes leave it alone. Older chats keep their stored (or historical) settings.
+      // A chat this profile has never seen follows the chat defaults until it is first used
+      // (lockChatDefaults); then they're stored, so later default changes leave it alone. Older
+      // chats keep their stored (or historical) settings.
       if (!this.sessionSettings.get(profile.id)?.[sessionID] && !this.getStoredClaudeSessionId(profile.id, sessionID)) {
+        session.defaultsPending = true
         session.codeMode = this.chatDefaults.codeMode
         session.mode = this.chatDefaults.mode
-        this.storeCodeMode(profile, sessionID, session.codeMode)
       }
     } else {
       session.profile = profile
@@ -1604,7 +1617,9 @@ export class ClaudeBridgeManager {
     const apply = (current: unknown): StoredSessionSettings | undefined => {
       const entry: StoredSessionSettings = { ...normalizeSessionSettings(current) }
       change(entry)
-      return entry.chrome === undefined && entry.codeMode === undefined && !entry.handledCheckpoints?.length ? undefined : entry
+      return entry.chrome === undefined && entry.codeMode === undefined && entry.mode === undefined && !entry.handledCheckpoints?.length
+        ? undefined
+        : entry
     }
     let next = apply(settings[sessionID])
     updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
@@ -1624,12 +1639,33 @@ export class ClaudeBridgeManager {
    */
   private refreshSessionSettings(session: ManagedSession): void {
     const entry = loadSessionSettings(session.profile.configDir)[session.sessionID]
+    if (!entry && session.defaultsPending) {
+      session.codeMode = this.chatDefaults.codeMode
+      session.mode = this.chatDefaults.mode
+      session.chrome = false
+      return
+    }
+    if (entry) session.defaultsPending = false
     const settings = this.sessionSettings.get(session.profile.id) ?? {}
     this.sessionSettings.set(session.profile.id, settings)
     if (entry) settings[session.sessionID] = entry
     else delete settings[session.sessionID]
     session.chrome = entry?.chrome ?? false
     session.codeMode = entry?.codeMode !== false
+    // Chats from before modes were stored keep their in-memory mode.
+    if (entry?.mode) {
+      session.mode = entry.mode
+      session.modeExplicit = entry.modeExplicit === true
+    }
+  }
+
+  /** Persists the chat's approval mode (so a reload never falls back to a looser one). */
+  private storeMode(profile: ClaudeProfileInfo, sessionID: string, mode: ClaudeApprovalMode, explicit: boolean): void {
+    this.updateSettings(profile, sessionID, (entry) => {
+      entry.mode = mode
+      if (explicit) entry.modeExplicit = true
+      else delete entry.modeExplicit
+    })
   }
 
   /**
@@ -1652,9 +1688,22 @@ export class ClaudeBridgeManager {
     })
   }
 
-  /** What new chats start with (the manage window's defaults). */
+  /** What new chats start with (the manage window's defaults); unused new chats follow it. */
   setChatDefaults(defaults: { readonly codeMode: boolean; readonly mode: ClaudeApprovalMode }): void {
     this.chatDefaults = { codeMode: defaults.codeMode, mode: defaults.mode }
+    for (const session of this.sessions.values()) {
+      if (!session.defaultsPending) continue
+      session.codeMode = defaults.codeMode
+      session.mode = defaults.mode
+    }
+  }
+
+  /** A new chat is used (first turn or a picked setting): store the defaults it started with. */
+  private lockChatDefaults(session: ManagedSession): void {
+    if (!session.defaultsPending) return
+    session.defaultsPending = false
+    this.storeCodeMode(session.profile, session.sessionID, session.codeMode)
+    this.storeMode(session.profile, session.sessionID, session.mode, false)
   }
 
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
@@ -1686,6 +1735,8 @@ export class ClaudeBridgeManager {
     this.updateSettings(profile, sessionID, (entry) => {
       delete entry.chrome
       delete entry.codeMode
+      delete entry.mode
+      delete entry.modeExplicit
       delete entry.handledCheckpoints
     })
   }
@@ -1792,8 +1843,10 @@ export class ClaudeBridgeManager {
   setMode(sessionID: string, profileId: string, mode: ClaudeApprovalMode): ClaudeSessionState {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
+    this.lockChatDefaults(session)
     session.mode = mode
     session.modeExplicit = true
+    this.storeMode(profile, sessionID, mode, true)
     return this.getState(sessionID, profileId)
   }
 
@@ -1808,6 +1861,7 @@ export class ClaudeBridgeManager {
   setCodeMode(sessionID: string, profileId: string, enabled: boolean): ClaudeSessionState {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
+    this.lockChatDefaults(session)
     session.codeMode = Boolean(enabled)
     this.storeCodeMode(profile, sessionID, session.codeMode)
 
@@ -1973,9 +2027,10 @@ export class ClaudeBridgeManager {
   }
   /**
    * Claude asks for the user's real browser (`use_browser`): OpenCode's permission prompt asks
-   * the user (an unanswered prompt counts as "not now" after a while, so unattended runs don't
-   * hang). Once allowed, the thread keeps Claude in Chrome and a follow-up turn on the same
-   * Claude session continues with `--chrome`, after this turn ends.
+   * the user, once per turn. A grant is single-use (nothing is saved for other chats) and only
+   * counts while the asking turn is still the chat's current one; the chat then keeps Claude in
+   * Chrome from the user's next message (Claude Code loads browser tools only at start). An
+   * unanswered prompt counts as "not now" after a while, so unattended runs don't hang.
    */
   private async handleBrowserRequest(key: string, args: unknown, signal: AbortSignal, turn: RelayTurnHandle): Promise<McpCallToolResult> {
     const text = (t: string): McpCallToolResult => ({ content: [{ type: "text", text: t }] })
@@ -1984,8 +2039,12 @@ export class ClaudeBridgeManager {
     const profile = this.profiles.get(profileId)
     const session = profile ? this.sessions.get(this.sessionKey(profileId, sessionID)) : undefined
     if (!profile || !session) return text("This conversation is no longer active.")
-    if (session.chrome || session.chromeByDefault) return text("Claude in Chrome is already loaded in this conversation; use its browser tools.")
-    if (!this.assertPermission) return text("The browser can't be requested here. The user can type /chrome to turn it on.")
+    if (session.chrome || session.chromeByDefault) return text("Claude in Chrome is already on for this conversation.")
+    if (!turn.toolsAllowed) return text("OpenCode's step limit for this turn is reached: finish the answer without it.")
+    if (this.browserAsked.has(turn)) return text("The user was already asked in this turn. Don't ask again; continue without the browser.")
+    if (!this.assertPermission) return text("The browser can't be requested here. The user can send /chrome on.")
+    this.browserAsked.add(turn)
+    const generation = session.generation
     const reason = typeof (args as { reason?: unknown })?.reason === "string" ? String((args as { reason: string }).reason).slice(0, 300) : ""
     const requestId = randomUUID()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -1995,7 +2054,7 @@ export class ClaudeBridgeManager {
         ...(turn.agent ? { agent: turn.agent } : {}),
         action: "claude.browser",
         resources: ["Claude in Chrome"],
-        save: ["Claude in Chrome"],
+        // Nothing to save: "Always" would cover every chat and profile in the project.
         metadata: { claudeTool: BROWSER_TOOL, reason, claudeApprovalId: requestId },
         source: { type: "tool", messageID: `claude-browser-${requestId}`, id: requestId },
       }).then(
@@ -2011,28 +2070,23 @@ export class ClaudeBridgeManager {
       }),
     ])
     if (timer) clearTimeout(timer)
-    if (outcome === "timeout" || outcome === "cancelled") void this.cancelPermission?.(sessionID, requestId).catch(() => {})
     if (outcome !== "allowed") {
       return text(
         outcome === "declined"
-          ? "The user didn't allow their browser this time. Continue without it (for example a headless browser), or ask them."
+          ? "The user didn't allow their browser. Continue without it (for example a headless browser), or ask them."
           : "No answer from the user about their browser. Continue without it, or ask them.",
       )
     }
+    // Only the turn that asked, still current and not reset meanwhile, can turn it on.
+    if (this.relayTurns.get(key) !== turn || turn.ended || session.generation !== generation || this.sessions.get(this.sessionKey(profileId, sessionID)) !== session) {
+      return text("This turn ended before the answer arrived; nothing was changed.")
+    }
     session.chrome = true
     this.storeChrome(profile, sessionID, true)
-    turn.queueFollowUp({
-      role: "user",
-      content: [
-        {
-          type: "text",
-          text: "[Claude in Chrome is now loaded in this conversation. Check which browsers are connected (if none is, tell the user to open Chrome with the Claude extension signed in to this account), then continue the task.]",
-        },
-      ],
-    })
-    return text("Allowed. End your turn now with one short line; the conversation continues automatically with the browser tools loaded.")
+    return text(
+      "Allowed. Claude in Chrome is on for this conversation from the user's next message (browser tools load when a turn starts). Finish this turn by telling the user, in one short line, to send any message (for example \"continue\") to start with their browser; mention that Chrome must be open with the Claude extension signed in to this account.",
+    )
   }
-
   private handleRelayCall(key: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
     const turn = this.relayTurns.get(key)
     if (safeName === BROWSER_TOOL && this.browserKeys.has(key)) {
@@ -2246,6 +2300,8 @@ export class ClaudeBridgeManager {
         const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
+        // A real turn uses the chat: its defaults are stored from now on.
+        if (requestKind === "primary") bridge.lockChatDefaults(session)
         const startGeneration = session.generation
         const promptMessages = options.prompt ?? []
 
@@ -2267,8 +2323,10 @@ export class ClaudeBridgeManager {
           bridge.storeChrome(activeProfile, sessionID, enabled)
           return localStatusReply(
             enabled
-              ? "Claude in Chrome is now on for this session. Make sure the Claude in Chrome extension is installed and connected."
-              : "Claude in Chrome is now off for this session.",
+              ? "Claude in Chrome is now on for this chat. Make sure Chrome is open with the Claude extension signed in to this account."
+              : session.chromeByDefault
+                ? "Claude in Chrome stays on: this profile's own Claude Code settings load it by default (change that with /chrome in a terminal session of this profile)."
+                : "Claude in Chrome is now off for this chat.",
             "chrome_toggle",
           )
         }
@@ -2787,8 +2845,8 @@ export class ClaudeBridgeManager {
                 return closed
               },
 
-              queueFollowUp(message) {
-                if (!closed) steerMessages.push(message)
+              get toolsAllowed() {
+                return toolsAllowed
               },
 
               call(toolName, args, signal) {

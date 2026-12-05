@@ -1892,27 +1892,49 @@ export default Plugin.define({
 
     queueMicrotask(() => {
       void ensureProfilesLoaded()
+      void refreshKnownChatDefaults()
     })
+
+    /** The chat defaults, shown until a chat's own state has loaded (and for unsaved new chats). */
+    const [knownChatDefaults, setKnownChatDefaults] = createSignal<ClaudeChatDefaultsState | undefined>(undefined)
+    function refreshKnownChatDefaults(directory?: string): Promise<void> {
+      return getRpc()
+        .getChatDefaults({}, buildOpts(directory))
+        .then((d: ClaudeChatDefaultsState) => {
+          if (!ctx.signal.aborted) setKnownChatDefaults(d)
+        })
+        .catch(() => {})
+    }
 
     /** Manage window > Settings: what new chats start with (one set for all Claude profiles). */
     function ChatDefaultsSettings(props: { readonly directory?: string }) {
       const [defaults, setDefaults] = createSignal<ClaudeChatDefaultsState | undefined>(undefined)
       const [saving, setSaving] = createSignal(false)
+      const [loadError, setLoadError] = createSignal<string | null>(null)
       const uid = `clm-defaults-${Math.random().toString(36).slice(2, 8)}`
 
-      void getRpc()
-        .getChatDefaults({}, buildOpts(props.directory))
-        .then((d: ClaudeChatDefaultsState) => {
-          if (!ctx.signal.aborted) setDefaults(d)
-        })
-        .catch(() => {})
+      const load = () => {
+        setLoadError(null)
+        void getRpc()
+          .getChatDefaults({}, buildOpts(props.directory))
+          .then((d: ClaudeChatDefaultsState) => {
+            if (!ctx.signal.aborted) setDefaults(d)
+          })
+          .catch((err: unknown) => {
+            if (!ctx.signal.aborted) setLoadError(fmtErr(err))
+          })
+      }
+      load()
 
       const save = async (patch: Partial<ClaudeChatDefaultsState>) => {
         if (saving()) return
         setSaving(true)
         try {
           const next = await getRpc().setChatDefaults(patch, buildOpts(props.directory))
-          if (!ctx.signal.aborted) setDefaults(next)
+          if (!ctx.signal.aborted) {
+            setDefaults(next)
+            setKnownChatDefaults(next)
+          }
         } catch (err) {
           ctx.toast.show({ title: "Couldn't save the settings", description: fmtErr(err), variant: "error" })
         } finally {
@@ -1928,10 +1950,24 @@ export default Plugin.define({
           <Show
             when={defaults()}
             fallback={
-              <div class="clm-loading-row">
-                <ctx.ui.Loader size="small" />
-                <span>Loading settings...</span>
-              </div>
+              <Show
+                when={loadError()}
+                fallback={
+                  <div class="clm-loading-row">
+                    <ctx.ui.Loader size="small" />
+                    <span>Loading settings...</span>
+                  </div>
+                }
+              >
+                {(err) => (
+                  <div class="clm-loading-row">
+                    <span>Couldn't load the settings: {err()}</span>
+                    <ctx.ui.Button size="small" variant="neutral" icon="refresh" onClick={load}>
+                      Retry
+                    </ctx.ui.Button>
+                  </div>
+                )}
+              </Show>
             }
           >
             {(d) => (
@@ -1981,7 +2017,7 @@ export default Plugin.define({
                 </div>
                 <p class="clm-hint">
                   Ask and Accept edits stop at OpenCode's permission prompt, so unattended runs (subagents, automations)
-                  on these profiles wait until someone answers. OpenCode's plan agent always uses Plan.
+                  on these profiles wait until someone answers. OpenCode's plan agent uses Plan unless you picked a mode in that chat.
                 </p>
 
                 <div class="clm-switch-group">
@@ -3020,7 +3056,7 @@ export default Plugin.define({
         })
       })
 
-      const activeMode = (): ClaudeApprovalMode => state()?.mode ?? "auto"
+      const activeMode = (): ClaudeApprovalMode => state()?.mode ?? knownChatDefaults()?.mode ?? "auto"
       const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[1]
 
       const profileMeta = () => {
@@ -3091,6 +3127,7 @@ export default Plugin.define({
             buildOpts(dir),
           )
           updateSessionState(sid, pid, next, gen)
+          if (knownChatDefaults()?.remember) void refreshKnownChatDefaults(dir)
         } catch (err) {
           setActionError(fmtErr(err))
         } finally {
@@ -3099,7 +3136,7 @@ export default Plugin.define({
       }
 
       const chromeEnabled = (): boolean => state()?.chrome ?? false
-      const codeModeEnabled = (): boolean => state()?.codeModeEnabled ?? true
+      const codeModeEnabled = (): boolean => state()?.codeModeEnabled ?? knownChatDefaults()?.codeMode ?? true
       const relayedToolCount = (): number => state()?.relayedToolCount ?? 0
 
       const selectCodeMode = async (enabled: boolean) => {
@@ -3114,6 +3151,8 @@ export default Plugin.define({
         try {
           const next = await getRpc().setCodeMode({ sessionID: sid, profileId: pid, enabled }, buildOpts(dir))
           updateSessionState(sid, pid, next, gen)
+          // With "Remember my last choice" on, this pick is the new default.
+          if (knownChatDefaults()?.remember) void refreshKnownChatDefaults(dir)
         } catch (err) {
           setActionError(fmtErr(err))
         } finally {
@@ -3254,7 +3293,7 @@ export default Plugin.define({
             </p>
             <Show when={chromeEnabled()}>
               <p class="clm-hint clm-chrome-note">
-                <ctx.ui.Icon name="check-small" size="small" /> Claude in Chrome: in use in this chat
+                <ctx.ui.Icon name="check-small" size="small" /> Claude in Chrome: on in this chat
               </p>
             </Show>
           </div>
@@ -3421,7 +3460,7 @@ export default Plugin.define({
         const state = readState()
         const auth = readAuth()
         const login = readLogin()
-        const activeMode: ClaudeApprovalMode = state?.mode ?? "auto"
+        const activeMode: ClaudeApprovalMode = state?.mode ?? knownChatDefaults()?.mode ?? "auto"
         const profileName = resolveProfileName(providerID, state)
         const needsSignIn = auth?.status === "unauthenticated" || auth?.status === "expired"
 

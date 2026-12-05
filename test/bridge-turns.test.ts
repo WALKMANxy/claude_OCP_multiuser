@@ -263,12 +263,18 @@ describe("chat defaults", () => {
     ;(a as any).setStoredClaudeSessionId(profile, "old", "cs-old")
     a.setChatDefaults({ codeMode: false, mode: "accept-edits" })
     expect(a.getState("old", "claude1")).toMatchObject({ codeModeEnabled: true, mode: "auto" })
-    // A new chat starts from the defaults, and its choice is stored.
+    // A new chat shows the defaults, and follows them until it is first used.
     expect(a.getState("new", "claude1")).toMatchObject({ codeModeEnabled: false, mode: "accept-edits" })
-    // Changing the defaults later doesn't touch it (a fresh instance reads the stored choice).
+    a.setChatDefaults({ codeMode: true, mode: "default" })
+    expect(a.getState("new", "claude1")).toMatchObject({ codeModeEnabled: true, mode: "default" })
+    // First use (here a picked setting) stores them; later default changes leave it alone.
+    a.setCodeMode("new", "claude1", false)
+    a.setChatDefaults({ codeMode: true, mode: "auto" })
+    expect(a.getState("new", "claude1")).toMatchObject({ codeModeEnabled: false, mode: "default" })
     const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })
     b.setChatDefaults({ codeMode: true, mode: "auto" })
-    expect(b.getState("new", "claude1").codeModeEnabled).toBe(false)
+    // A fresh instance (plugin reload) reads the stored choice, mode included: no fallback to Auto.
+    expect(b.getState("new", "claude1")).toMatchObject({ codeModeEnabled: false, mode: "default" })
     a.disposeAll()
     b.disposeAll()
   })

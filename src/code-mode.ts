@@ -311,8 +311,8 @@ export const APPROVE_DESCRIPTOR: McpToolDescriptor = {
 /**
  * Claude in Chrome on request: Claude Code loads its browser tools only with `--chrome` (they
  * cost context on every turn), so by default Claude gets this one small tool instead. Calling it
- * asks the user (OpenCode's permission prompt); once allowed, the thread continues with
- * `--chrome` and keeps it.
+ * asks the user (OpenCode's permission prompt); once allowed, the chat passes `--chrome` from the
+ * user's next message on and keeps it.
  */
 export const BROWSER_TOOL = "use_browser"
 
@@ -322,8 +322,8 @@ export const BROWSER_DESCRIPTOR: McpToolDescriptor = {
     "Connect the user's real Chrome browser (Claude in Chrome) to this conversation.",
     "Call it when the user asks for their real browser, or when a task needs one: end-to-end or UI tests in a real browser,",
     "pages that need the user's logins, visual checks. Don't use it for plain web lookups (WebFetch/WebSearch do that).",
-    "The user is asked first. If they allow it, end your turn with one short line; the conversation then continues",
-    "automatically with the browser tools loaded (check which browsers are connected before using them).",
+    "The user is asked first (once per turn). If they allow it, the browser tools load from the user's next message:",
+    "tell them to send any message to start, then check which browsers are connected before using them.",
   ].join(" "),
   inputSchema: {
     type: "object",
