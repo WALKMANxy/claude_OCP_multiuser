@@ -493,10 +493,14 @@ export default Plugin.define({
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
-          bridge.updateToolSnapshot(profileId, input.sessionID, input.tools as any)
-          input.tools = bridge.isCodeModeEnabled(profileId, input.sessionID)
-            ? Object.fromEntries(Object.entries(input.tools).filter(([name]) => isRelayedTool(name)))
-            : {}
+          // In Pure Claude nothing is relayed: skip building the snapshot (the request that
+          // follows turning Code Mode on builds it).
+          if (bridge.isCodeModeEnabled(profileId, input.sessionID)) {
+            bridge.updateToolSnapshot(profileId, input.sessionID, input.tools as any)
+            input.tools = Object.fromEntries(Object.entries(input.tools).filter(([name]) => isRelayedTool(name)))
+          } else {
+            input.tools = {}
+          }
         } else {
           // Another model continues a thread that Claude profiles worked in: turn Claude
           // Code's provider-executed tool parts into text that provider can replay.

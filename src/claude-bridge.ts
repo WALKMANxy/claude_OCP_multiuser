@@ -2776,6 +2776,8 @@ export class ClaudeBridgeManager {
 
             child.stderr?.on("data", (chunk: Buffer | string) => {
               stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8")
+              // Only the tail is ever shown; a chatty long turn must not grow it without bound.
+              if (stderrBuf.length > 64_000) stderrBuf = stderrBuf.slice(-32_000)
             })
 
             if (child.stdout) {
