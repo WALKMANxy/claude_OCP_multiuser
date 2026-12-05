@@ -1332,6 +1332,8 @@ export class ClaudeBridgeManager {
   private readonly onActivity?: (profileId: string, sessionID: string, items: readonly SubagentActivity[]) => void
   /** Live subagent status per relay key, with the translator (process) that reported it. */
   private readonly activity = new Map<string, { owner: object; items: SubagentActivity[] }>()
+  /** The newest Claude process (translator) of each chat: only it may change the chat's status. */
+  private readonly activityOwners = new Map<string, object>()
   private readonly activityEmits = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
   /** Code Mode: the loopback MCP server Claude Code reaches OpenCode's tools through. */
   private readonly relay: McpRelayServer
@@ -2211,8 +2213,13 @@ export class ClaudeBridgeManager {
    * go out at most about once a second, except that "nothing running" goes out at once.
    */
   private setActivity(key: string, owner: object | null, items: SubagentActivity[]): void {
+    if (owner && this.activityOwners.get(key) !== owner) return
     const current = this.activity.get(key)
-    if (owner && current && current.owner !== owner && items.length === 0) return
+    // Nothing shown and nothing pending: no update to send.
+    if (items.length === 0 && !current && !this.activityEmits.get(key)?.timer) {
+      this.activityEmits.delete(key)
+      return
+    }
     if (items.length === 0) this.activity.delete(key)
     else this.activity.set(key, { owner: owner ?? current?.owner ?? {}, items })
     const emit = () => {
@@ -2236,6 +2243,7 @@ export class ClaudeBridgeManager {
 
   /** Forgets a chat's live subagent status (reset, delete, profile removal, reload). */
   private clearActivity(key: string): void {
+    this.activityOwners.delete(key)
     if (this.activity.has(key) || this.activityEmits.get(key)?.timer) this.setActivity(key, null, [])
   }
 
@@ -2754,10 +2762,13 @@ export class ClaudeBridgeManager {
             }
 
             const activityKey = relayKey(activeProfile.id, sessionID)
+            // This process's activity replaces any earlier process's (whose late updates are ignored).
+            if (!ephemeral && bridge.activity.has(activityKey)) bridge.setActivity(activityKey, null, [])
             const translator: ClaudeStreamTranslator = new ClaudeStreamTranslator(safeEnqueue, profileMeta, {
               ...(relayActive ? { suppressTool: (name: string) => name.startsWith(RELAY_TOOL_PREFIX) } : {}),
               ...(ephemeral ? {} : { onActivity: () => bridge.setActivity(activityKey, translator, translator.activity) }),
             })
+            if (!ephemeral) bridge.activityOwners.set(activityKey, translator)
 
             const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
 

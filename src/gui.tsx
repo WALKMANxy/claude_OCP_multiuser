@@ -1209,6 +1209,13 @@ export default Plugin.define({
     /** Running subagents per chat (live status from the server; never stored). */
     const activitySignals = new Map<string, [Accessor<readonly ClaudeSubagentActivity[]>, Setter<readonly ClaudeSubagentActivity[]>]>()
     const activityFetched = new Set<string>()
+    /** Bumped by every push and fetch: an older fetch's answer never replaces a newer state. */
+    const activityGen = new Map<string, number>()
+    const bumpActivityGen = (key: string) => {
+      const next = (activityGen.get(key) ?? 0) + 1
+      activityGen.set(key, next)
+      return next
+    }
     const getActivitySignal = (sessionID: string, profileId: string) => {
       const key = stateKey(sessionID, profileId)
       let entry = activitySignals.get(key)
@@ -1223,10 +1230,11 @@ export default Plugin.define({
       const key = stateKey(sessionID, profileId)
       if (!sessionID || (!force && activityFetched.has(key))) return
       activityFetched.add(key)
+      const gen = bumpActivityGen(key)
       void getRpc()
         .getActivity({ sessionID, profileId }, buildOpts(directory))
         .then((res: { readonly items: readonly ClaudeSubagentActivity[] }) => {
-          if (!ctx.signal.aborted) getActivitySignal(sessionID, profileId)[1](res.items)
+          if (!ctx.signal.aborted && activityGen.get(key) === gen) getActivitySignal(sessionID, profileId)[1](res.items)
         })
         .catch(() => {
           activityFetched.delete(key)
@@ -1958,7 +1966,9 @@ export default Plugin.define({
           (evt) => {
             const data = evt?.data
             if (!data?.sessionID || !data.profileId || !Array.isArray(data.items)) return
-            activityFetched.add(stateKey(data.sessionID, data.profileId))
+            const key = stateKey(data.sessionID, data.profileId)
+            activityFetched.add(key)
+            bumpActivityGen(key)
             getActivitySignal(data.sessionID, data.profileId)[1](data.items)
           },
           { signal: ctx.signal },
@@ -3130,10 +3140,15 @@ export default Plugin.define({
       const [clock, setClock] = createSignal(Date.now())
       createEffect(() => {
         const pid = profileId()
-        if (pid) untrack(() => fetchActivity(sessionID(), pid, directory(), true))
+        const sid = sessionID()
+        const dir = directory()
+        if (pid) untrack(() => fetchActivity(sid, pid, dir, true))
       })
+      // The clock runs while anything runs; list updates don't restart it.
+      const anyRunning = createMemo(() => running().length > 0)
       createEffect(() => {
-        if (running().length === 0) return
+        if (!anyRunning()) return
+        setClock(Date.now())
         const timer = setInterval(() => setClock(Date.now()), 1_000)
         onCleanup(() => clearInterval(timer))
       })

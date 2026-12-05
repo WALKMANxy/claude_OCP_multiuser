@@ -245,6 +245,48 @@ describe("ClaudeStreamTranslator", () => {
     expect(parts.some((p) => p.type.startsWith("reasoning"))).toBe(false)
   })
 
+  test("live status edge cases: nested agents, task_id-only events, early background result, interrupted input", () => {
+    const { translator, feed } = makeTranslator({ now: () => 0 })
+    // Agent A (foreground) starts nested agent B; B's result arrives inside A.
+    feed(
+      { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "A", name: "Agent", input: { subagent_type: "planner" } }] } },
+      { type: "assistant", parent_tool_use_id: "A", message: { content: [{ type: "tool_use", id: "B", name: "Agent", input: { subagent_type: "Explore" } }] } },
+      { type: "assistant", parent_tool_use_id: "B", message: { content: [{ type: "tool_use", id: "g", name: "Grep", input: { pattern: "x" } }] } },
+    )
+    expect(translator.activity.map((a) => a.id).sort()).toEqual(["A", "B"])
+    feed({ type: "user", parent_tool_use_id: "A", message: { content: [{ type: "tool_result", tool_use_id: "B", content: "found" }] } })
+    expect(translator.activity.map((a) => a.id)).toEqual(["A"])
+    // A late message of the finished B doesn't bring it back.
+    feed({ type: "assistant", parent_tool_use_id: "B", message: { content: [{ type: "text", text: "late" }] } })
+    expect(translator.activity.map((a) => a.id)).toEqual(["A"])
+    feed({ type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "A", content: "done" }] } })
+    expect(translator.activity).toEqual([])
+
+    // Background agent whose "launched" result arrives before task_started; task events with only task_id.
+    feed(
+      { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "C", name: "Agent", input: { subagent_type: "general-purpose", run_in_background: true } }] } },
+      { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "C", content: "Async agent launched" }] } },
+    )
+    expect(translator.activity.map((a) => a.id)).toEqual(["C"])
+    feed(
+      { type: "system", subtype: "task_started", tool_use_id: "C", task_id: "t9", subagent_type: "general-purpose", is_backgrounded: true },
+      { type: "system", subtype: "task_notification", task_id: "t9", status: "completed" },
+    )
+    expect(translator.activity).toEqual([])
+    feed({ type: "system", subtype: "task_started", task_id: "solo", description: "npm run dev" })
+    expect(translator.activity.map((a) => a.id)).toEqual(["solo"])
+    feed({ type: "system", subtype: "task_notification", task_id: "solo", status: "completed" })
+    expect(translator.activity).toEqual([])
+
+    // An Agent call interrupted mid-input is not left running after finalize.
+    feed(
+      se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "D", name: "Agent" } }),
+      se({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"subagent_type":"x"' } }),
+    )
+    translator.finalize("interrupted")
+    expect(translator.activity).toEqual([])
+  })
+
   test("a thinking block with no visible text leaves no reasoning part", () => {
     const { parts, feed } = makeTranslator()
     feed(

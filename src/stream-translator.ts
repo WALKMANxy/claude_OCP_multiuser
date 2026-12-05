@@ -145,6 +145,10 @@ export class ClaudeStreamTranslator {
   private progressQueue: string[] = []
   /** Subagents and background tasks running now, by their tool_use id (live status only). */
   private readonly running = new Map<string, SubagentActivity>()
+  /** Recently finished entries (a task_notification may follow a foreground agent's result). */
+  private readonly finished = new Map<string, SubagentActivity>()
+  /** task_id -> tool_use id, for task events that carry only the task id. */
+  private readonly taskIds = new Map<string, string>()
   /** A thinking block started but nothing to show yet (empty thinking is never emitted). */
   private reasoningPending = false
   private lastCall: MainCallUsage | null = null
@@ -287,13 +291,13 @@ export class ClaudeStreamTranslator {
    */
   finalize(reason: "completed" | "interrupted" | "failed"): void {
     this.closeOpenBlocks()
+    for (const pending of this.pendingById.values()) {
+      this.emitToolCall(pending)
+    }
     if (this.running.size > 0) {
       // The process is done: nothing it started is running any more.
       this.running.clear()
       this.activityChanged()
-    }
-    for (const pending of this.pendingById.values()) {
-      this.emitToolCall(pending)
     }
     this.pendingByIndex.clear()
     this.pendingById.clear()
@@ -466,10 +470,12 @@ export class ClaudeStreamTranslator {
       }
     }
     if (AGENT_TOOL_NAMES.has(pending.name)) {
+      let parsed: any
       try {
-        this.registerAgent(pending.id, JSON.parse(input))
+        parsed = JSON.parse(input)
+        this.registerAgent(pending.id, parsed)
       } catch {}
-      this.trackAgentCall(pending.id)
+      this.trackAgentCall(pending.id, Boolean(parsed?.run_in_background))
     }
     this.emit({ type: "tool-input-end", id: pending.id, providerMetadata: this.meta })
     this.emittedCalls.set(pending.id, { name: pending.name, resolved: false })
@@ -520,16 +526,36 @@ export class ClaudeStreamTranslator {
   }
 
   /** A main-thread Agent call: tracked until its result (or, if backgrounded, its notification). */
-  private trackAgentCall(id: string): void {
-    if (this.running.has(id)) return
-    this.running.set(id, { id, kind: "subagent", label: this.labelFor(id), startedAt: this.now(), tools: 0 })
+  private trackAgentCall(id: string, background: boolean): void {
+    if (this.running.has(id) || this.finished.has(id)) return
+    this.running.set(id, {
+      id,
+      kind: "subagent",
+      label: this.labelFor(id),
+      startedAt: this.now(),
+      tools: 0,
+      ...(background ? { background: true } : {}),
+    })
     this.activityChanged()
+  }
+
+  /** The tracking key of a task event: its tool_use id, else its task id. */
+  private taskKey(msg: any): string | null {
+    if (typeof msg.tool_use_id === "string" && msg.tool_use_id) {
+      if (typeof msg.task_id === "string" && msg.task_id) this.taskIds.set(msg.task_id, msg.tool_use_id)
+      return msg.tool_use_id
+    }
+    if (typeof msg.task_id === "string" && msg.task_id) return this.taskIds.get(msg.task_id) ?? msg.task_id
+    return null
   }
 
   private finishActivity(id: string): SubagentActivity | undefined {
     const entry = this.running.get(id)
-    if (!entry) return undefined
+    if (!entry) return this.finished.get(id)
     this.running.delete(id)
+    // Kept briefly: a task_notification can follow a foreground agent's result.
+    this.finished.set(id, entry)
+    if (this.finished.size > 50) this.finished.delete(this.finished.keys().next().value as string)
     this.activityChanged()
     return entry
   }
@@ -540,7 +566,8 @@ export class ClaudeStreamTranslator {
     } catch {}
   }
 
-  private noteAction(parent: string, action: string, countsAsTool: boolean): void {
+  private noteAction(parent: string, action: string, countsAsTool: boolean, notify = true): void {
+    if (this.finished.has(parent)) return
     let entry = this.running.get(parent)
     if (!entry) {
       // Activity of an agent whose start we didn't see (e.g. a resumed process).
@@ -549,7 +576,7 @@ export class ClaudeStreamTranslator {
     }
     if (countsAsTool) entry.tools += 1
     entry.lastAction = truncate(oneLine(action), MAX_ACTIVITY_ACTION)
-    this.activityChanged()
+    if (notify) this.activityChanged()
   }
 
   private handleAssistant(msg: any): void {
@@ -580,8 +607,10 @@ export class ClaudeStreamTranslator {
       return
     }
 
-    // Inside a subagent: live status only (the chat gets start and finish lines).
+    // Inside a subagent: live status only (the chat gets start and finish lines), one update
+    // per message.
     this.agentsWithMessages.add(parent)
+    let changed = false
     for (const block of content) {
       if (!block || typeof block !== "object") continue
       if (block.type === "tool_use" && typeof block.name === "string") {
@@ -589,17 +618,28 @@ export class ClaudeStreamTranslator {
           this.registerAgent(block.id, block.input)
         }
         const summary = summarizeToolInput(block.name, block.input)
-        this.noteAction(parent, `${block.name}${summary ? `: ${summary}` : ""}`, true)
+        this.noteAction(parent, `${block.name}${summary ? `: ${summary}` : ""}`, true, false)
+        changed = true
       } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-        this.noteAction(parent, block.text, false)
+        this.noteAction(parent, block.text, false, false)
+        changed = true
       }
     }
+    if (changed) this.activityChanged()
   }
 
   private handleUser(msg: any): void {
     const content = Array.isArray(msg.message?.content) ? msg.message.content : []
     const parent = typeof msg.parent_tool_use_id === "string" ? msg.parent_tool_use_id : null
-    if (parent) return
+    if (parent) {
+      // A nested foreground subagent ends with its result inside its parent subagent.
+      for (const block of content) {
+        if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue
+        const entry = this.running.get(block.tool_use_id)
+        if (entry && !entry.background) this.finishActivity(block.tool_use_id)
+      }
+      return
+    }
     for (const block of content) {
       if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
         // A foreground Agent call ends with its result; a backgrounded one ends with its
@@ -613,7 +653,7 @@ export class ClaudeStreamTranslator {
   }
 
   private handleSystem(msg: any): void {
-    const toolUseId = typeof msg.tool_use_id === "string" ? msg.tool_use_id : null
+    const toolUseId = this.taskKey(msg)
     switch (msg.subtype) {
       case "task_started": {
         const isAgent = isAgentTask(msg)
@@ -634,7 +674,7 @@ export class ClaudeStreamTranslator {
             startedAt: prev?.startedAt ?? this.now(),
             tools: prev?.tools ?? 0,
             ...(prev?.lastAction ? { lastAction: prev.lastAction } : {}),
-            ...(msg.is_backgrounded ? { background: true } : {}),
+            ...(msg.is_backgrounded || prev?.background ? { background: true } : {}),
           })
           this.activityChanged()
         }
@@ -649,15 +689,19 @@ export class ClaudeStreamTranslator {
       case "task_progress": {
         if (!toolUseId || this.agentsWithMessages.has(toolUseId)) return
         const tool = typeof msg.last_tool_name === "string" ? msg.last_tool_name : ""
-        const entry = this.running.get(toolUseId)
         const reported = typeof msg.usage?.tool_uses === "number" ? msg.usage.tool_uses : undefined
-        if (entry && reported !== undefined && reported > entry.tools) entry.tools = reported
-        if (!tool || this.lastProgressTool.get(toolUseId) === tool) {
-          if (entry && reported !== undefined) this.activityChanged()
-          return
+        const newTool = Boolean(tool) && this.lastProgressTool.get(toolUseId) !== tool
+        if (newTool) {
+          this.lastProgressTool.set(toolUseId, tool)
+          this.noteAction(toolUseId, tool, reported === undefined, false)
         }
-        this.lastProgressTool.set(toolUseId, tool)
-        this.noteAction(toolUseId, tool, reported === undefined)
+        const entry = this.running.get(toolUseId)
+        let raised = false
+        if (entry && reported !== undefined && reported > entry.tools) {
+          entry.tools = reported
+          raised = true
+        }
+        if (newTool || raised) this.activityChanged()
         return
       }
       case "task_notification": {
