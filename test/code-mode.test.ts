@@ -550,4 +550,30 @@ describe("follow-up turn fixes", () => {
     await r3
     bridge.disposeAll()
   })
+  test("a turn that failed while the tools ran shows its error and starts no follow-up", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "f3", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f3" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const c1 = (bridge as any).handleRelayCall("claude1|f3", "subagent", { n: 1 }, new AbortController().signal)
+    const call1 = (await r1).find((p) => p.type === "tool-call")
+    const p2 = marked(call1.toolCallId, [user("round one note")])
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f3" }, prompt: p2 } as any)).stream)
+    await c1
+    const c2 = (bridge as any).handleRelayCall("claude1|f3", "subagent", { n: 2 }, new AbortController().signal)
+    const call2 = (await r2).find((p) => p.type === "tool-call")
+    line(procs[0], { type: "result", subtype: "error_during_execution", is_error: true, result: "boom" })
+    await c2
+    const p3 = [
+      ...p2,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call2.toolCallId, toolName: "subagent", input: {} }], providerOptions: { claude1: { claudeMultiuser: true } } },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call2.toolCallId, toolName: "subagent", output: { type: "text", value: "r2" } }] },
+    ]
+    const parts = await readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f3" }, prompt: p3 } as any)).stream)
+    await tick(20)
+    expect(spawns).toHaveLength(1)
+    expect(parts.find((p) => p.type === "error")?.error.message).toBe("boom")
+    bridge.disposeAll()
+  })
 })

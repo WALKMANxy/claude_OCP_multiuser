@@ -154,8 +154,7 @@ interface RelayTurnHandle {
   readonly detached: boolean
   /** The Claude process has finished (it may have, while OpenCode ran the tools). */
   readonly ended: boolean
-  /** Messages the user sent during earlier tool rounds, not yet given to Claude. */
-  readonly pendingSteers: readonly any[]
+
   /**
    * The next step: hands OpenCode's results to the waiting MCP calls and streams on.
    * `steers` (messages the user sent while the tools ran) are kept for a real follow-up turn on
@@ -1817,7 +1816,7 @@ export class ClaudeBridgeManager {
         const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
-        let promptMessages = options.prompt ?? []
+        const promptMessages = options.prompt ?? []
 
         if (requestKind === "compaction") {
           // Claude Code keeps the full context in its own resumable session and compacts it
@@ -1843,27 +1842,18 @@ export class ClaudeBridgeManager {
           )
         }
 
-        /** Results of relayed tools that arrived after Claude's turn ended (sent with the next turn). */
-        let lateRelayResults: string | undefined
+
         if (!ephemeral) {
           // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
           // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
           const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
           if (relayTurn && relayTurn.dispatched.size > 0) {
             const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
-            const steers = results.size > 0 ? steerMessagesAfterResults(promptMessages, relayTurn.dispatched) : []
-            const allSteers = [...relayTurn.pendingSteers, ...steers]
-            // If Claude already finished while the tools ran, the user's messages (from any tool
-            // round, files included) can't follow the turn: they start a new (resumed) turn below,
-            // which also carries the late results.
-            if (results.size > 0 && !(relayTurn.ended && allSteers.length > 0)) {
+            if (results.size > 0) {
+              const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched)
               return {
                 stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
               }
-            }
-            if (results.size > 0) {
-              lateRelayResults = formatLateRelayResults(promptMessages, results)
-              promptMessages = buildFollowUpPrompt(promptMessages, allSteers)
             }
           }
           // Anything else supersedes a running or waiting turn.
@@ -1935,7 +1925,7 @@ export class ClaudeBridgeManager {
 
         const cliArgs = [
           "-p",
-          lateRelayResults ? `${lateRelayResults}\n\n${promptText}` : promptText,
+          promptText,
           "--output-format",
           "stream-json",
           "--verbose",
@@ -2082,9 +2072,7 @@ export class ClaudeBridgeManager {
             const chainFollowUp = (): boolean => {
               const target = ctrl
               if (steerMessages.length === 0 || !target || ephemeral) return false
-              // By the time it runs this turn has ended, so the request takes the normal, resumed path.
-              const followUpOptions = { ...latestOptions, prompt: buildFollowUpPrompt(latestOptions.prompt, steerMessages) }
-              const run = () => lm.doStream(followUpOptions)
+              const prompt = buildFollowUpPrompt(latestOptions.prompt, steerMessages)
               steerMessages.length = 0
               // Output of this turn not reported yet: added to the follow-up's (single) finish.
               const carriedOutput = Math.max(0, translator.totalOutputTokens - reportedOutput)
@@ -2092,6 +2080,20 @@ export class ClaudeBridgeManager {
               ctrl = undefined
               closed = true
               cleanupProc()
+              pipeFollowUp(target, prompt, carriedOutput)
+              return true
+            }
+
+            /**
+             * Runs the follow-up turn (by now this turn has ended, so the request takes the normal,
+             * resumed path) and streams it into `target`, the current step's stream.
+             */
+            const pipeFollowUp = (
+              target: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+              prompt: LanguageModelV3Prompt,
+              carriedOutput: number,
+            ) => {
+              const run = () => lm.doStream({ ...latestOptions, prompt })
               let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
               let cancelled = false
               activeCancel = () => {
@@ -2127,8 +2129,9 @@ export class ClaudeBridgeManager {
                   } catch {}
                 }
               })()
-              return true
             }
+            /** The turn ended normally (a result or a clean exit), not by an error or a signal. */
+            let cleanEnd = false
 
             const safeEnqueue = (part: LanguageModelV3StreamPart) => {
               if (closed) return
@@ -2318,9 +2321,7 @@ export class ClaudeBridgeManager {
               get ended() {
                 return closed
               },
-              get pendingSteers() {
-                return steerMessages
-              },
+
               call(toolName, args, signal) {
                 if (closed) return Promise.resolve(relayError("The Claude turn has already ended."))
                 if (!toolsAllowed) {
@@ -2379,10 +2380,15 @@ export class ClaudeBridgeManager {
                     toolsAllowed = allowed
                     latestOptions = stepOptions
                     steerMessages.push(...steers)
+                    // Claude finished normally while the tools ran, and the user sent messages
+                    // meanwhile: its remaining output, then one follow-up turn with the late
+                    // results and those messages (a failed or killed turn just shows its end).
+                    const followUpNow = closed && cleanEnd && steerMessages.length > 0 && !ephemeral
                     next.enqueue({ type: "stream-start", warnings: [] })
                     let sawEnd = false
                     while (buffered.length > 0) {
                       const part = buffered.shift()!
+                      if (followUpNow && part.type === "finish") continue
                       if (part.type === "finish" || part.type === "error") sawEnd = true
                       next.enqueue(part)
                     }
@@ -2400,6 +2406,14 @@ export class ClaudeBridgeManager {
                       pending.resolve({ content: [{ type: "text", text: result.text }], isError: result.isError })
                     }
                     if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
+                    if (followUpNow) {
+                      const late = { role: "user", content: [{ type: "text", text: formatLateRelayResults(stepOptions.prompt, results) }] }
+                      const prompt = buildFollowUpPrompt(stepOptions.prompt, [late, ...steerMessages])
+                      steerMessages.length = 0
+                      unregisterRelay()
+                      pipeFollowUp(next, prompt, 0)
+                      return
+                    }
                     if (closed) {
                       // The turn ended while OpenCode was running the tools.
                       if (!sawEnd) {
@@ -2559,6 +2573,7 @@ export class ClaudeBridgeManager {
               }
 
               if (!ephemeral) session.lastError = null
+              cleanEnd = allowFollowUp
               if (allowFollowUp && chainFollowUp()) return
               safeEnqueue({
                 type: "finish",
@@ -2596,6 +2611,7 @@ export class ClaudeBridgeManager {
               }
               translator.finalize(code && code !== 0 ? "failed" : "completed")
               // Only after a clean exit (a signal-killed process reports code null).
+              if (code === 0) cleanEnd = true
               if (code === 0 && chainFollowUp()) return
               if (code && code !== 0) {
                 const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
