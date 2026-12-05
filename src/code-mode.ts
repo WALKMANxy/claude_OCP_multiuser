@@ -238,6 +238,13 @@ export const RELAY_TOOL_TIMEOUT_MS = 6 * 60 * 60 * 1000
 
 const CONFIG_DIR_NAME = "opencode-mcp"
 
+/** Removes every relay MCP config file of a profile (profile removed or moved). */
+export function removeAllRelayMcpConfigs(configDir: string): void {
+  try {
+    rmSync(join(configDir, CONFIG_DIR_NAME), { recursive: true, force: true })
+  } catch {}
+}
+
 function configPath(sessionID: string, configDir: string): string {
   return join(configDir, CONFIG_DIR_NAME, `${sessionID.replace(/[^\w.-]+/g, "_")}.json`)
 }

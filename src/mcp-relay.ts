@@ -83,6 +83,11 @@ export class McpRelayServer {
     this.tokens.delete(sessionID)
   }
 
+  /** Invalidates every token whose key matches (e.g. all threads of a removed profile). */
+  revokeWhere(match: (sessionID: string) => boolean): void {
+    for (const key of [...this.tokens.keys()]) if (match(key)) this.tokens.delete(key)
+  }
+
   private tokenFor(sessionID: string): string {
     let token = this.tokens.get(sessionID)
     if (!token) {

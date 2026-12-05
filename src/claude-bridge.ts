@@ -48,6 +48,7 @@ import {
   steerMessagesAfterResults,
   extractToolResultsFromPrompt,
   relayKey,
+  removeAllRelayMcpConfigs,
   removeRelayMcpConfig,
   writeRelayMcpConfig,
   type RelayToolInfo,
@@ -1423,6 +1424,20 @@ export class ClaudeBridgeManager {
   }
 
   private disposeProfileSessionsAndProcs(profileId: string): void {
+    // Relay state is keyed "<profileId>|<sessionID>": none of it may outlive the profile (a
+    // profile added later under the same id is another account).
+    const relayPrefix = `${profileId}|`
+    for (const key of [...this.relayTurns.keys()]) {
+      if (key.startsWith(relayPrefix)) this.abandonRelayTurn(key, "The Claude profile was removed or changed.")
+    }
+    this.relay.revokeWhere((key) => key.startsWith(relayPrefix))
+    for (const map of [this.toolSnapshots, this.openToolUses]) {
+      for (const key of [...map.keys()]) if (key.startsWith(relayPrefix)) map.delete(key)
+    }
+    for (const key of [...this.approvalKeys]) if (key.startsWith(relayPrefix)) this.approvalKeys.delete(key)
+    const old = this.profiles.get(profileId)
+    if (old) removeAllRelayMcpConfigs(old.configDir)
+
     const prefix = `${profileId}\0`
     for (const [key, session] of [...this.sessions.entries()]) {
       if (!key.startsWith(prefix)) continue

@@ -1,7 +1,7 @@
 import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
@@ -122,6 +122,28 @@ describe("translator", () => {
     t.handle({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "x" }] } })
     expect(parts.filter((p) => String(p.type).startsWith("tool"))).toEqual([])
     expect(t.hasOpenToolCalls).toBe(false)
+  })
+})
+
+describe("profile removal", () => {
+  test("revokes the profile's relay tokens, ends its relayed turns and removes its config files", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "p1", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "p1" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const configPath = spawns[0][spawns[0].indexOf("--mcp-config") + 1]
+    expect(existsSync(configPath)).toBe(true)
+    expect((bridge as any).relay.tokens.has("claude1|p1")).toBe(true)
+    bridge.replaceProfiles([])
+    expect((bridge as any).relay.tokens.has("claude1|p1")).toBe(false)
+    expect((bridge as any).toolSnapshots.has("claude1|p1")).toBe(false)
+    expect(existsSync(configPath)).toBe(false)
+    procs[0].stdout.end()
+    procs[0].stderr.end()
+    procs[0].emit("close", 0)
+    await reading
+    bridge.disposeAll()
   })
 })
 
