@@ -329,6 +329,30 @@ describe("AuthLoginManager", () => {
     expect(events.map((e) => e.status)).toContain("succeeded")
   })
 
+  test("a failed sign-in never shows the pasted code, even if the terminal echoed it", async () => {
+    let activeProc: any
+    const manager = new AuthLoginManager({
+      cwd: tempRoot,
+      env: { PATH: "" },
+      resolvedBinary: { command: "claude", prefixArgs: [], kind: "fallback", resolvedPath: null },
+      checkAuthStatus: async () => ({ status: "unauthenticated", checkedAt: 1, message: null }) as any,
+      spawnFn: (() => (activeProc = makeFakeLoginProc(2002))) as any,
+    })
+    const job = manager.startLogin({ profile: { id: "claude-echo", configDir: join(tempRoot, ".claude-echo"), name: "E" } })
+    activeProc.stdout.write("https://claude.ai/oauth/authorize?code=true&state=s\nPaste code here if prompted > ")
+    await new Promise((r) => setTimeout(r, 10))
+    manager.submitLoginCode("claude-echo", "secret-code-12345")
+    activeProc.stdout.write("secret-code-12345\nOAuth error: invalid code\n")
+    activeProc.stdout.end()
+    activeProc.stderr.end()
+    activeProc.exitCode = 1
+    activeProc.emit("close", 1)
+    const final = await job.completion
+    expect(final.status).toBe("failed")
+    expect(final.message).toContain("invalid code")
+    expect(final.message).not.toContain("secret-code-12345")
+  })
+
   test("transitions cleanly to tty_required with copyable CLI command on Ink raw-mode errors", async () => {
     const profileDir = join(tempRoot, ".claude2")
     const manager = new AuthLoginManager({

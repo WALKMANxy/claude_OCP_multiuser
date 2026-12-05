@@ -8,6 +8,7 @@ import {
   spawnResolvedClaude,
   type ResolvedClaudeBinary,
 } from "./claude-binary.js"
+import { redactSecrets } from "./debug-stream.js"
 import { ensureSecureProfileDir } from "./registry.js"
 
 export const DEFAULT_AUTH_STATUS_TIMEOUT_MS = 10_000
@@ -523,6 +524,8 @@ interface InternalJobState {
   cancelled: boolean
   settled: boolean
   rollingOutput: string
+  /** The pasted code, kept only to mask it if a terminal echoes it into the output. */
+  submittedCode?: string
   codeScanCursor: number
   ptyAttempted: boolean
 }
@@ -803,7 +806,8 @@ export class AuthLoginManager {
         return
       }
 
-      const lastLines = job.rollingOutput
+      const echoed = job.submittedCode
+      const lastLines = redactSecrets(echoed ? job.rollingOutput.split(echoed).join("<code>") : job.rollingOutput)
         .trim()
         .split("\n")
         .filter((line) => line.trim().length > 0)
@@ -953,6 +957,7 @@ export class AuthLoginManager {
     job.needsCode = false
     job.status = "verifying"
     job.message = "Submitting authorization code..."
+    job.submittedCode = trimmed
     job.proc.stdin.write(`${trimmed}\n`)
     this.emit(job)
   }

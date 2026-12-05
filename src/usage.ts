@@ -1,3 +1,4 @@
+import { redactSecrets } from "./debug-stream.js"
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import {
@@ -346,7 +347,7 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
         })
 
         if (code !== 0) {
-          const msg = stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`
+          const msg = redactSecrets(stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`)
           return makeErrorSummary(profileId, now(), msg)
         }
 

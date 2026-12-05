@@ -34,7 +34,7 @@ import type {
   ClaudeSessionState,
 } from "./rpc.js"
 import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
-import { openStreamDebugLog } from "./debug-stream.js"
+import { openStreamDebugLog, redactSecrets } from "./debug-stream.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import {
   APPROVE_DESCRIPTOR,
@@ -2772,7 +2772,7 @@ export class ClaudeBridgeManager {
                     bridge.killProc(child)
                     return
                   }
-                  const errText = String(msg.result || stderrBuf || `${activeProfile.name} session failed`)
+                  const errText = redactSecrets(String(msg.result || stderrBuf || `${activeProfile.name} session failed`))
                   if (!ephemeral) session.lastError = errText
                   safeEnqueue({ type: "error", error: new Error(errText) })
                   safeClose()
@@ -2852,7 +2852,7 @@ export class ClaudeBridgeManager {
               if (code === 0) cleanEnd = true
               if (code === 0 && chainFollowUp()) return
               if (code && code !== 0) {
-                const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
+                const errMsg = `${activeProfile.id} exited with code ${code}: ${redactSecrets(stderrBuf.trim())}`
                 if (!ephemeral) session.lastError = errMsg
                 safeEnqueue({ type: "error", error: new Error(errMsg) })
               } else {
