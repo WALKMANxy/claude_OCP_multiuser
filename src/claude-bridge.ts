@@ -13,7 +13,7 @@ import type { ChildProcess } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
-import { basename, extname, join, resolve } from "node:path"
+import { basename, dirname, extname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import {
   deleteEnvCaseInsensitive,
@@ -35,6 +35,7 @@ import type {
 } from "./rpc.js"
 import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
 import { openStreamDebugLog, redactSecrets } from "./debug-stream.js"
+import { createPrivateDir, writePrivateFile } from "./private-fs.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import {
   APPROVE_DESCRIPTOR,
@@ -637,7 +638,7 @@ function saveSessionMap(configDir: string, map: Record<string, string>): void {
   const filePath = join(configDir, SESSION_STORE_FILENAME)
   try {
     mkdirSync(configDir, { recursive: true })
-    writeFileSync(filePath, JSON.stringify(map, null, 2), "utf8")
+    writePrivateFile(filePath, JSON.stringify(map, null, 2))
   } catch {
     // Non-fatal; in-memory map still works for this process
   }
@@ -682,7 +683,7 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
 function saveSessionSettings(configDir: string, map: Record<string, StoredSessionSettings>): void {
   try {
     mkdirSync(configDir, { recursive: true })
-    writeFileSync(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(map, null, 2), "utf8")
+    writePrivateFile(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(map, null, 2))
   } catch {
     // Non-fatal; the in-memory value still applies for this process
   }
@@ -810,7 +811,8 @@ export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAt
     const safeName = rawName.replace(/[^\w.-]+/g, "_").slice(-80) || `attachment${ext}`
     const name = extname(safeName) || !ext ? safeName : `${safeName}${ext}`
     const filePath = join(dir, `${hash}-${name}`)
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    createPrivateDir(dirname(dir))
+    createPrivateDir(dir)
     if (lstatSync(dir).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
     try {
       // "wx": never follow or overwrite whatever is already there (same name = same content).

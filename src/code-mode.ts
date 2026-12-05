@@ -1,3 +1,4 @@
+import { createPrivateDir, writePrivateFile } from "./private-fs.js"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
@@ -257,13 +258,13 @@ function configPath(sessionID: string, configDir: string): string {
  */
 export function writeRelayMcpConfig(sessionID: string, configDir: string, url: string, authorization: string): string {
   const path = configPath(sessionID, configDir)
-  mkdirSync(join(configDir, CONFIG_DIR_NAME), { recursive: true, mode: 0o700 })
+  createPrivateDir(join(configDir, CONFIG_DIR_NAME))
   const config = {
     mcpServers: {
       [RELAY_SERVER_NAME]: { type: "http", url, headers: { Authorization: authorization }, timeout: RELAY_TOOL_TIMEOUT_MS },
     },
   }
-  writeFileSync(path, JSON.stringify(config, null, 2), { encoding: "utf8", mode: 0o600 })
+  writePrivateFile(path, JSON.stringify(config, null, 2))
   return path
 }
 
