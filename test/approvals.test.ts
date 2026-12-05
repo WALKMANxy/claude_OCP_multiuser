@@ -66,10 +66,17 @@ function makeBridge(assertPermission?: (input: any) => Promise<void>) {
       const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
       procs.push(proc)
       spawns.push(args)
+      // Claude Code starts a Bash call, which is what the approval requests below are about.
+      queueMicrotask(() => proc.stdout.write(`${JSON.stringify(bashToolUse)}\n`))
       return proc
     }) as any,
   })
   return { bridge, procs, spawns, asked }
+}
+const bashToolUse = {
+  type: "stream_event",
+  parent_tool_use_id: null,
+  event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_bash", name: "Bash", input: {} } },
 }
 
 describe("approval mapping", () => {
@@ -247,6 +254,31 @@ describe("approval review fixes (saves, guard, agent)", () => {
     const own: any[] = [{ action: "*", resource: "*", effect: "allow" }, { action: "claude.*", resource: "*", effect: "allow" }]
     expect(insertDefaultAsk(own, "claude.*")).toBe(false)
   })
+
+  test("the model calling the approval tool itself gets no prompt", async () => {
+    const { bridge, procs, asked } = makeBridge(async () => {})
+    bridge.setMode("m1", "claude1", "default")
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "m1" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const call = (args: unknown) => (bridge as any).handleRelayCall("claude1|m1", "approve", args, new AbortController().signal)
+    // No Write call is open, and the open Bash call has another id.
+    const fake = await Promise.all([
+      call({ tool_name: "Write", input: { file_path: "/x" } }),
+      call({ tool_name: "Bash", tool_use_id: "toolu_other", input: { command: "ls" } }),
+    ])
+    for (const r of fake) expect(JSON.parse(r.content[0].text).behavior).toBe("deny")
+    expect(asked).toHaveLength(0)
+    // The real one is asked; once its result arrives it can't be asked about again.
+    expect(JSON.parse((await call({ tool_name: "Bash", tool_use_id: "toolu_bash", input: { command: "ls" } })).content[0].text).behavior).toBe("allow")
+    procs[0].stdout.write(`${JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_bash", content: "ok" }] } })}\n`)
+    await tick()
+    expect(JSON.parse((await call({ tool_name: "Bash", tool_use_id: "toolu_bash", input: { command: "rm -rf /" } })).content[0].text).behavior).toBe("deny")
+    expect(asked).toHaveLength(1)
+    exit(procs[0])
+    await reading
+    bridge.disposeAll()
+  }, 15_000)
 
   test("approvals are evaluated under the turn's agent", async () => {
     const { bridge, procs, asked } = makeBridge(async () => {})

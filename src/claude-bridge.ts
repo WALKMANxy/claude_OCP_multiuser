@@ -323,6 +323,9 @@ export function buildClaudeSpawnEnv(
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
 export const RESULT_GRACE_MS = 15_000
 
+/** How long an approval request waits for its tool call to show up in Claude Code's stream. */
+export const TOOL_USE_MATCH_WAIT_MS = 3_000
+
 /**
  * Turn usage for OpenCode. Input is the last main-thread API call's input (the real context
  * size); `result.usage` from Claude Code sums every call of the turn, which inflates the
@@ -1276,6 +1279,13 @@ export class ClaudeBridgeManager {
   private readonly relayTurns = new Map<string, RelayTurnHandle>()
   /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
   private readonly approvalKeys = new Set<string>()
+  /**
+   * Claude Code's own tool calls still waiting for a result, per relay key (id -> tool name), so
+   * an approval request is only answered for a tool call Claude Code really made, never for one
+   * the model invents by calling the approval tool itself.
+   */
+  private readonly openToolUses = new Map<string, Map<string, string>>()
+  private readonly toolUseWaiters = new Map<string, Set<() => void>>()
   private readonly assertPermission?: ClaudeBridgeManagerOptions["assertPermission"]
   private readonly cancelPermission?: ClaudeBridgeManagerOptions["cancelPermission"]
   private readonly activeProcs = new Set<ChildProcess>()
@@ -1709,6 +1719,11 @@ export class ClaudeBridgeManager {
       content: [{ type: "text", text: permissionAnswer(allowed, a.input, message) }],
     })
     if (!this.assertPermission) return answer(false, "OpenCode's permission prompt is not available.")
+    const toolUseId = typeof (a as { tool_use_id?: unknown }).tool_use_id === "string" ? (a as { tool_use_id: string }).tool_use_id : undefined
+    if (!(await this.awaitOpenToolUse(key, toolName, toolUseId, signal))) {
+      // The model called the approval tool itself: never show a prompt it made up.
+      return answer(false, "Not an approval request for one of Claude Code's tool calls.")
+    }
     const profileId = key.slice(0, key.indexOf("|"))
     const sessionID = key.slice(key.indexOf("|") + 1)
     const approvalId = randomUUID()
@@ -1748,6 +1763,59 @@ export class ClaudeBridgeManager {
       return answer(false, "The user rejected this action and stopped the turn.")
     }
     return answer(true)
+  }
+
+  /** Tracks Claude Code's own tool calls from its stream (see {@link openToolUses}). */
+  private noteToolUses(key: string, msg: any): void {
+    let open = this.openToolUses.get(key)
+    const add = (id: unknown, name: unknown) => {
+      if (typeof id !== "string" || typeof name !== "string" || name === APPROVE_TOOL_FULL_NAME) return
+      if (!open) this.openToolUses.set(key, (open = new Map()))
+      open.set(id, name)
+    }
+    if (msg?.type === "stream_event" && msg.event?.type === "content_block_start" && msg.event.content_block?.type === "tool_use") {
+      add(msg.event.content_block.id, msg.event.content_block.name)
+    } else if (msg?.type === "assistant" && Array.isArray(msg.message?.content)) {
+      for (const b of msg.message.content) if (b?.type === "tool_use") add(b.id, b.name)
+    } else if (msg?.type === "user" && Array.isArray(msg.message?.content)) {
+      for (const b of msg.message.content) if (b?.type === "tool_result" && typeof b.tool_use_id === "string") open?.delete(b.tool_use_id)
+      return
+    } else {
+      return
+    }
+    for (const wake of this.toolUseWaiters.get(key) ?? []) wake()
+  }
+
+  /**
+   * Whether an approval request names a tool call Claude Code made and hasn't finished. The
+   * stream and the relay are separate pipes, so wait briefly for the stream to catch up.
+   */
+  private async awaitOpenToolUse(key: string, toolName: string, toolUseId: string | undefined, signal: AbortSignal): Promise<boolean> {
+    const matches = () => {
+      const open = this.openToolUses.get(key)
+      if (!open) return false
+      if (toolUseId !== undefined) return open.get(toolUseId) === toolName
+      return [...open.values()].includes(toolName)
+    }
+    if (matches()) return true
+    let waiters = this.toolUseWaiters.get(key)
+    if (!waiters) this.toolUseWaiters.set(key, (waiters = new Set()))
+    const set = waiters
+    return new Promise<boolean>((resolve) => {
+      const done = (ok: boolean) => {
+        clearTimeout(timer)
+        set.delete(check)
+        signal.removeEventListener("abort", onAbort)
+        resolve(ok)
+      }
+      const check = () => {
+        if (matches()) done(true)
+      }
+      const onAbort = () => done(false)
+      const timer = setTimeout(() => done(matches()), TOOL_USE_MATCH_WAIT_MS)
+      set.add(check)
+      signal.addEventListener("abort", onAbort, { once: true })
+    })
   }
 
   private handleRelayCall(key: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
@@ -1872,6 +1940,7 @@ export class ClaudeBridgeManager {
       this.relay.revokeSession(relayKey(profile.id, sessionID))
       this.toolSnapshots.delete(relayKey(profile.id, sessionID))
       this.approvalKeys.delete(relayKey(profile.id, sessionID))
+      this.openToolUses.delete(relayKey(profile.id, sessionID))
     }
   }
 
@@ -2124,6 +2193,7 @@ export class ClaudeBridgeManager {
             let child: ChildProcess
             try {
               child = bridge.spawnClaude(cliArgs, env, promptText)
+              if (!ephemeral) bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
             } catch (err) {
               const errObj = err instanceof Error ? err : new Error(String(err))
               session.lastError = errObj.message
@@ -2659,6 +2729,7 @@ export class ClaudeBridgeManager {
                     resultGraceTimer = undefined
                     pendingResult = null
                   }
+                  if (approvalsNeeded && !ephemeral) bridge.noteToolUses(relayKey(activeProfile.id, sessionID), msg)
                   translator.handle(msg)
                   // A relayed call may have been waiting for Claude's own tools to finish.
                   if (relayPending.size > 0 && !flushTimer) scheduleFlush()
