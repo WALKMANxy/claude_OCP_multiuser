@@ -52,6 +52,7 @@ import {
   type ClaudeUsageSummary,
   type ClaudeLiveQuota,
   type ClaudeChatDefaultsState,
+  type ClaudeSubagentActivity,
 } from "./rpc.js"
 
 const ERROR_BACKOFF_MS = 10_000
@@ -104,6 +105,15 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "default", label: "Ask", detail: "Prompts before file edits and shell commands." },
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
+
+/** `45s`, `4m 12s`, `1h 3m`. */
+function formatElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
 
 function fmtErr(e: unknown): string {
   if (e instanceof Error) return e.message
@@ -662,6 +672,50 @@ const css = `
   cursor: default;
 }
 
+.clm-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clm-activity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.clm-activity-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.clm-activity-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clm-activity-stats {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--v2-text-text-muted, #9a9a9a);
+  font-size: 11.5px;
+}
+
+.clm-activity-action {
+  padding-left: 22px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--v2-text-text-muted, #9a9a9a);
+}
+
 .clm-hint {
   margin: 0;
   font-size: 11.5px;
@@ -967,6 +1021,13 @@ interface ClaudeMultiuserRpcEvents {
     options?: { readonly signal?: AbortSignal },
   ): () => void
   on(
+    name: "activityChanged",
+    handler: (event: {
+      readonly data: { readonly profileId: string; readonly sessionID: string; readonly items: readonly ClaudeSubagentActivity[] }
+    }) => void | Promise<void>,
+    options?: { readonly signal?: AbortSignal },
+  ): () => void
+  on(
     name: "usageChanged",
     handler: (event: { readonly data: { readonly profileId: string; readonly live?: ClaudeLiveQuota } }) => void | Promise<void>,
     options?: { readonly signal?: AbortSignal },
@@ -974,6 +1035,10 @@ interface ClaudeMultiuserRpcEvents {
 }
 
 interface ClaudeMultiuserRpcClient {
+  getActivity(
+    input: { readonly sessionID: string; readonly profileId: string },
+    options?: RpcCallOptions,
+  ): Promise<{ readonly items: readonly ClaudeSubagentActivity[] }>
   getChatDefaults(input: Record<string, never>, options?: RpcCallOptions): Promise<ClaudeChatDefaultsState>
   setChatDefaults(input: Partial<ClaudeChatDefaultsState>, options?: RpcCallOptions): Promise<ClaudeChatDefaultsState>
   listProfiles(
@@ -1139,6 +1204,33 @@ export default Plugin.define({
         liveQuotaSignals.set(profileId, entry)
       }
       return entry
+    }
+
+    /** Running subagents per chat (live status from the server; never stored). */
+    const activitySignals = new Map<string, [Accessor<readonly ClaudeSubagentActivity[]>, Setter<readonly ClaudeSubagentActivity[]>]>()
+    const activityFetched = new Set<string>()
+    const getActivitySignal = (sessionID: string, profileId: string) => {
+      const key = stateKey(sessionID, profileId)
+      let entry = activitySignals.get(key)
+      if (!entry) {
+        entry = createSignal<readonly ClaudeSubagentActivity[]>([])
+        activitySignals.set(key, entry)
+      }
+      return entry
+    }
+    /** Once per chat (and on demand): the current list, for a GUI opened mid-run. */
+    const fetchActivity = (sessionID: string, profileId: string, directory?: string, force = false) => {
+      const key = stateKey(sessionID, profileId)
+      if (!sessionID || (!force && activityFetched.has(key))) return
+      activityFetched.add(key)
+      void getRpc()
+        .getActivity({ sessionID, profileId }, buildOpts(directory))
+        .then((res: { readonly items: readonly ClaudeSubagentActivity[] }) => {
+          if (!ctx.signal.aborted) getActivitySignal(sessionID, profileId)[1](res.items)
+        })
+        .catch(() => {
+          activityFetched.delete(key)
+        })
     }
 
     const getUsageSignal = (profileId: string) => {
@@ -1858,6 +1950,16 @@ export default Plugin.define({
             ) {
               void loadUsage(data.profileId, currentSessionTarget()?.directory, true)
             }
+          },
+          { signal: ctx.signal },
+        ),
+        rpcEvents.on(
+          "activityChanged",
+          (evt) => {
+            const data = evt?.data
+            if (!data?.sessionID || !data.profileId || !Array.isArray(data.items)) return
+            activityFetched.add(stateKey(data.sessionID, data.profileId))
+            getActivitySignal(data.sessionID, data.profileId)[1](data.items)
           },
           { signal: ctx.signal },
         ),
@@ -3019,6 +3121,22 @@ export default Plugin.define({
 
       const sessionID = () => input.session.id
       const directory = () => input.session.directory
+
+      // Running subagents (live, in place) with an elapsed time that ticks only while any run.
+      const running = (): readonly ClaudeSubagentActivity[] => {
+        const pid = profileId()
+        return pid ? getActivitySignal(sessionID(), pid)[0]() : []
+      }
+      const [clock, setClock] = createSignal(Date.now())
+      createEffect(() => {
+        const pid = profileId()
+        if (pid) untrack(() => fetchActivity(sessionID(), pid, directory(), true))
+      })
+      createEffect(() => {
+        if (running().length === 0) return
+        const timer = setInterval(() => setClock(Date.now()), 1_000)
+        onCleanup(() => clearInterval(timer))
+      })
       const state = () => {
         const pid = profileId()
         return pid ? getSessionSignal(sessionID(), pid)[0]() : undefined
@@ -3298,6 +3416,39 @@ export default Plugin.define({
             </Show>
           </div>
 
+          <Show when={running().length > 0}>
+            <div class="clm-sec">
+              <div class="clm-sec-head">
+                <span class="clm-sec-title">Running now</span>
+              </div>
+              <div class="clm-activity-list">
+                <For each={running()}>
+                  {(item) => (
+                    <div class="clm-activity-row">
+                      <div class="clm-activity-top">
+                        <ctx.ui.Loader size="small" />
+                        <span class="clm-activity-label" title={item.description ?? item.label}>
+                          {item.kind === "task" ? item.description ?? "Background task" : item.label}
+                        </span>
+                        <span class="clm-activity-stats">
+                          {formatElapsed(clock() - item.startedAt)}
+                          {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}
+                        </span>
+                      </div>
+                      <Show when={item.lastAction}>
+                        {(action) => (
+                          <span class="clm-activity-action clm-mono" title={action()}>
+                            {action()}
+                          </span>
+                        )}
+                      </Show>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </div>
+          </Show>
+
           <div class="clm-sec">
             <div class="clm-sec-head">
               <span class="clm-sec-title">Quota &amp; resets</span>
@@ -3464,7 +3615,11 @@ export default Plugin.define({
         const profileName = resolveProfileName(providerID, state)
         const needsSignIn = auth?.status === "unauthenticated" || auth?.status === "expired"
 
-        const label = MODE_LABELS[activeMode]
+        // Running subagents: "3 agents · Auto" (live status; the chat only has start/finish lines).
+        const [readActivity] = untrack(() => getActivitySignal(sessionID, providerID))
+        untrack(() => fetchActivity(sessionID, providerID, directory))
+        const running = readActivity().length
+        const label = running > 0 ? `${running} ${running === 1 ? "agent" : "agents"} · ${MODE_LABELS[activeMode]}` : MODE_LABELS[activeMode]
         let tone: ComposerPillTone | undefined
         let status = "Standby"
         if (state?.busy) {

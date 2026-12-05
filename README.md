@@ -152,7 +152,7 @@ How it works: a loopback-only MCP server in the plugin (a token per profile and 
 ### Tool Calls, Subagents and Model Switching
 
 - **Tool cards**: Claude Code's own tool calls (`Bash`, `Read`, `Edit`, `Agent`, MCP tools, ...) appear in OpenCode as completed tool cards with their input and result. They are marked provider-executed, so OpenCode never runs them itself.
-- **Subagent progress**: while a Claude Code subagent or background task runs, short progress lines appear in the reasoning area (`▸ Subagent general-purpose started…`, `[general-purpose] Bash: npm test`, `✓ Subagent … completed`). Claude Code's own subagents run inside the CLI, so they don't appear in OpenCode's subagent list; in Code Mode, `mcp__oc__subagent` runs real OpenCode subagents instead.
+- **Subagent progress**: when a Claude Code subagent or background task starts and finishes, one short line each appears in the reasoning area (`▸ Subagent general-purpose started in background: …`, `✓ Subagent general-purpose completed in 4m 12s · 37 tools: …`). What it is doing meanwhile shows live, without being saved in the chat: the pill counts running agents (`3 agents · Auto`) and the popover's **Running now** list shows each one's elapsed time, tool count and latest action. Claude Code's own subagents run inside the CLI, so they don't appear in OpenCode's subagent list; with OpenCode tools on, `mcp__oc__subagent` runs real OpenCode subagents instead.
 - **Switching models mid-thread**: when another model continues a thread that a Claude profile worked in, Claude's tool calls and results are rewritten as plain text for that model. Switching back to a Claude profile starts a new Claude session with a plain-text handoff of the history.
 
 ### Troubleshooting
