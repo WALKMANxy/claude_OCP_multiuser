@@ -562,11 +562,17 @@ function quoteCmdExeToken(value: string): string {
   return value
 }
 
+/**
+ * cmd.exe can't safely carry these at all: `"` ends quoting (so `&|<>` after it run as
+ * commands), `%VAR%` and `!VAR!` expand to environment values even inside quotes, and newlines
+ * end the command. Arguments through a `.cmd` wrapper are only flags, paths and IDs (the prompt
+ * goes over stdin), so refuse instead of escaping.
+ */
 function assertNoCmdNewlines(values: readonly string[]): void {
   for (const val of values) {
-    if (/[\r\n\0]/.test(val)) {
+    if (/[\r\n\0"%!]/.test(val)) {
       throw new Error(
-        "Arguments containing newline or null characters cannot be passed to a Windows .cmd wrapper",
+        'Arguments containing ", %, !, newline or null characters cannot be passed safely to a Windows .cmd wrapper',
       )
     }
   }

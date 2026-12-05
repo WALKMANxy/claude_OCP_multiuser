@@ -1539,17 +1539,32 @@ export class ClaudeBridgeManager {
     saveSessionSettings(profile.configDir, settings)
   }
 
+  /**
+   * Spawns `claude` with `args`. The prompt goes over stdin (`stdinText`), never on the command
+   * line: argv is visible to other processes and, through a `.cmd` wrapper, parsed by cmd.exe.
+   */
   private spawnClaude(
     args: readonly string[],
     env: NodeJS.ProcessEnv,
+    stdinText?: string,
   ): ChildProcess {
+    const stdio: ["pipe" | "ignore", "pipe", "pipe"] = [stdinText === undefined ? "ignore" : "pipe", "pipe", "pipe"]
+    const feed = (child: ChildProcess): ChildProcess => {
+      if (stdinText !== undefined && child.stdin) {
+        child.stdin.on("error", () => {})
+        child.stdin.end(stdinText, "utf8")
+      }
+      return child
+    }
     if (this.spawnFn && !this.effectiveClaudePath && !this.resolveBinaryFn) {
-      return this.spawnFn("claude", [...args], {
-        cwd: this.cwd,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      })
+      return feed(
+        this.spawnFn("claude", [...args], {
+          cwd: this.cwd,
+          env,
+          stdio,
+          windowsHide: true,
+        }),
+      )
     }
 
     const resolveFn = this.resolveBinaryFn ?? resolveClaudeBinary
@@ -1560,16 +1575,18 @@ export class ClaudeBridgeManager {
       homeDir: this.homeDir,
     })
 
-    return spawnResolvedClaude(
-      resolved,
-      args,
-      {
-        cwd: this.cwd,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-      this.spawnFn,
+    return feed(
+      spawnResolvedClaude(
+        resolved,
+        args,
+        {
+          cwd: this.cwd,
+          env,
+          stdio,
+          windowsHide: true,
+        },
+        this.spawnFn,
+      ),
     )
   }
 
@@ -2029,9 +2046,9 @@ export class ClaudeBridgeManager {
               }),
         })
 
+        // The prompt goes over stdin (see spawnClaude), never on the command line.
         const cliArgs = [
           "-p",
-          promptText,
           "--output-format",
           "stream-json",
           "--verbose",
@@ -2084,7 +2101,7 @@ export class ClaudeBridgeManager {
           start(controller) {
             let child: ChildProcess
             try {
-              child = bridge.spawnClaude(cliArgs, env)
+              child = bridge.spawnClaude(cliArgs, env, promptText)
             } catch (err) {
               const errObj = err instanceof Error ? err : new Error(String(err))
               session.lastError = errObj.message

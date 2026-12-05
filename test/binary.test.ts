@@ -338,6 +338,12 @@ describe("resolveClaudeBinary (win32)", () => {
     expect(() =>
       spawnResolvedClaude(resolved, ["-p", "line1\rline2"], {}, (() => new EventEmitter()) as any),
     ).toThrow()
+    // cmd.exe would end quoting at `"` and expand %VAR% / !VAR!: refuse rather than escape.
+    for (const bad of ['foo" & calc & "', "%GITHUB_TOKEN%", "!PATH!"]) {
+      expect(() =>
+        spawnResolvedClaude(resolved, ["--resume", bad], {}, (() => new EventEmitter()) as any),
+      ).toThrow()
+    }
   })
 })
 

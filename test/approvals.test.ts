@@ -1,3 +1,4 @@
+import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
@@ -62,7 +63,7 @@ function makeBridge(assertPermission?: (input: any) => Promise<void>) {
         }
       : undefined,
     spawnFn: ((_cmd: string, args: string[]) => {
-      const proc = makeFakeProc()
+      const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
       procs.push(proc)
       spawns.push(args)
       return proc

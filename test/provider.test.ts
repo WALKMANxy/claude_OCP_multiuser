@@ -1,3 +1,4 @@
+import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -142,7 +143,7 @@ describe("ClaudeBridgeManager", () => {
       homeDir: tempRoot,
       cwd: tempRoot,
       spawnFn: ((cmd: string, args: string[], opts: any) => {
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         spawns.push({ cmd, args, opts, proc })
         queueMicrotask(() => {
           proc.stdout.write(
@@ -221,7 +222,7 @@ describe("ClaudeBridgeManager", () => {
     const s1 = spawns[0]!
     expect(s1.cmd).toBe("claude")
     expect(s1.opts.windowsHide).toBe(true)
-    expect(s1.opts.stdio).toEqual(["ignore", "pipe", "pipe"])
+    expect(s1.opts.stdio).toEqual(["pipe", "pipe", "pipe"])
     expect(s1.opts.env.CLAUDE_CONFIG_DIR).toBe(join(tempRoot, ".claude1"))
     expect(s1.opts.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("400000")
     expect(s1.opts.env.DISABLE_TELEMETRY).toBe("1")
@@ -266,7 +267,7 @@ describe("ClaudeBridgeManager", () => {
     const makeSpawn = () =>
       ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         queueMicrotask(() => {
           proc.stdout.write(
             `${JSON.stringify({
@@ -355,7 +356,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         capturedFlags.push(args[args.indexOf("--permission-mode") + 1]!)
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         queueMicrotask(() => {
           proc.stdout.end(`${JSON.stringify({ type: "result", is_error: false, result: "ok" })}\n`)
           proc.stderr.end()
@@ -386,7 +387,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         queueMicrotask(() => {
           proc.stdout.end(`${JSON.stringify({ type: "result", is_error: false, result: "ok" })}
 `)
@@ -492,7 +493,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         queueMicrotask(() => {
           proc.stdout.end(
             `${JSON.stringify({ type: "result", is_error: false, session_id: "sid-slash", result: "ok" })}
@@ -600,7 +601,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         queueMicrotask(() => {
           proc.stdout.end(
             `${JSON.stringify({
@@ -638,7 +639,7 @@ describe("ClaudeBridgeManager", () => {
       homeDir: tempRoot,
       cwd: tempRoot,
       spawnFn: (() => {
-        const proc = makeFakeProc(9876)
+        const proc = capturePrompt(makeFakeProc(9876), typeof args === "undefined" ? undefined : args)
         const origKill = proc.kill.bind(proc)
         proc.kill = () => {
           killCount += 1
@@ -858,7 +859,7 @@ describe("ClaudeBridgeManager tool and subagent visibility", () => {
       homeDir: tempRoot,
       cwd: tempRoot,
       spawnFn: ((_cmd: string, _args: string[], _opts: any) => {
-        const proc = makeFakeProc()
+        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
         const lines = [
           { type: "system", subtype: "init", session_id: "cs-tools" },
           {

@@ -1,3 +1,4 @@
+import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
@@ -58,7 +59,7 @@ function makeBridge(onSpawn: (proc: any, args: string[], opts: any) => void, env
     platform: "linux",
     execFileFn: (() => {}) as any,
     spawnFn: ((_cmd: string, args: string[], opts: any) => {
-      const proc = makeFakeProc()
+      const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
       spawns.push({ args, opts })
       queueMicrotask(() => onSpawn(proc, args, opts))
       return proc
