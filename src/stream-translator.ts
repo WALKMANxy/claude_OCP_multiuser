@@ -311,6 +311,14 @@ export class ClaudeStreamTranslator {
    * Ends the turn: closes blocks, ends dangling tool inputs and resolves tool calls that
    * never got a result so OpenCode does not show them as running forever.
    */
+  /**
+   * Claude Code reports no background task running (its latest list is empty, or it never
+   * listed one): nothing it would still wake an agent for.
+   */
+  get backgroundIdle(): boolean {
+    return !this.lastListed || this.lastListed.size === 0
+  }
+
   /** No more rechecks or activity updates (the process is gone, whichever way it ended). */
   stop(): void {
     this.done = true

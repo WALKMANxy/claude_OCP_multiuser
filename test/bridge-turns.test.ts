@@ -429,9 +429,83 @@ describe("prompt transport", () => {
     expect(seen).toHaveLength(1)
     expect(seen[0].stdio).toEqual(["pipe", "pipe", "pipe"])
     expect(seen[0].args.join(" ")).not.toContain("top secret")
-    expect(seen[0].args[seen[0].args.indexOf("-p") + 1]).toBe("--output-format")
-    expect(seen[0].stdin).toContain(secret.trim())
+    expect(seen[0].args.slice(seen[0].args.indexOf("-p") + 1, seen[0].args.indexOf("-p") + 3)).toEqual(["--input-format", "stream-json"])
+    // One streamed user message carrying the prompt.
+    const first = JSON.parse(seen[0].stdin.split("\n")[0])
+    expect(first).toMatchObject({ type: "user", message: { role: "user" } })
+    expect(first.message.content).toContain(secret.trim())
     bridge.disposeAll()
+  })
+
+  describe("the turn ends when Claude Code's background work is done", () => {
+    const run = async (steps: (proc: any, ended: () => boolean) => Promise<void>, extra: Record<string, unknown> = {}) => {
+      let stdinEnded = false
+      const bridge = new ClaudeBridgeManager({
+        homeDir: root,
+        cwd: root,
+        resultGraceMs: 50,
+        ...extra,
+        spawnFn: ((_cmd: string, _args: string[]) => {
+          const proc = makeFakeProc()
+          proc.stdin = new PassThrough()
+          proc.stdin.on("finish", () => (stdinEnded = true))
+          void steps(proc, () => stdinEnded)
+          return proc
+        }) as any,
+      })
+      const parts = await readAll(
+        (await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+          headers: { "x-opencode-session-id": "s-bg" },
+          prompt: userPrompt("go"),
+        } as any)).stream,
+      )
+      bridge.disposeAll()
+      return { parts, ended: () => stdinEnded }
+    }
+    const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+
+    test("input stays open while a background task is listed, and closes once the list is empty", async () => {
+      const order: string[] = []
+      const { parts } = await run(async (proc, ended) => {
+        await tick()
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "S", task_type: "local_bash", parent_task_id: "A" }] })
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "waiting" })
+        await tick(120)
+        order.push(`after result: ${ended() ? "closed" : "open"}`)
+        // The subagent's command finishes; Claude Code wakes it, then reports nothing running.
+        line(proc, { type: "assistant", parent_tool_use_id: "ag", message: { content: [{ type: "text", text: "sub-done" }] } })
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [] })
+        await tick()
+        order.push(`after empty list: ${ended() ? "closed" : "open"}`)
+        exit(proc)
+      })
+      expect(order).toEqual(["after result: open", "after empty list: closed"])
+      expect(parts.some((p: any) => p.type === "finish")).toBe(true)
+    })
+
+    test("with nothing listed, input closes at the result", async () => {
+      let closedAtResult = false
+      await run(async (proc, ended) => {
+        await tick()
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "ok" })
+        await tick()
+        closedAtResult = ended()
+        exit(proc)
+      })
+      expect(closedAtResult).toBe(true)
+    })
+
+    test("background work that goes silent ends the turn after the silence limit", async () => {
+      const started = Date.now()
+      const { parts } = await run(async (proc) => {
+        await tick()
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "B", task_type: "local_bash" }] })
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "waiting" })
+      }, { backgroundSilenceMs: 80, execFileFn: () => {} })
+      // Ended by the silence limit (the fake never exits by itself).
+      expect(parts.some((p: any) => p.type === "finish")).toBe(true)
+      expect(Date.now() - started).toBeLessThan(5_000)
+    })
   })
 })
 

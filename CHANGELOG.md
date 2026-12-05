@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Background work is no longer cut off.** The prompt now goes to Claude Code as streaming input, kept open until Claude Code reports no background task running; it then exits by itself. Before, closed input made Claude Code stop a subagent's own background command once the main agent was done, so its result was lost. A turn whose background work goes silent for 30 minutes ends; Stop works as always.
+
 ## 0.4.1 (2026-12-05)
 
 ### Changed

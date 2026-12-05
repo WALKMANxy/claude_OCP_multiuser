@@ -128,6 +128,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly maxHandoffChars?: number
   /** Grace period after a successful `result` line before the turn is ended anyway. */
   readonly resultGraceMs?: number
+  /** How long a turn waiting on Claude Code's background work may go without output (tests). */
+  readonly backgroundSilenceMs?: number
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -341,6 +343,8 @@ export function buildClaudeSpawnEnv(
 
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
 export const RESULT_GRACE_MS = 15_000
+/** A turn waiting on Claude Code's background work ends after this long without any output. */
+export const BACKGROUND_SILENCE_MS = 30 * 60_000
 
 /** JSON with object keys sorted, so equal inputs compare equal whatever their key order. */
 export function canonicalJson(value: unknown): string {
@@ -1313,6 +1317,7 @@ export class ClaudeBridgeManager {
   private readonly platform?: NodeJS.Platform
   private readonly maxHandoffChars: number
   private readonly resultGraceMs: number
+  private readonly backgroundSilenceMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1375,6 +1380,7 @@ export class ClaudeBridgeManager {
     this.platform = options?.platform
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
+    this.backgroundSilenceMs = options?.backgroundSilenceMs ?? BACKGROUND_SILENCE_MS
     this.onRateLimit = options?.onRateLimit
     this.onActivity = options?.onActivity
     this.assertPermission = options?.assertPermission
@@ -1785,12 +1791,15 @@ export class ClaudeBridgeManager {
     args: readonly string[],
     env: NodeJS.ProcessEnv,
     stdinText?: string,
+    keepInputOpen = false,
   ): ChildProcess {
     const stdio: ["pipe" | "ignore", "pipe", "pipe"] = [stdinText === undefined ? "ignore" : "pipe", "pipe", "pipe"]
     const feed = (child: ChildProcess): ChildProcess => {
       if (stdinText !== undefined && child.stdin) {
         child.stdin.on("error", () => {})
-        child.stdin.end(stdinText, "utf8")
+        // Streaming input stays open until the caller ends it (see the turn's closeInput).
+        if (keepInputOpen) child.stdin.write(stdinText, "utf8")
+        else child.stdin.end(stdinText, "utf8")
       }
       return child
     }
@@ -2539,6 +2548,10 @@ export class ClaudeBridgeManager {
         // The prompt goes over stdin (see spawnClaude), never on the command line.
         const cliArgs = [
           "-p",
+          // Streaming input, kept open until Claude Code is idle: with closed input it stops its
+          // background work (a subagent's own background command) once the main agent is done.
+          "--input-format",
+          "stream-json",
           "--output-format",
           "stream-json",
           "--verbose",
@@ -2591,7 +2604,12 @@ export class ClaudeBridgeManager {
           start(controller) {
             let child: ChildProcess
             try {
-              child = bridge.spawnClaude(cliArgs, env, promptText)
+              child = bridge.spawnClaude(
+                cliArgs,
+                env,
+                `${JSON.stringify({ type: "user", message: { role: "user", content: promptText } })}\n`,
+                true,
+              )
               if (!ephemeral) bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
             } catch (err) {
               const errObj = err instanceof Error ? err : new Error(String(err))
@@ -2619,6 +2637,10 @@ export class ClaudeBridgeManager {
             /** The rate-limit snapshot this turn's own process reported last. */
             let turnRateLimit: ClaudeRateLimitSnapshot | null = null
             let resultGraceTimer: ReturnType<typeof setTimeout> | undefined
+            /** Claude Code's input is closed: it exits once it has nothing left to do. */
+            let inputClosed = false
+            /** Ends a turn whose background work went silent (Claude Code reports nothing for long). */
+            let backgroundTimer: ReturnType<typeof setTimeout> | undefined
 
             // A Code Mode turn can span several OpenCode steps: each relayed OpenCode tool round
             // ends the current step's stream, and the next step attaches a new one.
@@ -2792,6 +2814,10 @@ export class ClaudeBridgeManager {
               if (resultGraceTimer) {
                 clearTimeout(resultGraceTimer)
                 resultGraceTimer = undefined
+              }
+              if (backgroundTimer) {
+                clearTimeout(backgroundTimer)
+                backgroundTimer = undefined
               }
               if (flushTimer) {
                 clearTimeout(flushTimer)
@@ -3151,6 +3177,9 @@ export class ClaudeBridgeManager {
                   }
                   if (approvalsNeeded && !ephemeral) bridge.noteToolUses(relayKey(activeProfile.id, sessionID), msg)
                   translator.handle(msg)
+                  // Waiting on background work after a result: a list update may end it; any other
+                  // output restarts the silence timer.
+                  if (pendingResult && !inputClosed) settleAfterResult()
                   // A relayed call may have been waiting for Claude's own tools to finish.
                   if (relayPending.size > 0 && !flushTimer) scheduleFlush()
                   return
@@ -3189,14 +3218,46 @@ export class ClaudeBridgeManager {
                 // afterwards. Finish when the process exits, or after a grace period if it
                 // stays alive with nothing more to say.
                 pendingResult = msg
-                if (resultGraceTimer) clearTimeout(resultGraceTimer)
-                resultGraceTimer = setTimeout(() => {
-                  resultGraceTimer = undefined
-                  if (closed || finished) return
-                  finishFromResult("result_timeout")
-                  bridge.killProc(child)
-                }, bridge.resultGraceMs)
+                settleAfterResult()
               })
+            }
+
+            /** Closes Claude Code's input; it then exits by itself (the grace timer is the fallback). */
+            const closeInput = () => {
+              if (backgroundTimer) clearTimeout(backgroundTimer)
+              backgroundTimer = undefined
+              if (inputClosed) return
+              inputClosed = true
+              try {
+                child.stdin?.end()
+              } catch {}
+            }
+
+            /**
+             * After a result: the turn ends once Claude Code's own background task list is empty
+             * (it wakes agents when their work finishes; closing its input earlier makes it stop
+             * that work). Until then only a long silence ends it, or Stop.
+             */
+            const settleAfterResult = () => {
+              if (!pendingResult || closed || finished) return
+              if (!translator.backgroundIdle) {
+                if (backgroundTimer) clearTimeout(backgroundTimer)
+                backgroundTimer = setTimeout(() => {
+                  backgroundTimer = undefined
+                  if (closed || finished || !pendingResult) return
+                  finishFromResult("background_timeout")
+                  bridge.killProc(child)
+                }, bridge.backgroundSilenceMs)
+                return
+              }
+              closeInput()
+              if (resultGraceTimer) clearTimeout(resultGraceTimer)
+              resultGraceTimer = setTimeout(() => {
+                resultGraceTimer = undefined
+                if (closed || finished) return
+                finishFromResult("result_timeout")
+                bridge.killProc(child)
+              }, bridge.resultGraceMs)
             }
 
             const finishFromResult = (rawFallback: string, allowFollowUp = true) => {
