@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (2026-12-05)
+
+### Added
+- **Settings** in Manage Claude Profiles: defaults for new chats (OpenCode tools, default on; approval mode, default Auto) and "Remember my last choice" (default off), one set for all profiles. A new chat follows them until its first message or a picked setting; existing chats keep their own.
+- **Claude in Chrome on request:** browser tools are no longer loaded by default (like Claude Code itself). Claude has one small `use_browser` tool; when you ask for your real browser (e.g. e2e tests in a real browser) or a task needs one, OpenCode asks you (`claude.browser`, a one-time approval). Once allowed, the chat uses Chrome from your next message on; Claude checks for a connected browser and tells you how to connect one if none is. `/chrome on|off` still works in chat; the popover shows a read-only "Claude in Chrome: on in this chat" line. A profile whose own Claude Code setting enables Chrome by default is respected.
+- **PDF attachments** now reach the Claude profiles (saved in the profile's private folder, opened with Claude Code's Read tool).
+
+### Changed
+- "Code Mode / Pure Claude" is now called **OpenCode tools**: one switch in the popover ("Subagents, questions, MCP"); the Claude in Chrome toggle and `/claude-chrome` command are removed.
+- Each chat's approval mode is stored with the chat, so a plugin reload never falls back to Auto; picked settings that can't be saved fail visibly and change nothing.
 ## 0.3.0 (2026-12-05)
 
 ### Added
