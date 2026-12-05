@@ -68,6 +68,31 @@ export function deleteEnvCaseInsensitive(env: NodeJS.ProcessEnv, target: string)
   }
 }
 
+/**
+ * Variables that would make a profile's `claude` authenticate with something other than its own
+ * subscription, or send its OAuth token somewhere other than Anthropic (a base URL or custom
+ * headers meant for another OpenCode provider). Every spawn path and both shims remove them.
+ */
+export const CLAUDE_FOREIGN_AUTH_ENV_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_VERTEX_BASE_URL",
+  "ANTHROPIC_FOUNDRY_BASE_URL",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+] as const
+
+/** Removes {@link CLAUDE_FOREIGN_AUTH_ENV_KEYS} (any case) from a mutable `env` object. */
+export function scrubForeignAuthEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of CLAUDE_FOREIGN_AUTH_ENV_KEYS) deleteEnvCaseInsensitive(env, key)
+}
+
 function isAllowedNodeBasename(filePath: string, pathApi: typeof win32Path | typeof posixPath): boolean {
   const base = pathApi.basename(filePath).toLowerCase()
   if (DISALLOWED_NODE_HOSTS.has(base)) return false

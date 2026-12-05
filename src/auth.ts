@@ -2,6 +2,7 @@ import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { existsSync } from "node:fs"
 import {
+  CLAUDE_FOREIGN_AUTH_ENV_KEYS,
   deleteEnvCaseInsensitive,
   resolveClaudeBinary,
   spawnResolvedClaude,
@@ -14,9 +15,7 @@ export const DEFAULT_AUTH_STATUS_TTL_MS = 30_000
 export const DEFAULT_LOGIN_TIMEOUT_MS = 180_000
 
 const STRIPPED_AUTH_ENV_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_TOKEN",
+  ...CLAUDE_FOREIGN_AUTH_ENV_KEYS,
   "CLAUDE_CONFIG_DIR",
   "DISABLE_TELEMETRY",
   "DISABLE_ERROR_REPORTING",

@@ -17,6 +17,7 @@ import { basename, extname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import {
   deleteEnvCaseInsensitive,
+  scrubForeignAuthEnv,
   resolveClaudeBinary,
   spawnResolvedClaude,
   type ResolveClaudeBinaryOptions,
@@ -307,9 +308,7 @@ export function buildClaudeSpawnEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv }
-  deleteEnvCaseInsensitive(env, "ANTHROPIC_API_KEY")
-  deleteEnvCaseInsensitive(env, "ANTHROPIC_AUTH_TOKEN")
-  deleteEnvCaseInsensitive(env, "CLAUDE_CODE_OAUTH_TOKEN")
+  scrubForeignAuthEnv(env)
   deleteEnvCaseInsensitive(env, "CLAUDE_CONFIG_DIR")
   deleteEnvCaseInsensitive(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
   deleteEnvCaseInsensitive(env, "DISABLE_TELEMETRY")

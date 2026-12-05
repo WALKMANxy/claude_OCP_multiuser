@@ -22,6 +22,7 @@ import {
   type ClaudeProfileAuthInfo,
 } from "./auth.js"
 import {
+  CLAUDE_FOREIGN_AUTH_ENV_KEYS,
   getEnvCaseInsensitive,
   resolveClaudeBinary,
   spawnResolvedClaude,
@@ -352,9 +353,7 @@ export function renderWindowsShim(options: RenderShimOptions): string {
     "@echo off",
     `@REM ${SHIM_MANAGED_MARKER}${commentSuffix}`,
     "setlocal",
-    'set "ANTHROPIC_API_KEY="',
-    'set "ANTHROPIC_AUTH_TOKEN="',
-    'set "CLAUDE_CODE_OAUTH_TOKEN="',
+    ...CLAUDE_FOREIGN_AUTH_ENV_KEYS.map((key) => `set "${key}="`),
     `set "CLAUDE_CONFIG_DIR=${escapeBatchPercent(configDir)}"`,
   ]
 
@@ -403,7 +402,7 @@ export function renderPosixShim(options: RenderShimOptions): string {
   const lines: string[] = [
     "#!/bin/sh",
     `# ${SHIM_MANAGED_MARKER}${commentSuffix}`,
-    "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN",
+    `unset ${CLAUDE_FOREIGN_AUTH_ENV_KEYS.join(" ")}`,
     `export CLAUDE_CONFIG_DIR=${quotePosixShellArg(configDir)}`,
   ]
 

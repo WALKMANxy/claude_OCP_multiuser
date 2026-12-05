@@ -2,6 +2,7 @@ import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import {
   deleteEnvCaseInsensitive,
+  scrubForeignAuthEnv,
   resolveClaudeBinary,
   spawnResolvedClaude,
   type ResolveClaudeBinaryOptions,
@@ -121,9 +122,7 @@ export function buildClaudeUsageEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv }
-  deleteEnvCaseInsensitive(env, "ANTHROPIC_API_KEY")
-  deleteEnvCaseInsensitive(env, "ANTHROPIC_AUTH_TOKEN")
-  deleteEnvCaseInsensitive(env, "CLAUDE_CODE_OAUTH_TOKEN")
+  scrubForeignAuthEnv(env)
   deleteEnvCaseInsensitive(env, "CLAUDE_CONFIG_DIR")
   deleteEnvCaseInsensitive(env, "DISABLE_TELEMETRY")
   deleteEnvCaseInsensitive(env, "DISABLE_ERROR_REPORTING")
