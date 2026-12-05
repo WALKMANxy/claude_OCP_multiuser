@@ -106,6 +106,22 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
 
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
+/** "3 agents · 2 tasks" for the Running now header. */
+function runningSummary(items: readonly { readonly kind: string }[]): string {
+  const tasks = items.filter((item) => item.kind === "task").length
+  const agents = items.length - tasks
+  return [agents ? plural(agents, "agent", "agents") : "", tasks ? plural(tasks, "task", "tasks") : ""].filter(Boolean).join(" · ")
+}
+
+/** The pill counts agents; background commands only when no agent runs. */
+function pillSummary(items: readonly { readonly kind: string }[]): string {
+  const tasks = items.filter((item) => item.kind === "task").length
+  const agents = items.length - tasks
+  return agents ? plural(agents, "agent", "agents") : tasks ? plural(tasks, "task", "tasks") : ""
+}
+
 /** `45s`, `4m 12s`, `1h 3m`. */
 function formatElapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000))
@@ -615,6 +631,30 @@ const css = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.clm-sec-toggle {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.clm-sec-toggle:hover .clm-sec-title {
+  color: var(--v2-text-text-weak, #a3a3a3);
+}
+
+.clm-caret {
+  display: inline-block;
+  transition: transform 0.12s ease;
+}
+
+.clm-caret[data-open="true"] {
+  transform: rotate(90deg);
 }
 
 .clm-sec-title {
@@ -3144,8 +3184,11 @@ export default Plugin.define({
         const dir = directory()
         if (pid) untrack(() => fetchActivity(sid, pid, dir, true))
       })
-      // The clock runs while anything runs; list updates don't restart it.
-      const anyRunning = createMemo(() => running().length > 0)
+      // Agents first, then background commands; the list is folded until opened.
+      const ordered = createMemo(() => [...running()].sort((a, b) => Number(a.kind === "task") - Number(b.kind === "task")))
+      const [runningOpen, setRunningOpen] = createSignal(false)
+      // The clock runs while the open list shows anything; list updates don't restart it.
+      const anyRunning = createMemo(() => running().length > 0 && runningOpen())
       createEffect(() => {
         if (!anyRunning()) return
         setClock(Date.now())
@@ -3433,11 +3476,20 @@ export default Plugin.define({
 
           <Show when={running().length > 0}>
             <div class="clm-sec">
-              <div class="clm-sec-head">
-                <span class="clm-sec-title">Running now</span>
-              </div>
+              <button
+                type="button"
+                class="clm-sec-head clm-sec-toggle"
+                aria-expanded={runningOpen()}
+                onClick={() => setRunningOpen(!runningOpen())}
+              >
+                <span class="clm-sec-title">
+                  <span class="clm-caret" data-open={runningOpen()} aria-hidden="true">▸</span> Running now
+                </span>
+                <span class="clm-sec-title">{runningSummary(running())}</span>
+              </button>
+              <Show when={runningOpen()}>
               <div class="clm-activity-list">
-                <For each={running()}>
+                <For each={ordered()}>
                   {(item) => (
                     <div class="clm-activity-row">
                       <div class="clm-activity-top">
@@ -3461,6 +3513,7 @@ export default Plugin.define({
                   )}
                 </For>
               </div>
+              </Show>
             </div>
           </Show>
 
@@ -3633,8 +3686,9 @@ export default Plugin.define({
         // Running subagents: "3 agents · Auto" (live status; the chat only has start/finish lines).
         const [readActivity] = untrack(() => getActivitySignal(sessionID, providerID))
         untrack(() => fetchActivity(sessionID, providerID, directory))
-        const running = readActivity().length
-        const label = running > 0 ? `${running} ${running === 1 ? "agent" : "agents"} · ${MODE_LABELS[activeMode]}` : MODE_LABELS[activeMode]
+        // Background commands aren't agents: they count only when no agent runs.
+        const summary = pillSummary(readActivity())
+        const label = summary ? `${summary} · ${MODE_LABELS[activeMode]}` : MODE_LABELS[activeMode]
         let tone: ComposerPillTone | undefined
         let status = "Standby"
         if (state?.busy) {

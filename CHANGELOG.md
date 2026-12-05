@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Subagents, kept lean:** the chat gets one start line and one finish line per subagent (a woken background agent says "resumed"); what it is doing shows live and unsaved in the pill (`3 agents · Auto`) and the popover's **Running now** list, folded by default (`Running now · 3 agents · 2 tasks`).
+- **Background commands aren't agents:** a subagent's own background commands count as its tools, with no lines or entries of their own; yours get only an end line and are listed as tasks, not counted as agents in the pill.
+- **No leftovers in Running now:** the list follows Claude Code's own list of running background tasks, so an entry whose end notice never arrived no longer lingers.
+
 ## 0.4.0 (2026-12-05)
 
 ### Added

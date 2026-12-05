@@ -381,14 +381,70 @@ describe("ClaudeStreamTranslator", () => {
     expect(parts.some((p) => p.type === "tool-call" || p.type === "tool-result")).toBe(false)
   })
 
-  test("labels non-agent background tasks as background tasks", () => {
+  test("a background command gets only its end line, naming it", () => {
     const { parts, feed } = makeTranslator()
     feed(
-      { type: "system", subtype: "task_started", tool_use_id: "b1", task_type: "local_bash", description: "npm run dev", is_backgrounded: true },
-      { type: "system", subtype: "task_notification", tool_use_id: "b1", status: "completed" },
+      { type: "system", subtype: "task_started", tool_use_id: "b1", task_id: "t1", task_type: "local_bash", description: "npm run dev", is_backgrounded: true },
+      { type: "system", subtype: "task_notification", tool_use_id: "b1", task_id: "t1", status: "completed" },
     )
     const progress = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
-    expect(progress).toBe("▸ Background task started: npm run dev\n✓ Background task completed\n")
+    expect(progress).toBe("✓ Background task completed: npm run dev\n")
+  })
+
+  describe("background tasks, as Claude Code reports them", () => {
+    const lines = (parts: any[]) => parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
+    const setup = () => {
+      let clock = 0
+      const made = makeTranslator({ now: () => clock })
+      return { ...made, tick: (ms: number) => (clock += ms) }
+    }
+
+    test("a subagent's own background command is part of it: no lines, no entry", () => {
+      const { parts, feed, translator } = setup()
+      feed(
+        { type: "assistant", message: { content: [{ type: "tool_use", id: "ag", name: "Agent", input: { subagent_type: "general-purpose", description: "Count", run_in_background: true } }] } },
+        { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", task_type: "local_agent", subagent_type: "general-purpose", description: "Count", is_backgrounded: true },
+        { type: "assistant", parent_tool_use_id: "ag", message: { content: [{ type: "tool_use", id: "sb", name: "Bash", input: { command: "sleep 3", run_in_background: true } }] } },
+        { type: "system", subtype: "task_started", tool_use_id: "sb", task_id: "S", task_type: "local_bash", owned_by_subagent: true, parent_task_id: "A", description: "sleep", is_backgrounded: true },
+        { type: "system", subtype: "task_notification", tool_use_id: "sb", task_id: "S", owned_by_subagent: true, status: "completed", summary: "Background command done" },
+      )
+      expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
+      expect(translator.activity[0].tools).toBe(1)
+      expect(lines(parts)).toBe("▸ Subagent general-purpose started in background: Count\n")
+    })
+
+    test("Claude Code's task list ends entries whose notification never came", () => {
+      const { feed, translator, tick } = setup()
+      feed(
+        { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+        { type: "system", subtype: "task_started", tool_use_id: "b1", task_id: "B", task_type: "local_bash", description: "until grep -q done log", is_backgrounded: true },
+        // Messages of an agent whose start this process didn't see: named by its progress.
+        { type: "assistant", parent_tool_use_id: "old", message: { content: [{ type: "text", text: "I finished the pass" }] } },
+        { type: "system", subtype: "task_progress", tool_use_id: "old", task_id: "O", subagent_type: "Explore", description: "Reading" },
+        // A just-launched background Agent call, not yet reported as a task, isn't ended by the list.
+        { type: "assistant", message: { content: [{ type: "tool_use", id: "new", name: "Agent", input: { subagent_type: "general-purpose", run_in_background: true } }] } },
+      )
+      expect(translator.activity.find((a) => a.id === "old")?.label).toBe("Explore")
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+      expect(translator.activity.map((a) => a.id).sort()).toEqual(["ag", "new"])
+      tick(11_000)
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [] })
+      expect(translator.activity).toEqual([])
+    })
+
+    test("an agent woken again after it finished says resumed", () => {
+      const { parts, feed, translator } = setup()
+      feed(
+        { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+        { type: "system", subtype: "task_notification", tool_use_id: "ag", task_id: "A", status: "completed", summary: "first" },
+        { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+        { type: "assistant", parent_tool_use_id: "ag", message: { content: [{ type: "tool_use", id: "r", name: "Read", input: { file_path: "x" } }] } },
+      )
+      expect(lines(parts)).toBe(
+        "▸ Subagent general-purpose started in background\n✓ Subagent general-purpose completed: first\n▸ Subagent general-purpose resumed in background\n",
+      )
+      expect(translator.activity).toMatchObject([{ id: "ag", tools: 1 }])
+    })
   })
 
   test("caps large tool results", () => {
