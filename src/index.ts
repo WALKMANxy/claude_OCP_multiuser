@@ -363,6 +363,14 @@ export default Plugin.define({
     } catch {
       // A malformed registry is reported by the profile sync; the shipped defaults apply.
     }
+    /** Best effort: remembering a pick as the new default never fails the pick itself. */
+    const rememberChoice = async (patch: Partial<ClaudeChatDefaults>): Promise<void> => {
+      try {
+        await saveChatDefaults(patch, true)
+      } catch {
+        // The registry is unreadable or busy: the chat's own setting stands; the defaults stay.
+      }
+    }
     const saveChatDefaults = async (patch: Partial<ClaudeChatDefaults>, onlyIfRemember = false): Promise<ClaudeChatDefaults> => {
       // The registry watcher sees this write like any other and reconciles the whole file
       // (profiles included), so a profile change made meanwhile is never marked as applied.
@@ -879,8 +887,9 @@ export default Plugin.define({
           mode: ClaudeApprovalMode
         }
         const state = bridge.setMode(sessionID, profileId, mode)
-        // "Remember my last choice" is checked under the registry lock, against the file.
-        await saveChatDefaults({ mode }, true)
+        // "Remember my last choice" is checked under the registry lock, against the file. The
+        // chat's own setting is already saved: a failure here must not report it as failed.
+        await rememberChoice({ mode })
         return state
       },
 
@@ -896,7 +905,7 @@ export default Plugin.define({
       setCodeMode: async (input) => {
         const { sessionID, profileId, enabled } = input as { sessionID: string; profileId: string; enabled: boolean }
         const state = bridge.setCodeMode(sessionID, profileId, Boolean(enabled))
-        await saveChatDefaults({ codeMode: Boolean(enabled) }, true)
+        await rememberChoice({ codeMode: Boolean(enabled) })
         return state
       },
 
