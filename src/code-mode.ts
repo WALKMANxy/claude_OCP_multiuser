@@ -308,6 +308,32 @@ export const APPROVE_DESCRIPTOR: McpToolDescriptor = {
   },
 }
 
+/**
+ * Claude in Chrome on request: Claude Code loads its browser tools only with `--chrome` (they
+ * cost context on every turn), so by default Claude gets this one small tool instead. Calling it
+ * asks the user (OpenCode's permission prompt); once allowed, the thread continues with
+ * `--chrome` and keeps it.
+ */
+export const BROWSER_TOOL = "use_browser"
+
+export const BROWSER_DESCRIPTOR: McpToolDescriptor = {
+  name: BROWSER_TOOL,
+  description: [
+    "Connect the user's real Chrome browser (Claude in Chrome) to this conversation.",
+    "Call it when the user asks for their real browser, or when a task needs one: end-to-end or UI tests in a real browser,",
+    "pages that need the user's logins, visual checks. Don't use it for plain web lookups (WebFetch/WebSearch do that).",
+    "The user is asked first. If they allow it, end your turn with one short line; the conversation then continues",
+    "automatically with the browser tools loaded (check which browsers are connected before using them).",
+  ].join(" "),
+  inputSchema: {
+    type: "object",
+    properties: {
+      reason: { type: "string", description: "One short line telling the user why you need their browser." },
+    },
+    required: ["reason"],
+  },
+}
+
 export interface PermissionRequest {
   /** OpenCode permission action (`bash`, `edit`, `webfetch`, ...), so OpenCode's rules apply. */
   readonly action: string

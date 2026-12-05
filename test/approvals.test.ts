@@ -109,7 +109,7 @@ describe("approvals through OpenCode", () => {
     const args = spawns[0]
     expect(args[args.indexOf("--permission-prompt-tool") + 1]).toBe("mcp__oc__approve")
     expect(args).toContain("--mcp-config")
-    expect((bridge as any).relayToolsFor("claude1|a1").map((t: any) => t.name)).toEqual(["approve"])
+    expect((bridge as any).relayToolsFor("claude1|a1").map((t: any) => t.name)).toEqual(["approve", "use_browser"])
     exit(procs[0])
     await reading
     bridge.disposeAll()
@@ -149,7 +149,8 @@ describe("approvals through OpenCode", () => {
     const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "a3" }, prompt: [user("go")] } as any)).stream)
     await tick()
     expect(spawns[0]).not.toContain("--permission-prompt-tool")
-    expect((bridge as any).relayToolsFor("claude1|a3")).toEqual([])
+    // Only the browser request tool, no approval tool.
+    expect((bridge as any).relayToolsFor("claude1|a3").map((t: any) => t.name)).toEqual(["use_browser"])
     exit(procs[0])
     await reading
     bridge.disposeAll()
@@ -216,6 +217,51 @@ describe("approval review fixes", () => {
     expect(JSON.parse((await approve({ command: "ls" })).content[0].text).behavior).toBe("allow")
     exit(procs[0])
     await reading
+    bridge.disposeAll()
+  })
+})
+
+describe("Claude in Chrome on request", () => {
+  test("allowed: the thread keeps Chrome and continues with --chrome after the turn ends", async () => {
+    const { bridge, procs, spawns, asked } = makeBridge(async () => {})
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br1" }, prompt: [user("run the e2e tests in my real browser")] } as any)).stream)
+    await tick()
+    expect(spawns[0]).not.toContain("--chrome")
+    const res = await (bridge as any).handleRelayCall("claude1|br1", "use_browser", { reason: "e2e tests" }, new AbortController().signal)
+    expect(res.content[0].text).toMatch(/^Allowed/)
+    expect(asked[0]).toMatchObject({ action: "claude.browser", resources: ["Claude in Chrome"], save: ["Claude in Chrome"] })
+    // Claude ends its turn; the follow-up on the same session loads the browser tools.
+    procs[0].stdout.write(`${JSON.stringify({ type: "system", subtype: "init", session_id: "cs-br" })}\n`)
+    procs[0].stdout.write(`${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Connecting." })}\n`)
+    exit(procs[0])
+    await tick(30)
+    expect(spawns).toHaveLength(2)
+    expect(spawns[1]).toContain("--chrome")
+    expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-br")
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toContain("Claude in Chrome is now loaded")
+    expect(bridge.getState("br1", "claude1").chrome).toBe(true)
+    // No more request tool once the thread has Chrome.
+    expect((bridge as any).relayToolsFor("claude1|br1").map((t: any) => t.name)).not.toContain("use_browser")
+    exit(procs[1])
+    await reading
+    bridge.disposeAll()
+  })
+
+  test("declined: no Chrome, no follow-up", async () => {
+    const { bridge, procs, spawns } = makeBridge(async () => {
+      throw new Error("rejected")
+    })
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "br2" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const res = await (bridge as any).handleRelayCall("claude1|br2", "use_browser", { reason: "x" }, new AbortController().signal)
+    expect(res.content[0].text).toMatch(/didn't allow/)
+    procs[0].stdout.write(`${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok" })}\n`)
+    exit(procs[0])
+    await reading
+    expect(spawns).toHaveLength(1)
+    expect(bridge.getState("br2", "claude1").chrome).toBe(false)
     bridge.disposeAll()
   })
 })

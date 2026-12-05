@@ -40,6 +40,8 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import {
   APPROVE_DESCRIPTOR,
   APPROVE_TOOL,
+  BROWSER_DESCRIPTOR,
+  BROWSER_TOOL,
   APPROVE_TOOL_FULL_NAME,
   RELAY_TOOL_PREFIX,
   permissionAnswer,
@@ -166,6 +168,8 @@ interface ManagedSession {
   chrome: boolean
   /** Code Mode: OpenCode's tools relayed to Claude over MCP. On by default; survives resetSession. */
   codeMode: boolean
+  /** Claude Code loaded its browser tools on its own (the profile's "Enabled by default"). */
+  chromeByDefault?: boolean
   lastError: string | null
   activeProc?: ChildProcess
   /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
@@ -204,6 +208,8 @@ interface RelayTurnHandle {
   ): ReadableStream<LanguageModelV3StreamPart>
   /** Another request superseded this turn: cancel pending calls and stop it. */
   abandon(reason: string): void
+  /** A message for a follow-up turn on the same Claude session once this one ends cleanly. */
+  queueFollowUp(message: unknown): void
 }
 
 
@@ -338,6 +344,9 @@ export function canonicalJson(value: unknown): string {
   }
   return JSON.stringify(sort(value)) ?? "null"
 }
+
+/** An unanswered "use your browser?" prompt counts as "not now" after this long. */
+export const BROWSER_REQUEST_TIMEOUT_MS = 5 * 60_000
 
 /** How long an approval request waits for its tool call to show up in Claude Code's stream. */
 export const TOOL_USE_MATCH_WAIT_MS = 3_000
@@ -1311,6 +1320,8 @@ export class ClaudeBridgeManager {
   private readonly relayTurns = new Map<string, RelayTurnHandle>()
   /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
   private readonly approvalKeys = new Set<string>()
+  /** Relay keys whose turn offers `use_browser` (Claude in Chrome not loaded yet). */
+  private readonly browserKeys = new Set<string>()
   /**
    * Claude Code's own tool calls still waiting for a result, per relay key (id -> tool name), so
    * an approval request is only answered for a tool call Claude Code really made, never for one
@@ -1466,7 +1477,7 @@ export class ClaudeBridgeManager {
     for (const map of [this.toolSnapshots, this.openToolUses, this.toolUseWaiters]) {
       for (const key of [...map.keys()]) if (key.startsWith(relayPrefix)) map.delete(key)
     }
-    for (const key of [...this.approvalKeys]) if (key.startsWith(relayPrefix)) this.approvalKeys.delete(key)
+    for (const set of [this.approvalKeys, this.browserKeys]) for (const key of [...set]) if (key.startsWith(relayPrefix)) set.delete(key)
     const old = this.profiles.get(profileId)
     if (old) removeAllRelayMcpConfigs(old.configDir)
 
@@ -1754,7 +1765,7 @@ export class ClaudeBridgeManager {
       profileId: profile.id,
       profileName: profile.name,
       mode: session.mode,
-      chrome: session.chrome,
+      chrome: session.chrome || Boolean(session.chromeByDefault),
       codeModeEnabled: session.codeMode,
       relayedToolCount: session.codeMode ? (this.toolSnapshots.get(relayKey(profile.id, sessionID))?.descriptors.length ?? 0) : 0,
       busy,
@@ -1815,6 +1826,7 @@ export class ClaudeBridgeManager {
   private relayToolsFor(key: string): McpToolDescriptor[] {
     const tools = this.codeModeForKey(key) ? [...(this.toolSnapshots.get(key)?.descriptors ?? [])] : []
     if (this.approvalKeys.has(key)) tools.push(APPROVE_DESCRIPTOR)
+    if (this.browserKeys.has(key)) tools.push(BROWSER_DESCRIPTOR)
     return tools
   }
 
@@ -1946,8 +1958,74 @@ export class ClaudeBridgeManager {
       signal.addEventListener("abort", onAbort, { once: true })
     })
   }
+  /**
+   * Claude asks for the user's real browser (`use_browser`): OpenCode's permission prompt asks
+   * the user (an unanswered prompt counts as "not now" after a while, so unattended runs don't
+   * hang). Once allowed, the thread keeps Claude in Chrome and a follow-up turn on the same
+   * Claude session continues with `--chrome`, after this turn ends.
+   */
+  private async handleBrowserRequest(key: string, args: unknown, signal: AbortSignal, turn: RelayTurnHandle): Promise<McpCallToolResult> {
+    const text = (t: string): McpCallToolResult => ({ content: [{ type: "text", text: t }] })
+    const profileId = key.slice(0, key.indexOf("|"))
+    const sessionID = key.slice(key.indexOf("|") + 1)
+    const profile = this.profiles.get(profileId)
+    const session = profile ? this.sessions.get(this.sessionKey(profileId, sessionID)) : undefined
+    if (!profile || !session) return text("This conversation is no longer active.")
+    if (session.chrome || session.chromeByDefault) return text("Claude in Chrome is already loaded in this conversation; use its browser tools.")
+    if (!this.assertPermission) return text("The browser can't be requested here. The user can type /chrome to turn it on.")
+    const reason = typeof (args as { reason?: unknown })?.reason === "string" ? String((args as { reason: string }).reason).slice(0, 300) : ""
+    const requestId = randomUUID()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      this.assertPermission({
+        sessionID,
+        ...(turn.agent ? { agent: turn.agent } : {}),
+        action: "claude.browser",
+        resources: ["Claude in Chrome"],
+        save: ["Claude in Chrome"],
+        metadata: { claudeTool: BROWSER_TOOL, reason, claudeApprovalId: requestId },
+        source: { type: "tool", messageID: `claude-browser-${requestId}`, id: requestId },
+      }).then(
+        () => "allowed" as const,
+        () => "declined" as const,
+      ),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), BROWSER_REQUEST_TIMEOUT_MS)
+      }),
+      new Promise<"cancelled">((resolve) => {
+        if (signal.aborted) resolve("cancelled")
+        signal.addEventListener("abort", () => resolve("cancelled"), { once: true })
+      }),
+    ])
+    if (timer) clearTimeout(timer)
+    if (outcome === "timeout" || outcome === "cancelled") void this.cancelPermission?.(sessionID, requestId).catch(() => {})
+    if (outcome !== "allowed") {
+      return text(
+        outcome === "declined"
+          ? "The user didn't allow their browser this time. Continue without it (for example a headless browser), or ask them."
+          : "No answer from the user about their browser. Continue without it, or ask them.",
+      )
+    }
+    session.chrome = true
+    this.storeChrome(profile, sessionID, true)
+    turn.queueFollowUp({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "[Claude in Chrome is now loaded in this conversation. Check which browsers are connected (if none is, tell the user to open Chrome with the Claude extension signed in to this account), then continue the task.]",
+        },
+      ],
+    })
+    return text("Allowed. End your turn now with one short line; the conversation continues automatically with the browser tools loaded.")
+  }
+
   private handleRelayCall(key: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
     const turn = this.relayTurns.get(key)
+    if (safeName === BROWSER_TOOL && this.browserKeys.has(key)) {
+      if (!turn) return Promise.resolve({ content: [{ type: "text", text: "No active Claude turn." }], isError: true })
+      return this.handleBrowserRequest(key, args, signal, turn)
+    }
     if (safeName === APPROVE_TOOL && this.approvalKeys.has(key)) {
       if (!turn) return Promise.resolve({ content: [{ type: "text", text: permissionAnswer(false, {}, "No active Claude turn.") }] })
       return this.handleApproval(key, args, signal, turn.agent)
@@ -2071,6 +2149,7 @@ export class ClaudeBridgeManager {
       this.relay.revokeSession(relayKey(profile.id, sessionID))
       this.toolSnapshots.delete(relayKey(profile.id, sessionID))
       this.approvalKeys.delete(relayKey(profile.id, sessionID))
+      this.browserKeys.delete(relayKey(profile.id, sessionID))
       this.openToolUses.delete(relayKey(profile.id, sessionID))
       this.toolUseWaiters.delete(relayKey(profile.id, sessionID))
     }
@@ -2225,12 +2304,16 @@ export class ClaudeBridgeManager {
         const approvalsNeeded =
           !ephemeral && Boolean(bridge.assertPermission) && (effectiveMode === "default" || effectiveMode === "accept-edits")
         // Throwaway title/generate runs never touch the main turn's approvals.
+        // Claude in Chrome on request: until the thread has it, Claude gets `use_browser`.
+        const offerBrowser = !ephemeral && Boolean(bridge.assertPermission) && !session.chrome && !session.chromeByDefault
         if (!ephemeral) {
           if (approvalsNeeded) bridge.approvalKeys.add(relayKey(activeProfile.id, sessionID))
           else bridge.approvalKeys.delete(relayKey(activeProfile.id, sessionID))
+          if (offerBrowser) bridge.browserKeys.add(relayKey(activeProfile.id, sessionID))
+          else bridge.browserKeys.delete(relayKey(activeProfile.id, sessionID))
         }
         let relayConfigPath: string | null = null
-        if ((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded) {
+        if ((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded || offerBrowser) {
           const key = relayKey(activeProfile.id, sessionID)
           let startError: unknown
           try {
@@ -2691,6 +2774,10 @@ export class ClaudeBridgeManager {
                 return closed
               },
 
+              queueFollowUp(message) {
+                if (!closed) steerMessages.push(message)
+              },
+
               call(toolName, args, signal) {
                 if (closed) return Promise.resolve(relayError("The Claude turn has already ended."))
                 if (!toolsAllowed) {
@@ -2860,6 +2947,10 @@ export class ClaudeBridgeManager {
 
                 if (!ephemeral && typeof msg?.session_id === "string" && msg.session_id.length > 0) {
                   bridge.setStoredClaudeSessionId(activeProfile, sessionID, msg.session_id)
+                }
+                if (!ephemeral && msg?.type === "system" && msg.subtype === "init" && Array.isArray(msg.tools) && !session.chrome) {
+                  // The profile's own Claude Code setting ("Enabled by default") loaded the browser.
+                  session.chromeByDefault = msg.tools.some((t: unknown) => String(t).startsWith("mcp__claude-in-chrome__"))
                 }
 
                 if (msg?.type === "rate_limit_event") {
