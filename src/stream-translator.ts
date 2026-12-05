@@ -164,6 +164,8 @@ export class ClaudeStreamTranslator {
   /** Each task's current run, and runs already closed: a late notice for them changes nothing. */
   private readonly currentRun = new Map<string, string>()
   private readonly closedRuns = new Set<string>()
+  /** Runs whose start (or resume) line was written. */
+  private readonly announcedRuns = new Set<string>()
   /** Claude Code's latest background task list (raw task ids), and a recheck when a grace ends. */
   private lastListed?: Set<string>
   private graceTimer?: ReturnType<typeof setTimeout>
@@ -750,7 +752,8 @@ export class ClaudeStreamTranslator {
           })
           this.activityChanged()
         }
-        if (isAgent) {
+        if (isAgent && !(runId && this.announcedRuns.has(runId))) {
+          if (runId) this.announcedRuns.add(runId)
           const detail = desc && desc !== label ? `: ${truncate(desc, MAX_PROGRESS_SNIPPET)}` : ""
           this.queueProgress(`▸ Subagent ${label} ${resumed ? "resumed" : "started"}${mode}${detail}`)
         }
@@ -765,8 +768,7 @@ export class ClaudeStreamTranslator {
       case "task_progress": {
         if (!toolUseId) return
         this.knownTasks.add(toolUseId)
-        // A run seen here first (its start missed) is its current run.
-        if (runId && !this.currentRun.has(toolUseId)) this.currentRun.set(toolUseId, runId)
+        if (runId) this.advanceRun(toolUseId, runId, true)
         // An agent seen without its start gets its name here (now or for its later entry).
         if (typeof msg.subagent_type === "string" && msg.subagent_type) {
           this.registerAgent(toolUseId, { subagent_type: msg.subagent_type, description: msg.description })
@@ -811,6 +813,26 @@ export class ClaudeStreamTranslator {
     }
   }
 
+  /**
+   * A run of a task seen through progress or the task list. The first one known becomes its
+   * current run; a newer run of a finished agent means it was woken again (its own task_started
+   * may come later, or never): it is back in Running now with one resume line.
+   */
+  private advanceRun(key: string, runId: string, isAgent: boolean): void {
+    const current = this.currentRun.get(key)
+    if (current === runId) return
+    this.currentRun.set(key, runId)
+    if (!current) return
+    this.taskStatus.delete(key)
+    const prev = this.finished.get(key)
+    if (!isAgent || !prev || this.running.has(key) || this.announcedRuns.has(runId)) return
+    this.finished.delete(key)
+    this.running.set(key, { ...prev, startedAt: this.now(), tools: 0, lastAction: undefined, background: true })
+    this.announcedRuns.add(runId)
+    this.queueProgress(`▸ Subagent ${this.labelFor(key)} resumed in background`)
+    this.activityChanged()
+  }
+
   private finishLine(kind: string, id: string | null, status: string, durationMs: number | undefined, tools: number | undefined, text: string | undefined): void {
     const label = kind === "Subagent" ? ` ${id ? this.labelFor(id) : "subagent"}` : ""
     const stats = [
@@ -840,9 +862,8 @@ export class ClaudeStreamTranslator {
         this.ownedTasks.add(id)
       }
       listed.add(id)
-      // A run seen here first (its start missed) is its current run.
       const key = this.taskIds.get(id) ?? id
-      if (typeof task.run_id === "string" && task.run_id && !this.currentRun.has(key)) this.currentRun.set(key, task.run_id)
+      if (typeof task.run_id === "string" && task.run_id && !this.ownedTasks.has(id)) this.advanceRun(key, task.run_id, isAgentTask(task))
     }
     this.lastListed = listed
     this.pruneUnlisted()

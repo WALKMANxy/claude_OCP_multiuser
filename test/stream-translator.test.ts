@@ -544,6 +544,26 @@ describe("ClaudeStreamTranslator", () => {
       expect(published).toBe(before)
     })
 
+    test("a resume seen only through the task list and progress still shows, with one line", () => {
+      for (const lateStart of [false, true]) {
+        const { parts, feed, translator } = setup()
+        feed(
+          { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", run_id: "r1", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+          { type: "system", subtype: "task_notification", tool_use_id: "ag", task_id: "A", run_id: "r1", status: "completed", summary: "first" },
+          { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", run_id: "r2", task_type: "local_agent", subagent_type: "general-purpose" }] },
+        )
+        if (lateStart) feed({ type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", run_id: "r2", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true })
+        feed({ type: "system", subtype: "task_progress", tool_use_id: "ag", task_id: "A", run_id: "r2", subagent_type: "general-purpose", last_tool_name: "Read", usage: { tool_uses: 1 } })
+        expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
+        feed({ type: "system", subtype: "task_notification", tool_use_id: "ag", task_id: "A", run_id: "r2", status: "completed", summary: "second" })
+        expect(lines(parts)).toBe(
+          "▸ Subagent general-purpose started in background\n✓ Subagent general-purpose completed: first\n" +
+          "▸ Subagent general-purpose resumed in background\n✓ Subagent general-purpose completed · 1 tool: second\n",
+        )
+        expect(translator.activity).toEqual([])
+      }
+    })
+
     test("an agent woken again after it finished says resumed", () => {
       const { parts, feed, translator } = setup()
       feed(
