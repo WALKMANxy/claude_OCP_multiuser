@@ -1612,6 +1612,19 @@ export class ClaudeBridgeManager {
     session.codeMode = entry?.codeMode !== false
   }
 
+  /**
+   * Called by the context hook before it filters OpenCode's tools for a request: a thread that
+   * isn't mid-turn re-reads its settings from disk, so the tool filter and the spawn agree.
+   * A running or relayed turn keeps the settings it started with.
+   */
+  syncTurnSettings(profileId: string, sessionID: string): void {
+    const profile = this.profiles.get(profileId)
+    if (!profile) return
+    const session = this.getOrCreateSession(sessionID, profile)
+    if (session.activeProc || this.relayTurns.has(relayKey(profileId, sessionID))) return
+    this.refreshSessionSettings(session)
+  }
+
   /** Persists the Code Mode toggle; only "off" is stored (on is the default). */
   storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
     this.updateSettings(profile, sessionID, (entry) => {
@@ -2141,9 +2154,6 @@ export class ClaudeBridgeManager {
         const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
-        if (requestKind === "primary" && !session.activeProc && !bridge.relayTurns.has(relayKey(activeProfile.id, sessionID))) {
-          bridge.refreshSessionSettings(session)
-        }
         const startGeneration = session.generation
         const promptMessages = options.prompt ?? []
 

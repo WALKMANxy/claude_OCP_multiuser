@@ -775,6 +775,22 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
     expect(claudeCtxInput.tools).toEqual({})
     expect(claudeCtxInput.messages[0].content).toEqual([{ type: "text", text: "hi" }])
 
+    // Code Mode switched in another OpenCode location (only the profile's file knows): the
+    // hook's tool filter follows the file before the request goes out.
+    const settingsFile = join(tempRoot, ".claude2", "opencode-session-settings.json")
+    const hookTools = () => ({ subagent: { description: "delegate", input: {} }, bash: { description: "run", input: {} } })
+    const firstTurn: any = { sessionID: "s-cm", model: { providerID: "claude2", id: "claude-opus-5-5" }, system: [], messages: [], tools: hookTools() }
+    contextHook.fn(firstTurn)
+    expect(Object.keys(firstTurn.tools)).toEqual(["subagent"])
+    writeFileSync(settingsFile, JSON.stringify({ "s-cm": { codeMode: false } }))
+    const offTurn: any = { sessionID: "s-cm", model: { providerID: "claude2", id: "claude-opus-5-5" }, system: [], messages: [], tools: hookTools() }
+    contextHook.fn(offTurn)
+    expect(offTurn.tools).toEqual({})
+    writeFileSync(settingsFile, JSON.stringify({}))
+    const onTurn: any = { sessionID: "s-cm", model: { providerID: "claude2", id: "claude-opus-5-5" }, system: [], messages: [], tools: hookTools() }
+    contextHook.fn(onTurn)
+    expect(Object.keys(onTurn.tools)).toEqual(["subagent"])
+
     const otherCtxInput: any = {
       sessionID: "s1",
       model: { providerID: "openai", id: "gpt-5" },

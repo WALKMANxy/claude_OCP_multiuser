@@ -493,6 +493,8 @@ export default Plugin.define({
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
+          // Settings may have changed in another OpenCode location: read them before filtering.
+          bridge.syncTurnSettings(profileId, input.sessionID)
           // In Pure Claude nothing is relayed: skip building the snapshot (the request that
           // follows turning Code Mode on builds it).
           if (bridge.isCodeModeEnabled(profileId, input.sessionID)) {
