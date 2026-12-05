@@ -95,7 +95,9 @@ function buildModelEntries(providerID: string, bridgeGeneration: string): any[] 
     settings: { claudeMultiuserBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      // "pdf": OpenCode only passes PDF attachments to models that declare it; the bridge saves
+      // them in the profile's folder and Claude Code's Read tool opens them.
+      input: ["text", "image", "pdf"],
       output: ["text"],
     },
     variants: VARIANTS.map((v) => ({ id: v.id })),
