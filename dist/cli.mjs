@@ -1,7 +1,8 @@
 import * as childProcess from "node:child_process";
-import { readFileSync, statSync, readdirSync, lstatSync, mkdirSync, chmodSync, realpathSync, unlinkSync, existsSync, rmSync, openSync, constants, writeSync, closeSync, fsyncSync, renameSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { win32, posix, resolve, join, isAbsolute, normalize, dirname, parse, basename, relative } from "node:path";
+import { execFileSync } from "node:child_process";
+import { readFileSync, statSync, existsSync, mkdirSync, chmodSync, readdirSync, lstatSync, realpathSync, unlinkSync, rmSync, openSync, constants, writeSync, closeSync, fsyncSync, renameSync, writeFileSync } from "node:fs";
+import { homedir, userInfo, tmpdir } from "node:os";
+import { win32, posix, relative, resolve, isAbsolute, join, normalize, dirname, parse, basename } from "node:path";
 import * as process$1 from "node:process";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
@@ -45,7 +46,10 @@ const CLAUDE_FOREIGN_AUTH_ENV_KEYS = [
   "ANTHROPIC_BEDROCK_BASE_URL",
   "ANTHROPIC_VERTEX_BASE_URL",
   "ANTHROPIC_FOUNDRY_BASE_URL",
-  "ANTHROPIC_FOUNDRY_API_KEY"
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_RESOURCE",
+  "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+  "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
 ];
 function scrubForeignAuthEnv(env) {
   for (const key of CLAUDE_FOREIGN_AUTH_ENV_KEYS) deleteEnvCaseInsensitive(env, key);
@@ -402,7 +406,7 @@ function resolveClaudeBinary(options) {
 }
 function quoteCmdExeToken(value) {
   if (value === "") return '""';
-  if (/[\s"&|<>^()%!]/.test(value)) {
+  if (/[\s"&|<>^()%!,;=]/.test(value)) {
     return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
   }
   return value;
@@ -436,21 +440,73 @@ function spawnResolvedClaude(resolved, args, spawnOptions = {}, spawnFn = childP
   });
 }
 const SECRET_PATTERNS = [
-  /\bBearer\s+\S+/gi,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
   /\bsk-[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bAIza[0-9A-Za-z_-]{20,}/g,
   /\bya29\.[0-9A-Za-z_-]+/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g,
-  /\b((?:api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{8,}/gi
+  // key=value / "key": "value" where the key names a secret, also inside longer names
+  // (access_token, client_secret, ANTHROPIC_API_KEY). Short or plain-word values ("token: expired",
+  // "authorization: required") stay.
+  /(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_.-])*(?:api[_-]?key|token|secret|password|passwd|credentials?|authorization)["']?\s*[:=]\s*["']?)(?!<redacted>)(?=[^\s"',;&]*\d|[^\s"',;&]{16})[^\s"',;&]{8,}/gi
 ];
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-function redactSecrets(text, home = homedir()) {
-  let out = home && home.length > 3 ? text.split(home).join("~") : text;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g;
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function homePattern(home, platform) {
+  if (!home || home.length <= 3) return null;
+  if (platform !== "win32") return new RegExp(`${escapeRegExp(home)}(?![A-Za-z0-9])`, "g");
+  const parts = home.split(/[\\/]+/).filter(Boolean).map(escapeRegExp);
+  return new RegExp(`${parts.join("[\\\\/]+")}(?![A-Za-z0-9])`, "gi");
+}
+function redactSecrets(text, home = homedir(), platform = process.platform) {
+  const homeRe = homePattern(home, platform);
+  let out = homeRe ? text.replace(homeRe, "~") : text;
   for (const re of SECRET_PATTERNS) {
     out = out.replace(re, (match, prefix) => typeof prefix === "string" && match.startsWith(prefix) ? `${prefix}<redacted>` : "<redacted>");
   }
   return out.replace(EMAIL_RE, "<email>");
+}
+function createPrivateDir(dir, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const existed = existsSync(dir);
+  mkdirSync(dir, { recursive: true, mode: 448 });
+  if (platform !== "win32") {
+    try {
+      chmodSync(dir, 448);
+    } catch {
+    }
+    return;
+  }
+  if (existed || isInside(opts.home ?? homedir(), dir)) return;
+  const user = windowsAccount();
+  if (!user) return;
+  try {
+    ;
+    (opts.exec ?? execFileSync)("icacls", [dir, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`], {
+      stdio: "ignore",
+      windowsHide: true,
+      timeout: 1e4
+    });
+  } catch {
+  }
+}
+function isInside(parent, child) {
+  const rel = relative(resolve(parent).toLowerCase(), resolve(child).toLowerCase());
+  return rel === "" || !!rel && !rel.startsWith("..") && !isAbsolute(rel);
+}
+function windowsAccount() {
+  try {
+    const bad = /[\u0000-\u001f":\\/*?<>|]/;
+    const name = userInfo().username;
+    if (!name || bad.test(name)) return null;
+    const domain = process.env.USERDOMAIN;
+    return domain && !bad.test(domain) ? `${domain}\\${name}` : name;
+  } catch {
+    return null;
+  }
 }
 const DEFAULT_AUTO_COMPACT_WINDOW = 4e5;
 const PROFILE_SLUG_REGEX = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -817,7 +873,7 @@ function readRegistry(registryPath) {
 }
 function ensureSecureProfileDir(configDir) {
   const resolved = resolve(configDir);
-  mkdirSync(resolved, { recursive: true, mode: 448 });
+  createPrivateDir(resolved);
   const st = statSync(resolved);
   if (!st.isDirectory()) {
     throw new Error(`Profile config path is not a directory: ${resolved}`);
@@ -1357,7 +1413,7 @@ function parseClaudeAuthStatusOutput(stdout, stderr, code, _profileId, checkedAt
   const cleanErr = stripAnsi(stderr).trim();
   const cleanOut = stripAnsi(stdout).trim();
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    const combined = cleanErr || cleanOut;
+    const combined = redactSecrets(cleanErr || cleanOut);
     if (/\bexpired\b/i.test(combined)) {
       return {
         status: "expired",
@@ -1759,8 +1815,8 @@ class AuthLoginManager {
         );
         return;
       }
-      const echoed = job.submittedCode;
-      const lastLines = redactSecrets(echoed ? job.rollingOutput.split(echoed).join("<code>") : job.rollingOutput).trim().split("\n").filter((line) => line.trim().length > 0).slice(-3).join(" | ");
+      const unechoed = job.submittedCodes.reduce((text, code2) => text.split(code2).join("<code>"), job.rollingOutput);
+      const lastLines = redactSecrets(unechoed).trim().split("\n").filter((line) => line.trim().length > 0).slice(-3).join(" | ");
       this.finalizeJob(
         job,
         "failed",
@@ -1794,6 +1850,7 @@ class AuthLoginManager {
       authUrl: null,
       needsCode: false,
       message: "Starting Claude sign-in...",
+      submittedCodes: [],
       cancelled: false,
       settled: false,
       rollingOutput: "",
@@ -1883,7 +1940,7 @@ class AuthLoginManager {
     job.needsCode = false;
     job.status = "verifying";
     job.message = "Submitting authorization code...";
-    job.submittedCode = trimmed;
+    job.submittedCodes.push(trimmed);
     job.proc.stdin.write(`${trimmed}
 `);
     this.emit(job);
