@@ -18,7 +18,7 @@ This repository implements an OpenCode 2.4+ native multiuser plugin + cross-plat
   - `getProfileAuthStatus` (`claude auth status --json`, fast-paths missing `configDir`, 30s cache) + `AuthLoginManager` (`claude auth login --claudeai`, ANSI-stripped OAuth URL extraction, paste-code stdin submission, POSIX `script` PTY fallback / `tty_required` guidance, `noBrowser` support, cancellation & 180s timeout).
 - **Streaming Bridge, Quota & Hot-Reload (`src/claude-bridge.ts`, `src/usage.ts`, `src/rpc.ts`, `src/index.ts`):**
   - Native `LanguageModelV3` streaming (`--output-format stream-json --verbose --include-partial-messages`), effort variants (`medium`, `low`, `high`, `xhigh`, `max`), `CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000`, persistent `--resume` prompt caching (`<configDir>/opencode-sessions.json`), cross-model plain-text handoff, and safe stream cancellation/teardown (`taskkill /T /F` with `windowsHide: true` on Windows).
-  - Live **Quota & Resets** (`claude -p /usage --output-format json`, 60s TTL cache per profile + `.invalidate()`).
+  - Live **Quota & Resets** (`claude -p /usage --output-format json`, 60s TTL cache per profile + `.invalidate()`), overlaid with the `rate_limit_event` data Claude Code reports on every turn (session and weekly bars update during turns without a `/usage` run; a `usageChanged` RPC event carries it to the GUI; `getLiveQuota` restores it after a GUI reload). A rejected limit ends the turn with a local message naming the limit and its reset time.
   - Dynamic `addProfile`, `removeProfile`, `getAuthStatus`, `loginProfile`, `submitLoginCode`, `cancelLogin`, `setMode`, `setChrome` RPCs + SSE events (`profilesChanged`, `loginProgress`, `authChanged`), dynamic hook registration/disposal before `ctx.provider.reload()`, and debounced `fs.watch` on the registry folder.
   - New sessions default to `auto` (`bypassPermissions`); `plan` is applied automatically for OpenCode's plan agent unless a mode was picked. `Ask` maps to `manual`, which under `claude -p` refuses anything needing approval (effectively read-only).
 - **Stream Translation (`src/stream-translator.ts`):**
@@ -27,15 +27,20 @@ This repository implements an OpenCode 2.4+ native multiuser plugin + cross-plat
   - Tracks the last main-thread API call's usage: that call's input is the real context size (Claude Code's `result.usage` sums every call of a turn).
 - **Turn Handling, Quota & Sessions (`src/claude-bridge.ts`, `src/index.ts`):**
   - Turns end when the CLI exits, not at the first `result` line (Claude Code re-runs the main agent after background subagents); a 15s grace timer ends and kills a CLI that stays alive after its result.
-  - OpenCode request kinds (`x-opencode-request-kind`): `compaction` is answered locally with a plain-text digest (no model call; Claude Code compacts its own session), `title` / `generate` run in a separate `--no-session-persistence` process (titles on Haiku) that never interrupts or enters the resumable session.
-  - Converted compaction parts are tagged so they never count as foreign history; foreign-history detection is what drops the resumable session and its prompt cache.
+  - Compaction is answered in OpenCode's `compaction` hook (`result.summary`, no model call, skips OpenCode's summary-template validation) with a summary in OpenCode's section template; the checkpoint is marked as the profile's own only when Claude had seen everything compacted. A checkpoint made by another model or profile is annotated per request in the `context` hook and handed off once (recorded in `opencode-session-settings.json` only after a completed turn). `title` / `generate` run in a separate `--no-session-persistence` process (titles on Haiku, five-minute cache TTL) that never interrupts or enters the resumable session.
   - When a non-Claude model continues a thread, Claude's provider-executed tool parts (and their results, wherever stored) are flattened to text in the `context` hook so Anthropic/OpenAI protocols can replay them.
   - Attachments in the latest user message are saved under `<tmpdir>/claude-multiuser-attachments/<session>/` (content-addressed) and passed by path with `--add-dir`.
   - Claude in Chrome: per-session toggle passing `--chrome`, persisted in `<configDir>/opencode-session-settings.json`; `/chrome`, `/chrome on|off` chat messages are answered locally. Other `/name ...` messages are sent to `claude -p` raw so Claude Code commands and skills trigger.
-  - Orchestrator prefix (new sessions only) tells Claude to work directly and use subagents only for large, parallelizable work.
+  - Orchestrator prefix (new sessions only) tells Claude to work directly and use subagents only for large, parallelizable work; in Code Mode it also names the relayed tools.
+  - A plugin reload during a turn ends it with a local notice; `CLAUDE_MULTIUSER_DEBUG_STREAM=1` writes each turn's raw stream to `<tmp>/claude-multiuser-debug/<session>.jsonl` (redacted).
+- **Code Mode: OpenCode's tools for Claude (`src/mcp-relay.ts`, `src/code-mode.ts`, `src/claude-bridge.ts`):**
+  - A loopback-only HTTP MCP server (token per profile and thread; `--mcp-config` file in `<configDir>/opencode-mcp/` with a six-hour server `timeout`, `--allowedTools mcp__oc`) offers OpenCode's tools that Claude Code doesn't have (`subagent`, `question`, `execute`, ...) as `mcp__oc__<tool>`; OpenCode's file/shell/search/web tools and internal session tools are not relayed, and `AskUserQuestion` is disallowed while `question` is relayed.
+  - A relayed call ends the current OpenCode step with a regular (non provider-executed) tool call and `finish: tool-calls` without killing `claude -p`; the next `doStream` carrying OpenCode's result hands it to the waiting MCP call and streams on from the same process (output between steps is buffered). Claude's own parallel tools finish within the step first (up to two minutes, then they are closed in the step).
+  - A user message sent while tools run becomes a real follow-up turn on the same Claude session once the turn ends cleanly, streamed into the same reply (messages from every round, files included; Claude distrusts instructions inside tool results). A new message otherwise supersedes the turn; OpenCode's step limit (`toolChoice: none`) and `session.execution.succeeded` end waiting turns; cancelled calls stay parked so a retry doesn't run the tool twice.
+  - Per-session Code Mode setting (default on, persisted like Chrome), popover **Tools** toggle (Pure Claude / Code Mode).
 - **Custom OpenCode Desktop GUI (`src/gui.tsx` → `dist/gui-experimental.cjs`):**
-  - Compact `ComposerPill` (`order: 1000`, status-colored icon + title-case mode).
-  - Popover with status dot + `400k` chip, inline **Sign in** / OAuth progress banner, 2×2 **Approval mode** selector (`Auto`, `Accept edits`, `Ask`, `Plan`; `Auto` while state loads), **Claude in Chrome** Off/On toggle, **Quota & resets** card with progress bars + Refresh, and **Reset session** button.
+  - Compact `ComposerPill` (`order: 1000`): a quota circle (plugin-declared SVG icons, fills with the most-used limit, yellow from 75%, red from 90%, percent in the label from 75%, e.g. `82% · Auto`), else the status-colored icon, plus the mode.
+  - Popover with status dot + `400k` chip, inline **Sign in** / OAuth progress banner, 2×2 **Approval mode** selector (`Auto`, `Accept edits`, `Ask`, `Plan`; `Auto` while state loads), **Tools** (Pure Claude / Code Mode) and **Claude in Chrome** Off/On toggles, **Quota & resets** card (percent used per limit, same colors as the circle) + Refresh, and **Reset session** button.
   - Universal slash commands: `/claude-add-profile [name]`, `/claude-profiles`, `/claude-usage`, `/claude-reset`, `/claude-chrome`.
 - **Bundled Cross-Platform CLI (`src/cli.ts`, `bin/cli.mjs` → `dist/cli.mjs`):**
   - Zero-dependency Node.js CLI (`add`, `login`, `list`, `status`, `remove`, `shim`), LF shebang enforced via `.gitattributes`, Windows `.cmd` and POSIX `0o755` `#!/bin/sh` shims with marker protection.
@@ -43,7 +48,7 @@ This repository implements an OpenCode 2.4+ native multiuser plugin + cross-plat
 ### Automated Verification Status (Windows 11)
 - `npm run typecheck` (`tsc --noEmit`): **0 errors**
 - `npm run build`: **Passed** (`dist/gui-experimental.cjs` 66.85 kB, `dist/cli.mjs` 138.93 kB)
-- `bun test` (Bun v1.4.5): **89 pass, 0 fail** (795 assertions across 9 test suites: `auth`, `binary`, `bridge-turns`, `cli`, `plugin-reload`, `provider`, `registry`, `stream-translator`, `usage`)
+- `bun test` (Bun v1.4.5): **140 pass, 0 fail** (970 assertions across 12 test suites, including `code-mode`, `live-quota` and `b1-small`)
 - Windows note: if `bun` is not on `PATH` and the npm `bun` package refuses to run, copy `~\.bun\bin\bunx.exe` to a scratch folder as `bun.exe` and run `bun.exe test` (same binary, dispatches on its file name).
 
 ### Live Verification (OpenCode Desktop 2.4.4, Claude Code 2.1.332, Windows 11, 4 Dec 2026)
@@ -52,6 +57,15 @@ Run on a signed-in secondary profile in one OpenCode thread across two service r
 - `/chrome on` answered locally without spawning Claude; the next turn used the `claude-in-chrome` tools to open example.com.
 - Prompt caching: the same Claude session (`opencode-sessions.json`) was resumed on every turn, including after both restarts; each turn's first call read the previous turn's full context from cache (e.g. 30,635 read / 1,078 written) and later calls only wrote ~100 tokens.
 - Context size: a turn with three `Bash` calls recorded ~32k input tokens in OpenCode (last call), not the ~125k sum Claude Code reports in `result.usage`.
+
+### Live Verification of Code Mode (`claude1`, 5 Dec 2026)
+One thread, one Claude session throughout, every step after the first reading the previous context from cache (22k to 34k tokens):
+- `mcp__oc__subagent` (agent `explore`): a real OpenCode child session (`parentID` = the thread) found the file; Claude answered correctly from the background result.
+- The same with `model: "openai/gpt-6.2-sol"`: the child ran on GPT.
+- `mcp__oc__question`: OpenCode's question form appeared; the answer reached Claude in the same turn.
+- A message sent while a question was pending ran as a follow-up turn in the same reply ("Winter", then "WINTER").
+- Pure Claude / Code Mode toggle: Claude saw no `mcp__oc__` tools when off and 4 when on, with no cache rebuild (Claude Code defers MCP tools behind tool search).
+- `/compact` was accepted via the hook and the next turn resumed the same session (a secondary profile, earlier the same day).
 
 ---
 
@@ -122,14 +136,13 @@ Run on a signed-in secondary profile in one OpenCode thread across two service r
    ```
 
 ### Known Limitations & Ideas
-- Claude's subagents run inside the CLI; they show as an `Agent` tool card plus progress lines, not as OpenCode child sessions (mirroring them through the session API would add paid parent wake-ups).
-- `Ask` cannot prompt for approval under `claude -p`; real support would need `--permission-prompt-tool` bridged to OpenCode's permission prompt.
-- OpenCode's own MCP servers and tools are not passed to Claude (the `context` hook clears `tools`); Claude uses each profile's own MCP configuration.
-- A `/name ...` message sent as the first message of a session starts the Claude session without the orchestrator prefix or handoff history.
+- Claude Code's own subagents run inside the CLI (an `Agent` tool card plus progress lines); real OpenCode subagents are available through Code Mode (`mcp__oc__subagent`), which OpenCode runs in the background and reports back as a new message.
+- `Ask` cannot prompt for approval under `claude -p` yet; the plan (B3) is `--permission-prompt-tool mcp__oc__approve` bridged to OpenCode's permission prompt through the Code Mode relay.
+- A `/name ...` message is sent raw only when there is no history to hand off; otherwise it goes as plain text after the handoff.
 
 ### Development Commands
 ```bash
 npm run typecheck   # tsc --noEmit
 npm run build       # builds dist/gui-experimental.cjs + dist/cli.mjs
-bun test            # runs all 9 test suites (89 tests)
+bun test            # runs all 12 test suites (140 tests)
 ```
