@@ -10,9 +10,9 @@ import type {
 } from "@ai-sdk/provider"
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
-import { homedir, tmpdir } from "node:os"
+import { homedir } from "node:os"
 import { basename, extname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import {
@@ -778,6 +778,22 @@ export function attachmentBytes(data: unknown): Uint8Array | string | null {
   return new Uint8Array(Buffer.from(data, "base64"))
 }
 
+/**
+ * Where a thread's attachments go for one profile: inside the profile's own (private) config
+ * folder, never a shared temp folder another local user could pre-create, and named by a hash of
+ * the thread id so no id can escape it.
+ */
+export function attachmentDirFor(configDir: string, sessionID: string): string {
+  return join(configDir, "opencode-attachments", createHash("sha256").update(sessionID).digest("hex").slice(0, 32))
+}
+
+/** Deletes a thread's saved attachments for one profile. */
+export function removeAttachments(configDir: string, sessionID: string): void {
+  try {
+    rmSync(attachmentDirFor(configDir, sessionID), { recursive: true, force: true })
+  } catch {}
+}
+
 /** Writes attachments under `dir` (content-addressed, so re-sent files are not duplicated). */
 export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAttachment {
   return ({ data, mediaType, filename }) => {
@@ -790,8 +806,14 @@ export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAt
     const safeName = rawName.replace(/[^\w.-]+/g, "_").slice(-80) || `attachment${ext}`
     const name = extname(safeName) || !ext ? safeName : `${safeName}${ext}`
     const filePath = join(dir, `${hash}-${name}`)
-    mkdirSync(dir, { recursive: true })
-    if (!existsSync(filePath)) writeFileSync(filePath, payload)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (lstatSync(dir).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
+    try {
+      // "wx": never follow or overwrite whatever is already there (same name = same content).
+      writeFileSync(filePath, payload, { flag: "wx", mode: 0o600 })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err
+    }
     onSaved?.()
     return filePath
   }
@@ -1846,6 +1868,7 @@ export class ClaudeBridgeManager {
       }
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
       removeRelayMcpConfig(sessionID, profile.configDir)
+      removeAttachments(profile.configDir, sessionID)
       this.relay.revokeSession(relayKey(profile.id, sessionID))
       this.toolSnapshots.delete(relayKey(profile.id, sessionID))
       this.approvalKeys.delete(relayKey(profile.id, sessionID))
@@ -2030,7 +2053,7 @@ export class ClaudeBridgeManager {
         }
         const relayedTools = relayConfigPath && relaySnapshot ? [...relaySnapshot.safeToOriginal.values()] : []
 
-        const attachmentDir = join(tmpdir(), "claude-multiuser-attachments", sessionID.replace(/[^\w.-]+/g, "_"))
+        const attachmentDir = attachmentDirFor(activeProfile.configDir, sessionID)
         let savedAttachments = false
         const promptText = buildClaudePrompt(promptMessages, {
           isResuming: Boolean(resumeSessionId),

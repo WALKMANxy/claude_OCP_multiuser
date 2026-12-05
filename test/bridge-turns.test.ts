@@ -16,6 +16,7 @@ import {
   ClaudeBridgeManager,
   ORCHESTRATOR_PREFIX,
   attachmentBytes,
+  attachmentDirFor,
   buildTurnUsage,
   hasUnseenForeignAssistantHistory,
   sanitizeForClaudeModel,
@@ -249,7 +250,11 @@ describe("attachments", () => {
     expect(prompt).toContain("at https://example.com/doc.pdf.")
     const dir = args[args.indexOf("--add-dir") + 1]
     expect(savedPath.startsWith(dir)).toBe(true)
-    rmSync(dir, { recursive: true, force: true })
+    // Private to the profile, never a shared temp folder; the thread id is hashed.
+    expect(dir).toBe(attachmentDirFor(join(root, ".claude1"), "s-attach"))
+    expect(attachmentDirFor("/p", "..")).toMatch(/^[\\/]p[\\/]opencode-attachments[\\/][0-9a-f]{32}$/)
+    bridge.deleteSession("s-attach")
+    expect(existsSync(dir)).toBe(false)
   })
 
   test("decodes base64 and data URLs", () => {
