@@ -33,6 +33,23 @@ function deleteEnvCaseInsensitive(env, target) {
     }
   }
 }
+const CLAUDE_FOREIGN_AUTH_ENV_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_VERTEX_BASE_URL",
+  "ANTHROPIC_FOUNDRY_BASE_URL",
+  "ANTHROPIC_FOUNDRY_API_KEY"
+];
+function scrubForeignAuthEnv(env) {
+  for (const key of CLAUDE_FOREIGN_AUTH_ENV_KEYS) deleteEnvCaseInsensitive(env, key);
+}
 function isAllowedNodeBasename(filePath, pathApi) {
   const base = pathApi.basename(filePath).toLowerCase();
   if (DISALLOWED_NODE_HOSTS.has(base)) return false;
@@ -392,9 +409,9 @@ function quoteCmdExeToken(value) {
 }
 function assertNoCmdNewlines(values) {
   for (const val of values) {
-    if (/[\r\n\0]/.test(val)) {
+    if (/[\r\n\0"%!]/.test(val)) {
       throw new Error(
-        "Arguments containing newline or null characters cannot be passed to a Windows .cmd wrapper"
+        'Arguments containing ", %, !, newline or null characters cannot be passed safely to a Windows .cmd wrapper'
       );
     }
   }
@@ -417,6 +434,23 @@ function spawnResolvedClaude(resolved, args, spawnOptions = {}, spawnFn = childP
     shell: false,
     windowsHide: true
   });
+}
+const SECRET_PATTERNS = [
+  /\bBearer\s+\S+/gi,
+  /\bsk-[A-Za-z0-9_-]{16,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bAIza[0-9A-Za-z_-]{20,}/g,
+  /\bya29\.[0-9A-Za-z_-]+/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g,
+  /\b((?:api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{8,}/gi
+];
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+function redactSecrets(text, home = homedir()) {
+  let out = home && home.length > 3 ? text.split(home).join("~") : text;
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (match, prefix) => typeof prefix === "string" && match.startsWith(prefix) ? `${prefix}<redacted>` : "<redacted>");
+  }
+  return out.replace(EMAIL_RE, "<email>");
 }
 const DEFAULT_AUTO_COMPACT_WINDOW = 4e5;
 const PROFILE_SLUG_REGEX = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -1234,9 +1268,7 @@ async function removeProfileFromRegistry(options) {
 const DEFAULT_AUTH_STATUS_TIMEOUT_MS = 1e4;
 const DEFAULT_LOGIN_TIMEOUT_MS = 18e4;
 const STRIPPED_AUTH_ENV_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_TOKEN",
+  ...CLAUDE_FOREIGN_AUTH_ENV_KEYS,
   "CLAUDE_CONFIG_DIR",
   "DISABLE_TELEMETRY",
   "DISABLE_ERROR_REPORTING"
@@ -1727,7 +1759,8 @@ class AuthLoginManager {
         );
         return;
       }
-      const lastLines = job.rollingOutput.trim().split("\n").filter((line) => line.trim().length > 0).slice(-3).join(" | ");
+      const echoed = job.submittedCode;
+      const lastLines = redactSecrets(echoed ? job.rollingOutput.split(echoed).join("<code>") : job.rollingOutput).trim().split("\n").filter((line) => line.trim().length > 0).slice(-3).join(" | ");
       this.finalizeJob(
         job,
         "failed",
@@ -1850,6 +1883,7 @@ class AuthLoginManager {
     job.needsCode = false;
     job.status = "verifying";
     job.message = "Submitting authorization code...";
+    job.submittedCode = trimmed;
     job.proc.stdin.write(`${trimmed}
 `);
     this.emit(job);
@@ -1920,9 +1954,7 @@ function killUsageChild(proc, platform = process.platform) {
 }
 function buildClaudeUsageEnv(configDir, baseEnv = process.env) {
   const env = { ...baseEnv };
-  deleteEnvCaseInsensitive(env, "ANTHROPIC_API_KEY");
-  deleteEnvCaseInsensitive(env, "ANTHROPIC_AUTH_TOKEN");
-  deleteEnvCaseInsensitive(env, "CLAUDE_CODE_OAUTH_TOKEN");
+  scrubForeignAuthEnv(env);
   deleteEnvCaseInsensitive(env, "CLAUDE_CONFIG_DIR");
   deleteEnvCaseInsensitive(env, "DISABLE_TELEMETRY");
   deleteEnvCaseInsensitive(env, "DISABLE_ERROR_REPORTING");
@@ -2097,7 +2129,7 @@ function createClaudeUsageFetcher(options) {
           env
         });
         if (code !== 0) {
-          const msg = stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`;
+          const msg = redactSecrets(stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`);
           return makeErrorSummary(profileId, now(), msg);
         }
         const summary = parseClaudeUsageOutput(stdout, profileId, now());
@@ -2304,9 +2336,7 @@ function renderWindowsShim(options) {
     "@echo off",
     `@REM ${SHIM_MANAGED_MARKER}${commentSuffix}`,
     "setlocal",
-    'set "ANTHROPIC_API_KEY="',
-    'set "ANTHROPIC_AUTH_TOKEN="',
-    'set "CLAUDE_CODE_OAUTH_TOKEN="',
+    ...CLAUDE_FOREIGN_AUTH_ENV_KEYS.map((key) => `set "${key}="`),
     `set "CLAUDE_CONFIG_DIR=${escapeBatchPercent(configDir)}"`
   ];
   if (typeof options.autoCompactWindow === "number" && Number.isFinite(options.autoCompactWindow) && options.autoCompactWindow > 0) {
@@ -2339,7 +2369,7 @@ function renderPosixShim(options) {
   const lines = [
     "#!/bin/sh",
     `# ${SHIM_MANAGED_MARKER}${commentSuffix}`,
-    "unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN",
+    `unset ${CLAUDE_FOREIGN_AUTH_ENV_KEYS.join(" ")}`,
     `export CLAUDE_CONFIG_DIR=${quotePosixShellArg(configDir)}`
   ];
   if (typeof options.autoCompactWindow === "number" && Number.isFinite(options.autoCompactWindow) && options.autoCompactWindow > 0) {
