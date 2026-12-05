@@ -2386,9 +2386,14 @@ export class ClaudeBridgeManager {
                     const followUpNow = closed && cleanEnd && steerMessages.length > 0 && !ephemeral
                     next.enqueue({ type: "stream-start", warnings: [] })
                     let sawEnd = false
+                    /** Output tokens of the skipped finish: carried into the follow-up's finish. */
+                    let skippedOutput = 0
                     while (buffered.length > 0) {
                       const part = buffered.shift()!
-                      if (followUpNow && part.type === "finish") continue
+                      if (followUpNow && part.type === "finish") {
+                        skippedOutput += part.usage.outputTokens.total ?? 0
+                        continue
+                      }
                       if (part.type === "finish" || part.type === "error") sawEnd = true
                       next.enqueue(part)
                     }
@@ -2411,7 +2416,7 @@ export class ClaudeBridgeManager {
                       const prompt = buildFollowUpPrompt(stepOptions.prompt, [late, ...steerMessages])
                       steerMessages.length = 0
                       unregisterRelay()
-                      pipeFollowUp(next, prompt, 0)
+                      pipeFollowUp(next, prompt, skippedOutput)
                       return
                     }
                     if (closed) {

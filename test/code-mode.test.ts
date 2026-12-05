@@ -530,6 +530,8 @@ describe("follow-up turn fixes", () => {
     // Round 2: another relayed call, then Claude exits while OpenCode runs it.
     const c2 = (bridge as any).handleRelayCall("claude1|f2", "subagent", { n: 2 }, new AbortController().signal)
     const call2 = (await r2).find((p) => p.type === "tool-call")
+    line(procs[0], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
+    line(procs[0], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 7 } } })
     exit(procs[0])
     await c2
     const p3 = [
@@ -546,8 +548,12 @@ describe("follow-up turn fixes", () => {
     expect(prompt).toContain("[Result of the OpenCode tool `subagent`")
     expect(prompt).toContain("round one note")
     expect(prompt).toContain("notes.txt")
+    line(procs[1], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
+    line(procs[1], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } })
     exit(procs[1])
-    await r3
+    const finishes = (await r3).filter((p) => p.type === "finish")
+    expect(finishes).toHaveLength(1)
+    expect(finishes[0].usage.outputTokens.total).toBe(10)
     bridge.disposeAll()
   })
   test("a turn that failed while the tools ran shows its error and starts no follow-up", async () => {
