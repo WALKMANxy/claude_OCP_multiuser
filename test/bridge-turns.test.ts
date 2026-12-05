@@ -440,16 +440,22 @@ describe("prompt transport", () => {
   describe("the turn ends when Claude Code's background work is done", () => {
     const run = async (steps: (proc: any, ended: () => boolean) => Promise<void>, extra: Record<string, unknown> = {}) => {
       let stdinEnded = false
+      let script: Promise<void> = Promise.resolve()
       const bridge = new ClaudeBridgeManager({
         homeDir: root,
         cwd: root,
         resultGraceMs: 50,
+        idleCloseMs: 40,
         ...extra,
         spawnFn: ((_cmd: string, _args: string[]) => {
           const proc = makeFakeProc()
           proc.stdin = new PassThrough()
-          proc.stdin.on("finish", () => (stdinEnded = true))
-          void steps(proc, () => stdinEnded)
+          const end = proc.stdin.end.bind(proc.stdin)
+          proc.stdin.end = (...args: any[]) => {
+            stdinEnded = true
+            return end(...args)
+          }
+          script = steps(proc, () => stdinEnded)
           return proc
         }) as any,
       })
@@ -459,6 +465,7 @@ describe("prompt transport", () => {
           prompt: userPrompt("go"),
         } as any)).stream,
       )
+      await script
       bridge.disposeAll()
       return { parts, ended: () => stdinEnded }
     }
@@ -475,7 +482,7 @@ describe("prompt transport", () => {
         // The subagent's command finishes; Claude Code wakes it, then reports nothing running.
         line(proc, { type: "assistant", parent_tool_use_id: "ag", message: { content: [{ type: "text", text: "sub-done" }] } })
         line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [] })
-        await tick()
+        await tick(100)
         order.push(`after empty list: ${ended() ? "closed" : "open"}`)
         exit(proc)
       })
@@ -483,16 +490,55 @@ describe("prompt transport", () => {
       expect(parts.some((p: any) => p.type === "finish")).toBe(true)
     })
 
-    test("with nothing listed, input closes at the result", async () => {
+    test("with nothing listed, input closes shortly after the result", async () => {
       let closedAtResult = false
       await run(async (proc, ended) => {
         await tick()
         line(proc, { type: "result", subtype: "success", is_error: false, result: "ok" })
-        await tick()
+        await tick(100)
         closedAtResult = ended()
         exit(proc)
       })
       expect(closedAtResult).toBe(true)
+    })
+
+    test("a momentarily empty list doesn't close input when the agent is listed again", async () => {
+      const order: string[] = []
+      await run(async (proc, ended) => {
+        await tick()
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "waiting" })
+        await tick()
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [] })
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent", run_id: "r2" }] })
+        await tick(100)
+        order.push(ended() ? "closed" : "open")
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [] })
+        await tick(100)
+        order.push(ended() ? "closed" : "open")
+        exit(proc)
+      })
+      expect(order).toEqual(["open", "closed"])
+    })
+
+    test("a main-agent rerun cancels a pending close", async () => {
+      let state = ""
+      await run(async (proc, ended) => {
+        await tick()
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "first" })
+        line(proc, { type: "system", subtype: "init" })
+        await tick(100)
+        state = ended() ? "closed" : "open"
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "second" })
+        await tick(100)
+        exit(proc)
+      })
+      expect(state).toBe("open")
+    })
+
+    test("a Claude Code silent before any result is stopped with an error", async () => {
+      const { parts } = await run(async () => {}, { backgroundSilenceMs: 80, execFileFn: () => {} })
+      expect(parts.some((p: any) => p.type === "error" && /no output/.test(String(p.error?.message)))).toBe(true)
     })
 
     test("background work that goes silent ends the turn after the silence limit", async () => {

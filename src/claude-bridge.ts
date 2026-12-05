@@ -130,6 +130,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly resultGraceMs?: number
   /** How long a turn waiting on Claude Code's background work may go without output (tests). */
   readonly backgroundSilenceMs?: number
+  /** How long the background task list must stay empty before input closes (tests). */
+  readonly idleCloseMs?: number
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -343,8 +345,10 @@ export function buildClaudeSpawnEnv(
 
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
 export const RESULT_GRACE_MS = 15_000
-/** A turn waiting on Claude Code's background work ends after this long without any output. */
+/** A turn whose Claude Code produces nothing for this long (no OpenCode tool running) is stopped. */
 export const BACKGROUND_SILENCE_MS = 30 * 60_000
+/** How long Claude Code's background task list must stay empty after a result before input closes. */
+export const IDLE_CLOSE_MS = 1_500
 
 /** JSON with object keys sorted, so equal inputs compare equal whatever their key order. */
 export function canonicalJson(value: unknown): string {
@@ -1318,6 +1322,7 @@ export class ClaudeBridgeManager {
   private readonly maxHandoffChars: number
   private readonly resultGraceMs: number
   private readonly backgroundSilenceMs: number
+  private readonly idleCloseMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1381,6 +1386,7 @@ export class ClaudeBridgeManager {
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.backgroundSilenceMs = options?.backgroundSilenceMs ?? BACKGROUND_SILENCE_MS
+    this.idleCloseMs = options?.idleCloseMs ?? IDLE_CLOSE_MS
     this.onRateLimit = options?.onRateLimit
     this.onActivity = options?.onActivity
     this.assertPermission = options?.assertPermission
@@ -2639,8 +2645,10 @@ export class ClaudeBridgeManager {
             let resultGraceTimer: ReturnType<typeof setTimeout> | undefined
             /** Claude Code's input is closed: it exits once it has nothing left to do. */
             let inputClosed = false
-            /** Ends a turn whose background work went silent (Claude Code reports nothing for long). */
-            let backgroundTimer: ReturnType<typeof setTimeout> | undefined
+            /** Ends a turn whose Claude Code went silent for long (no output, no OpenCode tool running). */
+            let silenceTimer: ReturnType<typeof setTimeout> | undefined
+            /** Closes input once Claude Code has stayed idle briefly (an empty task list can be momentary). */
+            let closeTimer: ReturnType<typeof setTimeout> | undefined
 
             // A Code Mode turn can span several OpenCode steps: each relayed OpenCode tool round
             // ends the current step's stream, and the next step attaches a new one.
@@ -2815,9 +2823,13 @@ export class ClaudeBridgeManager {
                 clearTimeout(resultGraceTimer)
                 resultGraceTimer = undefined
               }
-              if (backgroundTimer) {
-                clearTimeout(backgroundTimer)
-                backgroundTimer = undefined
+              if (silenceTimer) {
+                clearTimeout(silenceTimer)
+                silenceTimer = undefined
+              }
+              if (closeTimer) {
+                clearTimeout(closeTimer)
+                closeTimer = undefined
               }
               if (flushTimer) {
                 clearTimeout(flushTimer)
@@ -3132,6 +3144,8 @@ export class ClaudeBridgeManager {
             })
 
             if (child.stdout) {
+              // Armed once the turn's handlers below are defined.
+              queueMicrotask(() => armSilence())
               rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
               rl.on("line", (line) => {
                 if (closed || terminatedExternally) return
@@ -3173,12 +3187,14 @@ export class ClaudeBridgeManager {
                     // result (or a clean exit) does.
                     if (resultGraceTimer) clearTimeout(resultGraceTimer)
                     resultGraceTimer = undefined
+                    if (closeTimer) clearTimeout(closeTimer)
+                    closeTimer = undefined
                     pendingResult = null
                   }
                   if (approvalsNeeded && !ephemeral) bridge.noteToolUses(relayKey(activeProfile.id, sessionID), msg)
                   translator.handle(msg)
-                  // Waiting on background work after a result: a list update may end it; any other
-                  // output restarts the silence timer.
+                  armSilence()
+                  // Waiting on background work after a result: a task list update may settle it.
                   if (pendingResult && !inputClosed) settleAfterResult()
                   // A relayed call may have been waiting for Claude's own tools to finish.
                   if (relayPending.size > 0 && !flushTimer) scheduleFlush()
@@ -3218,39 +3234,18 @@ export class ClaudeBridgeManager {
                 // afterwards. Finish when the process exits, or after a grace period if it
                 // stays alive with nothing more to say.
                 pendingResult = msg
+                armSilence()
                 settleAfterResult()
               })
             }
 
             /** Closes Claude Code's input; it then exits by itself (the grace timer is the fallback). */
             const closeInput = () => {
-              if (backgroundTimer) clearTimeout(backgroundTimer)
-              backgroundTimer = undefined
               if (inputClosed) return
               inputClosed = true
               try {
                 child.stdin?.end()
               } catch {}
-            }
-
-            /**
-             * After a result: the turn ends once Claude Code's own background task list is empty
-             * (it wakes agents when their work finishes; closing its input earlier makes it stop
-             * that work). Until then only a long silence ends it, or Stop.
-             */
-            const settleAfterResult = () => {
-              if (!pendingResult || closed || finished) return
-              if (!translator.backgroundIdle) {
-                if (backgroundTimer) clearTimeout(backgroundTimer)
-                backgroundTimer = setTimeout(() => {
-                  backgroundTimer = undefined
-                  if (closed || finished || !pendingResult) return
-                  finishFromResult("background_timeout")
-                  bridge.killProc(child)
-                }, bridge.backgroundSilenceMs)
-                return
-              }
-              closeInput()
               if (resultGraceTimer) clearTimeout(resultGraceTimer)
               resultGraceTimer = setTimeout(() => {
                 resultGraceTimer = undefined
@@ -3258,6 +3253,51 @@ export class ClaudeBridgeManager {
                 finishFromResult("result_timeout")
                 bridge.killProc(child)
               }, bridge.resultGraceMs)
+            }
+
+            /**
+             * After a result: input closes once Claude Code's own background task list has stayed
+             * empty for a moment (it wakes agents when their work finishes, and closing its input
+             * earlier makes it stop that work; a resumed agent can be listed again right after an
+             * empty list). Work listed again, or the main agent running again, keeps it open.
+             */
+            const settleAfterResult = () => {
+              if (!pendingResult || closed || finished || inputClosed) return
+              if (!translator.backgroundIdle) {
+                if (closeTimer) clearTimeout(closeTimer)
+                closeTimer = undefined
+                return
+              }
+              if (closeTimer) return
+              closeTimer = setTimeout(() => {
+                closeTimer = undefined
+                if (pendingResult && translator.backgroundIdle && !closed && !finished) closeInput()
+              }, bridge.idleCloseMs)
+            }
+
+            /**
+             * A Claude Code that produces nothing for long (while no relayed OpenCode tool is still
+             * running for it) is stopped: no turn waits forever on an open input.
+             */
+            const armSilence = () => {
+              if (silenceTimer) clearTimeout(silenceTimer)
+              silenceTimer = setTimeout(() => {
+                silenceTimer = undefined
+                if (closed || finished) return
+                if ([...relayPending.values()].some((pending) => !pending.resolved)) return armSilence()
+                if (pendingResult) {
+                  finishFromResult("silence_timeout")
+                } else {
+                  finished = true
+                  translator.finalize("failed")
+                  const text = "Claude Code produced no output for a long time, so this turn was stopped."
+                  if (!ephemeral) session.lastError = text
+                  safeEnqueue({ type: "error", error: new Error(text) })
+                  safeClose()
+                }
+                bridge.killProc(child)
+              }, bridge.backgroundSilenceMs)
+              silenceTimer.unref?.()
             }
 
             const finishFromResult = (rawFallback: string, allowFollowUp = true) => {
