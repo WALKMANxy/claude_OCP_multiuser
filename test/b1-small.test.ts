@@ -1,7 +1,7 @@
 import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
@@ -129,5 +129,26 @@ describe("stream debug log", () => {
 
   test("redaction drops signatures and env, caps strings", () => {
     expect(redactForDebug({ signature: "x", env: { A: "1" }, keep: "y" })).toEqual({ keep: "y" })
+  })
+
+  test("redaction masks tokens, keys and emails but keeps ids", () => {
+    const out = JSON.stringify(
+      redactForDebug({
+        a: "Authorization: Bearer abc.def.ghi",
+        b: "key sk-ant-oat01-AAAAAAAAAAAAAAAAAAAA and ghp_BBBBBBBBBBBBBBBBBBBBBBBB",
+        c: 'token="zzzzzzzzzzzz" user me@example.com',
+        id: "a555b327-525c-4ce4-ab36-ac550c66466f",
+      }),
+    )
+    for (const s of ["abc.def", "sk-ant", "ghp_", "zzzzzzzz", "me@example.com"]) expect(out).not.toContain(s)
+    expect(out).toContain("a555b327-525c-4ce4-ab36-ac550c66466f")
+  })
+
+  test.skipIf(process.platform === "win32")("refuses a pre-created folder another user could read", () => {
+    mkdirSync(join(root, "claude-multiuser-debug"), { mode: 0o755 })
+    chmodSync(join(root, "claude-multiuser-debug"), 0o755)
+    const log = openStreamDebugLog("s2", { CLAUDE_MULTIUSER_DEBUG_STREAM: "1" }, root)!
+    log.exit(0)
+    expect(existsSync(log.path)).toBe(false)
   })
 })
