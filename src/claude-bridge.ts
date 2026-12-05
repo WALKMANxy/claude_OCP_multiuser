@@ -38,7 +38,6 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import {
   RELAY_TOOL_PREFIX,
   buildRelayToolSnapshot,
-  extractSteerAfterResults,
   buildFollowUpPrompt,
   steerMessagesAfterResults,
   extractToolResultsFromPrompt,
@@ -155,6 +154,8 @@ interface RelayTurnHandle {
   readonly detached: boolean
   /** The Claude process has finished (it may have, while OpenCode ran the tools). */
   readonly ended: boolean
+  /** Messages the user sent during earlier tool rounds, not yet given to Claude. */
+  readonly pendingSteers: readonly any[]
   /**
    * The next step: hands OpenCode's results to the waiting MCP calls and streams on.
    * `steers` (messages the user sent while the tools ran) are kept for a real follow-up turn on
@@ -1816,7 +1817,7 @@ export class ClaudeBridgeManager {
         const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
-        const promptMessages = options.prompt ?? []
+        let promptMessages = options.prompt ?? []
 
         if (requestKind === "compaction") {
           // Claude Code keeps the full context in its own resumable session and compacts it
@@ -1850,16 +1851,20 @@ export class ClaudeBridgeManager {
           const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
           if (relayTurn && relayTurn.dispatched.size > 0) {
             const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
-            const steer = results.size > 0 ? extractSteerAfterResults(promptMessages, relayTurn.dispatched) : undefined
-            // If Claude already finished while the tools ran, a new user message can't ride along
-            // with a result: it starts a new (resumed) turn below, which carries the results.
-            if (results.size > 0 && !(relayTurn.ended && steer)) {
-              const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched)
+            const steers = results.size > 0 ? steerMessagesAfterResults(promptMessages, relayTurn.dispatched) : []
+            const allSteers = [...relayTurn.pendingSteers, ...steers]
+            // If Claude already finished while the tools ran, the user's messages (from any tool
+            // round, files included) can't follow the turn: they start a new (resumed) turn below,
+            // which also carries the late results.
+            if (results.size > 0 && !(relayTurn.ended && allSteers.length > 0)) {
               return {
                 stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
               }
             }
-            if (results.size > 0) lateRelayResults = formatLateRelayResults(promptMessages, results)
+            if (results.size > 0) {
+              lateRelayResults = formatLateRelayResults(promptMessages, results)
+              promptMessages = buildFollowUpPrompt(promptMessages, allSteers)
+            }
           }
           // Anything else supersedes a running or waiting turn.
           if (relayTurn || session.activeProc) bridge.interruptSession(sessionID, activeProfile.id)
@@ -2312,6 +2317,9 @@ export class ClaudeBridgeManager {
               },
               get ended() {
                 return closed
+              },
+              get pendingSteers() {
+                return steerMessages
               },
               call(toolName, args, signal) {
                 if (closed) return Promise.resolve(relayError("The Claude turn has already ended."))

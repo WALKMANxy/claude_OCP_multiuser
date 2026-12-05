@@ -513,4 +513,41 @@ describe("follow-up turn fixes", () => {
     expect(spawns).toHaveLength(1)
     bridge.disposeAll()
   })
+  test("after Claude exited, a file-only message or one from an earlier round still starts the resumed turn", async () => {
+    const file = { type: "file", data: "aGk=", mediaType: "text/plain", filename: "notes.txt" }
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "f2", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    // Round 1: a relayed call; the user sends a text message while it runs.
+    const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f2" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "init", session_id: "cs-f2" })
+    const c1 = (bridge as any).handleRelayCall("claude1|f2", "subagent", { n: 1 }, new AbortController().signal)
+    const call1 = (await r1).find((p) => p.type === "tool-call")
+    const p2 = marked(call1.toolCallId, [user("round one note")])
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f2" }, prompt: p2 } as any)).stream)
+    await c1
+    // Round 2: another relayed call, then Claude exits while OpenCode runs it.
+    const c2 = (bridge as any).handleRelayCall("claude1|f2", "subagent", { n: 2 }, new AbortController().signal)
+    const call2 = (await r2).find((p) => p.type === "tool-call")
+    exit(procs[0])
+    await c2
+    const p3 = [
+      ...p2,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call2.toolCallId, toolName: "subagent", input: {} }], providerOptions: { claude1: { claudeMultiuser: true } } },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call2.toolCallId, toolName: "subagent", output: { type: "text", value: "r2" } }] },
+      { role: "user", content: [file] },
+    ]
+    const r3 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f2" }, prompt: p3 } as any)).stream)
+    await tick(20)
+    expect(spawns).toHaveLength(2)
+    const prompt = spawns[1][spawns[1].indexOf("-p") + 1]
+    expect(spawns[1]).toContain("--resume")
+    expect(prompt).toContain("[Result of the OpenCode tool `subagent`")
+    expect(prompt).toContain("round one note")
+    expect(prompt).toContain("notes.txt")
+    exit(procs[1])
+    await r3
+    bridge.disposeAll()
+  })
 })
