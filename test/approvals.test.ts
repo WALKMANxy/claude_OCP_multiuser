@@ -225,3 +225,40 @@ describe("default ask for Claude's approval actions", () => {
     expect(rules).toHaveLength(1)
   })
 })
+
+describe("approval review fixes (saves, guard, agent)", () => {
+  test("Always never saves wildcard, search-pattern or truncated resources", () => {
+    expect(permissionRequestsFor("Bash", { command: "rm -rf build/*" })[0].save).toEqual([])
+    expect(permissionRequestsFor("Bash", { command: "git push origin dev" })[0].save).toEqual(["git push origin dev"])
+    expect(permissionRequestsFor("Glob", { pattern: "**/*" })[0]).toMatchObject({ resources: ["**/*"], save: [] })
+    expect(permissionRequestsFor("Grep", { pattern: "x", path: "/repo/src" })[0].save).toEqual(["/repo/src"])
+    expect(permissionRequestsFor("WebFetch", { url: "https://a.example/?q=1" })[0].save).toEqual([])
+    expect(permissionRequestsFor("mcp__x__y", { data: "a".repeat(600) })[0].save).toEqual([])
+  })
+
+  test("a narrower claude.* rule of the user keeps the default ask", () => {
+    const rules: any[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "claude.*", resource: "*.env", effect: "deny" },
+    ]
+    expect(insertDefaultAsk(rules, "claude.*")).toBe(true)
+    expect(rules.map((r) => `${r.action}:${r.resource}:${r.effect}`)).toEqual(["*:*:allow", "claude.*:*:ask", "claude.*:*.env:deny"])
+    const own: any[] = [{ action: "*", resource: "*", effect: "allow" }, { action: "claude.*", resource: "*", effect: "allow" }]
+    expect(insertDefaultAsk(own, "claude.*")).toBe(false)
+  })
+
+  test("approvals are evaluated under the turn's agent", async () => {
+    const { bridge, procs, asked } = makeBridge(async () => {})
+    bridge.setMode("g1", "claude1", "default")
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll(
+      (await lm.doStream({ headers: { "x-opencode-session-id": "g1", "x-opencode-agent": "build" }, prompt: [user("go")] } as any)).stream,
+    )
+    await tick()
+    await (bridge as any).handleRelayCall("claude1|g1", "approve", { tool_name: "Bash", input: { command: "ls" } }, new AbortController().signal)
+    expect(asked[0].agent).toBe("build")
+    exit(procs[0])
+    await reading
+    bridge.disposeAll()
+  })
+})

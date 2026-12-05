@@ -324,8 +324,15 @@ function str(v: unknown): string | undefined {
 export function permissionRequestsFor(toolName: string, input: unknown): PermissionRequest[] {
   const i = (input && typeof input === "object" ? input : {}) as Record<string, unknown>
   const metadata = { claudeTool: toolName }
-  const one = (kind: string, resource: string | undefined): PermissionRequest[] => [
-    { action: `claude.${kind}`, resources: [resource ?? ""], save: resource ? [resource] : [], metadata },
+  // "Always" saves the resource as an OpenCode wildcard pattern, which has no escaping: save
+  // only concrete values (no `*` or `?`), else the choice applies once.
+  const one = (kind: string, resource: string | undefined, saveable = true): PermissionRequest[] => [
+    {
+      action: `claude.${kind}`,
+      resources: [resource ?? ""],
+      save: saveable && resource && !/[*?]/.test(resource) ? [resource] : [],
+      metadata,
+    },
   ]
   switch (toolName) {
     case "Bash":
@@ -340,17 +347,19 @@ export function permissionRequestsFor(toolName: string, input: unknown): Permiss
       return one("read", str(i.file_path))
     case "Glob":
     case "Grep":
-      return one("read", str(i.path) ?? str(i.pattern))
+      // A search pattern (e.g. `**/*`) must never become a saved read rule: save only a path.
+      return str(i.path) ? one("read", str(i.path)) : one("read", str(i.pattern), false)
     case "WebFetch":
       return one("fetch", str(i.url))
     case "WebSearch":
       return one("search", str(i.query))
     default: {
-      let summary = ""
+      let full = ""
       try {
-        summary = JSON.stringify(input ?? {}).slice(0, 500)
+        full = JSON.stringify(input ?? {})
       } catch {}
-      return one(toolName.replace(/[^\w-]+/g, "_").toLowerCase(), summary)
+      // A truncated summary is not saved (it would cover other inputs with the same start).
+      return one(toolName.replace(/[^\w-]+/g, "_").toLowerCase(), full.slice(0, 500), full.length <= 500)
     }
   }
 }
@@ -371,7 +380,9 @@ export function insertDefaultAsk(
   permissions: { action: string; resource: string; effect: "allow" | "deny" | "ask" }[],
   action: string,
 ): boolean {
-  if (permissions.some((r) => r.action === action)) return false
+  // Only the user's own catch-all for these actions replaces the default; narrower rules
+  // (e.g. deny `*.env`) keep it.
+  if (permissions.some((r) => r.action === action && r.resource === "*")) return false
   const catchAll = permissions.findIndex((r) => r.action === "*" && r.resource === "*" && r.effect === "allow")
   if (catchAll < 0) return false
   permissions.splice(catchAll + 1, 0, { action, resource: "*", effect: "ask" })

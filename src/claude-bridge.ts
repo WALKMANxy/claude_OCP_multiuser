@@ -133,6 +133,7 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
    */
   readonly assertPermission?: (input: {
     readonly sessionID: string
+    readonly agent?: string
     readonly action: string
     readonly resources: string[]
     readonly save?: string[]
@@ -169,6 +170,8 @@ interface ManagedSession {
 /** A Claude turn that can span several OpenCode steps (one per relayed OpenCode tool round). */
 interface RelayTurnHandle {
   readonly profileId: string
+  /** The OpenCode agent the turn runs under (its permission rules apply to approvals). */
+  readonly agent: string
   /** Relayed calls sent to OpenCode in the step that just ended, awaiting their results. */
   readonly dispatched: ReadonlySet<string>
   /** A relayed tool call from Claude Code (through the MCP relay). */
@@ -1661,7 +1664,7 @@ export class ClaudeBridgeManager {
    * Claude Code's approval request (`--permission-prompt-tool`): OpenCode's own permission prompt
    * decides, with the user's OpenCode permission rules applied.
    */
-  private async handleApproval(key: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
+  private async handleApproval(key: string, args: unknown, signal: AbortSignal, agent?: string): Promise<McpCallToolResult> {
     const a = (args && typeof args === "object" ? args : {}) as { tool_name?: unknown; input?: unknown }
     const toolName = typeof a.tool_name === "string" ? a.tool_name : "tool"
     const answer = (allowed: boolean, message?: string): McpCallToolResult => ({
@@ -1678,6 +1681,7 @@ export class ClaudeBridgeManager {
     for (const request of permissionRequestsFor(toolName, a.input)) {
       const asserted = this.assertPermission({
         sessionID,
+        ...(agent ? { agent } : {}),
         action: request.action,
         resources: request.resources,
         ...(request.save.length > 0 ? { save: request.save } : {}),
@@ -1712,7 +1716,7 @@ export class ClaudeBridgeManager {
     const turn = this.relayTurns.get(key)
     if (safeName === APPROVE_TOOL && this.approvalKeys.has(key)) {
       if (!turn) return Promise.resolve({ content: [{ type: "text", text: permissionAnswer(false, {}, "No active Claude turn.") }] })
-      return this.handleApproval(key, args, signal)
+      return this.handleApproval(key, args, signal, turn.agent)
     }
     const original = this.codeModeForKey(key) ? this.toolSnapshots.get(key)?.safeToOriginal.get(safeName) : undefined
     if (!turn) {
@@ -2417,6 +2421,7 @@ export class ClaudeBridgeManager {
 
             const relayHandle: RelayTurnHandle = {
               profileId: activeProfile.id,
+              agent,
               dispatched,
               get detached() {
                 return !ctrl && dispatched.size > 0
