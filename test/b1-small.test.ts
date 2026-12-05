@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager } from "../src/claude-bridge.js"
-import { openStreamDebugLog, redactForDebug } from "../src/debug-stream.js"
+import { openStreamDebugLog, redactForDebug, redactSecrets } from "../src/debug-stream.js"
 
 function makeFakeProc() {
   const proc = new EventEmitter() as any
@@ -59,7 +59,7 @@ function makeBridge(onSpawn: (proc: any, args: string[], opts: any) => void, env
     platform: "linux",
     execFileFn: (() => {}) as any,
     spawnFn: ((_cmd: string, args: string[], opts: any) => {
-      const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+      const proc = capturePrompt(makeFakeProc(), args)
       spawns.push({ args, opts })
       queueMicrotask(() => onSpawn(proc, args, opts))
       return proc
@@ -136,12 +136,22 @@ describe("stream debug log", () => {
       redactForDebug({
         a: "Authorization: Bearer abc.def.ghi",
         b: "key sk-ant-oat01-AAAAAAAAAAAAAAAAAAAA and ghp_BBBBBBBBBBBBBBBBBBBBBBBB",
-        c: 'token="zzzzzzzzzzzz" user me@example.com',
+        c: 'token="zzzz1234zzzz" user me@example.com',
         id: "a555b327-525c-4ce4-ab36-ac550c66466f",
       }),
     )
     for (const s of ["abc.def", "sk-ant", "ghp_", "zzzzzzzz", "me@example.com"]) expect(out).not.toContain(s)
     expect(out).toContain("a555b327-525c-4ce4-ab36-ac550c66466f")
+  })
+
+  test("redaction covers secret names inside longer keys, Basic auth and the Windows home in any form", () => {
+    const r = (s: string) => redactSecrets(s, "C:\\Users\\alice", "win32")
+    expect(r("access_token=abcdefghijklmnop&refresh_token=qrstu12345")).toBe("access_token=<redacted>&refresh_token=<redacted>")
+    expect(r("ANTHROPIC_API_KEY=whatever123456")).toBe("ANTHROPIC_API_KEY=<redacted>")
+    expect(r("Authorization: Basic dXNlcjpwYXNzd29yZA==")).not.toContain("dXNlcjpw")
+    expect(r("c:/users/ALICE/x and C:\\Users\\alice2")).toBe("~/x and C:\\Users\\alice2")
+    // Ordinary error words stay readable.
+    expect(r("token: expired; authorization: required")).toBe("token: expired; authorization: required")
   })
 
   test.skipIf(process.platform === "win32")("refuses a pre-created folder another user could read", () => {

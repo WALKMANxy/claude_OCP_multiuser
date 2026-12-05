@@ -18,6 +18,7 @@ import {
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, normalize, parse, relative, resolve } from "node:path"
+import { createPrivateDir } from "./private-fs.js"
 import type { ClaudeProfileInfo } from "./rpc.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
@@ -631,7 +632,8 @@ export function readRegistry(registryPath: string): ClaudeMultiuserRegistry {
 /** Ensures a profile config directory exists with secure `0o700` permissions on POSIX. */
 export function ensureSecureProfileDir(configDir: string): void {
   const resolved = resolve(configDir)
-  mkdirSync(resolved, { recursive: true, mode: 0o700 })
+  // A new profile folder outside the user's own folder is made private on Windows too.
+  createPrivateDir(resolved)
   const st = statSync(resolved)
   if (!st.isDirectory()) {
     throw new Error(`Profile config path is not a directory: ${resolved}`)

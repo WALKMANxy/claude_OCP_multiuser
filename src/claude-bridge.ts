@@ -325,6 +325,18 @@ export function buildClaudeSpawnEnv(
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
 export const RESULT_GRACE_MS = 15_000
 
+/** JSON with object keys sorted, so equal inputs compare equal whatever their key order. */
+export function canonicalJson(value: unknown): string {
+  const sort = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sort)
+    if (v && typeof v === "object") {
+      return Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])]))
+    }
+    return v
+  }
+  return JSON.stringify(sort(value)) ?? "null"
+}
+
 /** How long an approval request waits for its tool call to show up in Claude Code's stream. */
 export const TOOL_USE_MATCH_WAIT_MS = 3_000
 
@@ -637,7 +649,7 @@ function loadSessionMap(configDir: string): Record<string, string> {
 function saveSessionMap(configDir: string, map: Record<string, string>): void {
   const filePath = join(configDir, SESSION_STORE_FILENAME)
   try {
-    mkdirSync(configDir, { recursive: true })
+    createPrivateDir(configDir)
     writePrivateFile(filePath, JSON.stringify(map, null, 2))
   } catch {
     // Non-fatal; in-memory map still works for this process
@@ -682,7 +694,7 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
 
 function saveSessionSettings(configDir: string, map: Record<string, StoredSessionSettings>): void {
   try {
-    mkdirSync(configDir, { recursive: true })
+    createPrivateDir(configDir)
     writePrivateFile(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(map, null, 2))
   } catch {
     // Non-fatal; the in-memory value still applies for this process
@@ -812,6 +824,7 @@ export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAt
     const name = extname(safeName) || !ext ? safeName : `${safeName}${ext}`
     const filePath = join(dir, `${hash}-${name}`)
     createPrivateDir(dirname(dir))
+    if (lstatSync(dirname(dir)).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
     createPrivateDir(dir)
     if (lstatSync(dir).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
     try {
@@ -1287,7 +1300,7 @@ export class ClaudeBridgeManager {
    * an approval request is only answered for a tool call Claude Code really made, never for one
    * the model invents by calling the approval tool itself.
    */
-  private readonly openToolUses = new Map<string, Map<string, string>>()
+  private readonly openToolUses = new Map<string, Map<string, { name: string; input: string | undefined; claimed: boolean }>>()
   private readonly toolUseWaiters = new Map<string, Set<() => void>>()
   private readonly assertPermission?: ClaudeBridgeManagerOptions["assertPermission"]
   private readonly cancelPermission?: ClaudeBridgeManagerOptions["cancelPermission"]
@@ -1433,7 +1446,7 @@ export class ClaudeBridgeManager {
       if (key.startsWith(relayPrefix)) this.abandonRelayTurn(key, "The Claude profile was removed or changed.")
     }
     this.relay.revokeWhere((key) => key.startsWith(relayPrefix))
-    for (const map of [this.toolSnapshots, this.openToolUses]) {
+    for (const map of [this.toolSnapshots, this.openToolUses, this.toolUseWaiters]) {
       for (const key of [...map.keys()]) if (key.startsWith(relayPrefix)) map.delete(key)
     }
     for (const key of [...this.approvalKeys]) if (key.startsWith(relayPrefix)) this.approvalKeys.delete(key)
@@ -1737,7 +1750,7 @@ export class ClaudeBridgeManager {
     })
     if (!this.assertPermission) return answer(false, "OpenCode's permission prompt is not available.")
     const toolUseId = typeof (a as { tool_use_id?: unknown }).tool_use_id === "string" ? (a as { tool_use_id: string }).tool_use_id : undefined
-    if (!(await this.awaitOpenToolUse(key, toolName, toolUseId, signal))) {
+    if (!(await this.claimOpenToolUse(key, toolName, a.input, toolUseId, signal))) {
       // The model called the approval tool itself: never show a prompt it made up.
       return answer(false, "Not an approval request for one of Claude Code's tool calls.")
     }
@@ -1785,15 +1798,21 @@ export class ClaudeBridgeManager {
   /** Tracks Claude Code's own tool calls from its stream (see {@link openToolUses}). */
   private noteToolUses(key: string, msg: any): void {
     let open = this.openToolUses.get(key)
-    const add = (id: unknown, name: unknown) => {
+    const add = (id: unknown, name: unknown, input?: unknown) => {
       if (typeof id !== "string" || typeof name !== "string" || name === APPROVE_TOOL_FULL_NAME) return
       if (!open) this.openToolUses.set(key, (open = new Map()))
-      open.set(id, name)
+      const known = open.get(id)
+      if (known) {
+        if (input !== undefined) known.input = canonicalJson(input)
+      } else {
+        open.set(id, { name, input: input === undefined ? undefined : canonicalJson(input), claimed: false })
+      }
     }
     if (msg?.type === "stream_event" && msg.event?.type === "content_block_start" && msg.event.content_block?.type === "tool_use") {
+      // The input is still streaming here; the complete assistant message carries it.
       add(msg.event.content_block.id, msg.event.content_block.name)
     } else if (msg?.type === "assistant" && Array.isArray(msg.message?.content)) {
-      for (const b of msg.message.content) if (b?.type === "tool_use") add(b.id, b.name)
+      for (const b of msg.message.content) if (b?.type === "tool_use") add(b.id, b.name, b.input ?? {})
     } else if (msg?.type === "user" && Array.isArray(msg.message?.content)) {
       for (const b of msg.message.content) if (b?.type === "tool_result" && typeof b.tool_use_id === "string") open?.delete(b.tool_use_id)
       return
@@ -1804,37 +1823,49 @@ export class ClaudeBridgeManager {
   }
 
   /**
-   * Whether an approval request names a tool call Claude Code made and hasn't finished. The
-   * stream and the relay are separate pipes, so wait briefly for the stream to catch up.
+   * Claims the open tool call an approval request is about: same tool, the exact input Claude
+   * Code's stream showed, the same id when the request names one, and not asked about before.
+   * So a prompt only ever shows what Claude Code itself is about to run, once. The stream and
+   * the relay are separate pipes, so wait briefly for the stream to catch up.
    */
-  private async awaitOpenToolUse(key: string, toolName: string, toolUseId: string | undefined, signal: AbortSignal): Promise<boolean> {
-    const matches = () => {
+  private async claimOpenToolUse(key: string, toolName: string, input: unknown, toolUseId: string | undefined, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false
+    const wanted = canonicalJson(input ?? {})
+    const claim = (): boolean => {
       const open = this.openToolUses.get(key)
       if (!open) return false
-      if (toolUseId !== undefined) return open.get(toolUseId) === toolName
-      return [...open.values()].includes(toolName)
+      for (const [id, use] of open) {
+        if (use.claimed || use.name !== toolName || use.input !== wanted) continue
+        if (toolUseId !== undefined && id !== toolUseId) continue
+        use.claimed = true
+        return true
+      }
+      return false
     }
-    if (matches()) return true
+    if (claim()) return true
     let waiters = this.toolUseWaiters.get(key)
     if (!waiters) this.toolUseWaiters.set(key, (waiters = new Set()))
     const set = waiters
     return new Promise<boolean>((resolve) => {
+      let settled = false
       const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
         set.delete(check)
+        if (set.size === 0 && this.toolUseWaiters.get(key) === set) this.toolUseWaiters.delete(key)
         signal.removeEventListener("abort", onAbort)
         resolve(ok)
       }
       const check = () => {
-        if (matches()) done(true)
+        if (claim()) done(true)
       }
       const onAbort = () => done(false)
-      const timer = setTimeout(() => done(matches()), TOOL_USE_MATCH_WAIT_MS)
+      const timer = setTimeout(() => done(claim()), TOOL_USE_MATCH_WAIT_MS)
       set.add(check)
       signal.addEventListener("abort", onAbort, { once: true })
     })
   }
-
   private handleRelayCall(key: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
     const turn = this.relayTurns.get(key)
     if (safeName === APPROVE_TOOL && this.approvalKeys.has(key)) {
@@ -1958,6 +1989,7 @@ export class ClaudeBridgeManager {
       this.toolSnapshots.delete(relayKey(profile.id, sessionID))
       this.approvalKeys.delete(relayKey(profile.id, sessionID))
       this.openToolUses.delete(relayKey(profile.id, sessionID))
+      this.toolUseWaiters.delete(relayKey(profile.id, sessionID))
     }
   }
 
@@ -2117,8 +2149,22 @@ export class ClaudeBridgeManager {
         let relayConfigPath: string | null = null
         if ((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded) {
           const key = relayKey(activeProfile.id, sessionID)
+          let startError: unknown
           try {
             await bridge.relay.start()
+          } catch (err) {
+            startError = err
+          }
+          // The plugin may have been reloaded, or the thread or profile removed, while the relay
+          // started: check before minting a token or writing its config file.
+          if (bridge.disposed) {
+            return localStatusReply("Claude multiuser plugin was disabled or reloaded. Send a new message to continue.", "plugin_disposed")
+          }
+          if (bridge.sessions.get(bridge.sessionKey(activeProfile.id, sessionID)) !== session || bridge.profiles.get(activeProfile.id)?.configDir !== activeProfile.configDir) {
+            return localStatusReply("This session was closed.", "session_closed")
+          }
+          try {
+            if (startError) throw startError
             relayConfigPath = writeRelayMcpConfig(
               sessionID,
               activeProfile.configDir,
@@ -2126,15 +2172,8 @@ export class ClaudeBridgeManager {
               bridge.relay.authHeaders(key)[0].value,
             )
           } catch (err) {
-            session.lastError = `Code Mode is unavailable for this turn: ${err instanceof Error ? err.message : String(err)}`
+            session.lastError = `Code Mode is unavailable for this turn: ${redactSecrets(err instanceof Error ? err.message : String(err))}`
             relayConfigPath = null
-          }
-          // The plugin may have been reloaded, or the thread deleted, while the relay started.
-          if (bridge.disposed) {
-            return localStatusReply("Claude multiuser plugin was disabled or reloaded. Send a new message to continue.", "plugin_disposed")
-          }
-          if (bridge.sessions.get(bridge.sessionKey(activeProfile.id, sessionID)) !== session) {
-            return localStatusReply("This session was closed.", "session_closed")
           }
         }
         const relayedTools = relayConfigPath && relaySnapshot ? [...relaySnapshot.safeToOriginal.values()] : []
@@ -2411,6 +2450,11 @@ export class ClaudeBridgeManager {
               if (flushTimer) {
                 clearTimeout(flushTimer)
                 flushTimer = undefined
+              }
+              // Tool calls of an ended process can't be asked about any more (a newer process of
+              // this thread has already started from a clean slate).
+              if (!ephemeral && (session.activeProc === child || session.activeProc === undefined)) {
+                bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
               }
               if (session.activeProc === child) {
                 session.activeProc = undefined

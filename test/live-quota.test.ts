@@ -93,7 +93,7 @@ function makeBridge(lines: unknown[], onRateLimit?: (id: string) => void) {
     onRateLimit,
     execFileFn: (() => {}) as any,
     spawnFn: (() => {
-      const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+      const proc = capturePrompt(makeFakeProc())
       queueMicrotask(() => {
         for (const l of lines) proc.stdout.write(`${JSON.stringify(l)}\n`)
         proc.stdout.end()
@@ -169,7 +169,7 @@ describe("rate-limit notice scope", () => {
       platform: "linux",
       execFileFn: (() => {}) as any,
       spawnFn: (() => {
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc())
         const lines =
           turn++ === 0
             ? [{ type: "rate_limit_event", rate_limit_info: recordedInfo(1, 0.5, "rejected") }, { type: "result", is_error: true, result: "limit" }]

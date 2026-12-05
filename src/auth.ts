@@ -242,7 +242,7 @@ export function parseClaudeAuthStatusOutput(
   const cleanOut = stripAnsi(stdout).trim()
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    const combined = cleanErr || cleanOut
+    const combined = redactSecrets(cleanErr || cleanOut)
     if (/\bexpired\b/i.test(combined)) {
       return {
         status: "expired",
@@ -525,7 +525,7 @@ interface InternalJobState {
   settled: boolean
   rollingOutput: string
   /** The pasted code, kept only to mask it if a terminal echoes it into the output. */
-  submittedCode?: string
+  submittedCodes: string[]
   codeScanCursor: number
   ptyAttempted: boolean
 }
@@ -806,8 +806,8 @@ export class AuthLoginManager {
         return
       }
 
-      const echoed = job.submittedCode
-      const lastLines = redactSecrets(echoed ? job.rollingOutput.split(echoed).join("<code>") : job.rollingOutput)
+      const unechoed = job.submittedCodes.reduce((text, code) => text.split(code).join("<code>"), job.rollingOutput)
+      const lastLines = redactSecrets(unechoed)
         .trim()
         .split("\n")
         .filter((line) => line.trim().length > 0)
@@ -851,6 +851,7 @@ export class AuthLoginManager {
       authUrl: null,
       needsCode: false,
       message: "Starting Claude sign-in...",
+      submittedCodes: [],
       cancelled: false,
       settled: false,
       rollingOutput: "",
@@ -957,7 +958,7 @@ export class AuthLoginManager {
     job.needsCode = false
     job.status = "verifying"
     job.message = "Submitting authorization code..."
-    job.submittedCode = trimmed
+    job.submittedCodes.push(trimmed)
     job.proc.stdin.write(`${trimmed}\n`)
     this.emit(job)
   }

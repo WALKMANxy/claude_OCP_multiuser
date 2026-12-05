@@ -7,25 +7,40 @@ export const DEBUG_STREAM_ENV = "CLAUDE_MULTIUSER_DEBUG_STREAM"
 const MAX_STRING = 2_000
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bBearer\s+\S+/gi,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
   /\bsk-[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bAIza[0-9A-Za-z_-]{20,}/g,
   /\bya29\.[0-9A-Za-z_-]+/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g,
-  /\b((?:api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{8,}/gi,
+  // key=value / "key": "value" where the key names a secret, also inside longer names
+  // (access_token, client_secret, ANTHROPIC_API_KEY). Short or plain-word values ("token: expired",
+  // "authorization: required") stay.
+  /(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_.-])*(?:api[_-]?key|token|secret|password|passwd|credentials?|authorization)["']?\s*[:=]\s*["']?)(?!<redacted>)(?=[^\s"',;&]*\d|[^\s"',;&]{16})[^\s"',;&]{8,}/gi,
 ]
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/** The home folder as a pattern; on Windows any case and either slash. */
+function homePattern(home: string, platform: NodeJS.Platform): RegExp | null {
+  if (!home || home.length <= 3) return null
+  if (platform !== "win32") return new RegExp(`${escapeRegExp(home)}(?![A-Za-z0-9])`, "g")
+  const parts = home.split(/[\\/]+/).filter(Boolean).map(escapeRegExp)
+  return new RegExp(`${parts.join("[\\\\/]+")}(?![A-Za-z0-9])`, "gi")
+}
 
 /** Masks tokens, keys, emails and the home folder path in one string. */
-export function redactSecrets(text: string, home: string = homedir()): string {
-  let out = home && home.length > 3 ? text.split(home).join("~") : text
+export function redactSecrets(text: string, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  const homeRe = homePattern(home, platform)
+  let out = homeRe ? text.replace(homeRe, "~") : text
   for (const re of SECRET_PATTERNS) {
     out = out.replace(re, (match, prefix) => (typeof prefix === "string" && match.startsWith(prefix) ? `${prefix}<redacted>` : "<redacted>"))
   }
   return out.replace(EMAIL_RE, "<email>")
 }
-
 /** Drops thinking signatures and env, masks secrets, caps long strings. */
 export function redactForDebug(value: unknown, depth = 0): unknown {
   if (depth > 12) return "[depth]"

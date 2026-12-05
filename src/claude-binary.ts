@@ -86,6 +86,9 @@ export const CLAUDE_FOREIGN_AUTH_ENV_KEYS = [
   "ANTHROPIC_VERTEX_BASE_URL",
   "ANTHROPIC_FOUNDRY_BASE_URL",
   "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_RESOURCE",
+  "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+  "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
 ] as const
 
 /** Removes {@link CLAUDE_FOREIGN_AUTH_ENV_KEYS} (any case) from a mutable `env` object. */
@@ -581,7 +584,8 @@ export function resolveClaudeBinary(options?: ResolveClaudeBinaryOptions): Resol
 
 function quoteCmdExeToken(value: string): string {
   if (value === "") return '""'
-  if (/[\s"&|<>^()%!]/.test(value)) {
+  // `,;=` also split arguments for cmd.exe / batch `%*`.
+  if (/[\s"&|<>^()%!,;=]/.test(value)) {
     return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`
   }
   return value

@@ -72,7 +72,7 @@ function makeBridge(script: (proc: any, args: string[]) => void, extra: Record<s
     cwd: root,
     execFileFn: (() => {}) as any,
     spawnFn: ((_cmd: string, args: string[]) => {
-      const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+      const proc = capturePrompt(makeFakeProc(), args)
       spawns.push(args)
       procs.push(proc)
       queueMicrotask(() => script(proc, args))
@@ -221,6 +221,41 @@ describe("OpenCode request kinds", () => {
     release!()
     expect((await mainParts).at(-1).type).toBe("finish")
     expect(bridge.getState("s-kind", "claude1").claudeSessionId).toBe("main-sid")
+  })
+})
+
+describe("prompt transport", () => {
+  test("the prompt goes over stdin, never into the spawn arguments", async () => {
+    const seen: { args: string[]; stdin: string; stdio: unknown }[] = []
+    const bridge = new ClaudeBridgeManager({
+      homeDir: root,
+      cwd: root,
+      spawnFn: ((_cmd: string, args: string[], opts: any) => {
+        const proc = makeFakeProc()
+        const rec = { args: [...args], stdin: "", stdio: opts.stdio }
+        seen.push(rec)
+        proc.stdin = new PassThrough()
+        proc.stdin.on("data", (c: Buffer) => (rec.stdin += c.toString("utf8")))
+        queueMicrotask(() => {
+          line(proc, { type: "result", subtype: "success", is_error: false, result: "ok" })
+          exit(proc)
+        })
+        return proc
+      }) as any,
+    })
+    const secret = 'top secret " & calc & %PATH% '.repeat(3000)
+    await readAll(
+      (await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+        headers: { "x-opencode-session-id": "s-stdin" },
+        prompt: userPrompt(secret),
+      } as any)).stream,
+    )
+    expect(seen).toHaveLength(1)
+    expect(seen[0].stdio).toEqual(["pipe", "pipe", "pipe"])
+    expect(seen[0].args.join(" ")).not.toContain("top secret")
+    expect(seen[0].args[seen[0].args.indexOf("-p") + 1]).toBe("--output-format")
+    expect(seen[0].stdin).toContain(secret.trim())
+    bridge.disposeAll()
   })
 })
 

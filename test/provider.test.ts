@@ -143,7 +143,7 @@ describe("ClaudeBridgeManager", () => {
       homeDir: tempRoot,
       cwd: tempRoot,
       spawnFn: ((cmd: string, args: string[], opts: any) => {
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(), args)
         spawns.push({ cmd, args, opts, proc })
         queueMicrotask(() => {
           proc.stdout.write(
@@ -267,7 +267,7 @@ describe("ClaudeBridgeManager", () => {
     const makeSpawn = () =>
       ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(), args)
         queueMicrotask(() => {
           proc.stdout.write(
             `${JSON.stringify({
@@ -356,7 +356,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         capturedFlags.push(args[args.indexOf("--permission-mode") + 1]!)
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(), args)
         queueMicrotask(() => {
           proc.stdout.end(`${JSON.stringify({ type: "result", is_error: false, result: "ok" })}\n`)
           proc.stderr.end()
@@ -387,7 +387,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(), args)
         queueMicrotask(() => {
           proc.stdout.end(`${JSON.stringify({ type: "result", is_error: false, result: "ok" })}
 `)
@@ -493,7 +493,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(), args)
         queueMicrotask(() => {
           proc.stdout.end(
             `${JSON.stringify({ type: "result", is_error: false, session_id: "sid-slash", result: "ok" })}
@@ -601,7 +601,7 @@ describe("ClaudeBridgeManager", () => {
       cwd: tempRoot,
       spawnFn: ((_cmd: string, args: string[]) => {
         spawnedArgs.push(args)
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(), args)
         queueMicrotask(() => {
           proc.stdout.end(
             `${JSON.stringify({
@@ -639,7 +639,7 @@ describe("ClaudeBridgeManager", () => {
       homeDir: tempRoot,
       cwd: tempRoot,
       spawnFn: (() => {
-        const proc = capturePrompt(makeFakeProc(9876), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc(9876))
         const origKill = proc.kill.bind(proc)
         proc.kill = () => {
           killCount += 1
@@ -859,7 +859,7 @@ describe("ClaudeBridgeManager tool and subagent visibility", () => {
       homeDir: tempRoot,
       cwd: tempRoot,
       spawnFn: ((_cmd: string, _args: string[], _opts: any) => {
-        const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+        const proc = capturePrompt(makeFakeProc())
         const lines = [
           { type: "system", subtype: "init", session_id: "cs-tools" },
           {

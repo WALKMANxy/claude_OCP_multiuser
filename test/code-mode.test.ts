@@ -70,7 +70,7 @@ function makeBridge() {
     platform: "linux",
     execFileFn: (() => {}) as any,
     spawnFn: ((_cmd: string, args: string[]) => {
-      const proc = capturePrompt(makeFakeProc(), typeof args === "undefined" ? undefined : args)
+      const proc = capturePrompt(makeFakeProc(), args)
       procs.push(proc)
       spawns.push(args)
       return proc

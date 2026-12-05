@@ -51,10 +51,13 @@ function isInside(parent: string, child: string): boolean {
 
 function windowsAccount(): string | null {
   try {
+    // icacls runs without a shell (execFile), so spaces and non-ASCII letters are fine; only
+    // characters that can't be in an account name, or would change the grant syntax, are refused.
+    const bad = /[\u0000-\u001f":\\/*?<>|]/
     const name = userInfo().username
-    if (!name || /[\s"%:]/.test(name)) return null
+    if (!name || bad.test(name)) return null
     const domain = process.env.USERDOMAIN
-    return domain && /^[\w.-]+$/.test(domain) ? `${domain}\\${name}` : name
+    return domain && !bad.test(domain) ? `${domain}\\${name}` : name
   } catch {
     return null
   }
