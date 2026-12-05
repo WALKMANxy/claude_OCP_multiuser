@@ -362,7 +362,9 @@ describe("Code Mode second review fixes", () => {
     await tick()
     expect(spawns).toHaveLength(2)
     expect(spawns[1]).toContain("--resume")
-    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("and the tests?")
+    const resumedPrompt = spawns[1][spawns[1].indexOf("-p") + 1]
+    expect(resumedPrompt).toContain("[Result of the OpenCode tool `subagent` you called before your previous turn ended]:\nres")
+    expect(resumedPrompt.endsWith("and the tests?")).toBe(true)
     exit(procs[1])
     await r2
     bridge.disposeAll()
@@ -391,11 +393,12 @@ describe("Code Mode second review fixes", () => {
     const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t3" }, prompt: [user("go")] } as any)).stream)
     await tick()
     const ac = new AbortController()
-    const first = call(bridge, "t3", ac.signal, { prompt: "x" })
+    const first = call(bridge, "t3", ac.signal, { prompt: "x", opts: { a: 1, b: 2 } })
     const emitted = (await r1).find((p) => p.type === "tool-call")
     ac.abort()
     expect((await first).isError).toBe(true)
-    const retry = call(bridge, "t3", new AbortController().signal, { prompt: "x" })
+    // Same arguments, different key order.
+    const retry = call(bridge, "t3", new AbortController().signal, { opts: { b: 2, a: 1 }, prompt: "x" })
     const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "t3" }, prompt: withResult(emitted.toolCallId) } as any)).stream)
     expect(await retry).toEqual({ content: [{ type: "text", text: "res" }], isError: false })
     exit(procs[0])

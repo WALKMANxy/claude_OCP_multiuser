@@ -59,6 +59,25 @@ export const ORCHESTRATOR_PREFIX = [
   "When you do use them, synthesize their results concisely for the user.",
 ].join("\n")
 
+/** Relayed tool results that reached OpenCode after Claude's turn had ended, as prompt text. */
+export function formatLateRelayResults(
+  prompt: LanguageModelV3Prompt,
+  results: ReadonlyMap<string, { readonly text: string; readonly isError: boolean }>,
+): string {
+  const names = new Map<string, string>()
+  for (const msg of prompt as any[]) {
+    if (!Array.isArray(msg?.content)) continue
+    for (const part of msg.content) {
+      if ((part?.type === "tool-call" || part?.type === "tool-result") && results.has(part.toolCallId)) {
+        names.set(part.toolCallId, String(part.toolName ?? "tool"))
+      }
+    }
+  }
+  return [...results]
+    .map(([id, r]) => `[Result of the OpenCode tool \`${names.get(id) ?? "tool"}\` you called before your previous turn ended${r.isError ? " (error)" : ""}]:\n${r.text}`)
+    .join("\n\n")
+}
+
 /** Orchestrator note for Code Mode: which OpenCode tools to use for what. */
 export function codeModeNote(relayedTools: readonly string[]): string {
   const has = (name: string) => relayedTools.includes(name)
@@ -1816,6 +1835,8 @@ export class ClaudeBridgeManager {
           )
         }
 
+        /** Results of relayed tools that arrived after Claude's turn ended (sent with the next turn). */
+        let lateRelayResults: string | undefined
         if (!ephemeral) {
           // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
           // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
@@ -1824,12 +1845,13 @@ export class ClaudeBridgeManager {
             const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
             const steer = results.size > 0 ? extractSteerAfterResults(promptMessages, relayTurn.dispatched) : undefined
             // If Claude already finished while the tools ran, a new user message can't ride along
-            // with a result: it starts a new (resumed) turn below instead.
+            // with a result: it starts a new (resumed) turn below, which carries the results.
             if (results.size > 0 && !(relayTurn.ended && steer)) {
               return {
                 stream: relayTurn.continueWith(results, options.abortSignal, steer, options.toolChoice?.type !== "none"),
               }
             }
+            if (results.size > 0) lateRelayResults = formatLateRelayResults(promptMessages, results)
           }
           // Anything else supersedes a running or waiting turn.
           if (relayTurn || session.activeProc) bridge.interruptSession(sessionID, activeProfile.id)
@@ -1900,7 +1922,7 @@ export class ClaudeBridgeManager {
 
         const cliArgs = [
           "-p",
-          promptText,
+          lateRelayResults ? `${lateRelayResults}\n\n${promptText}` : promptText,
           "--output-format",
           "stream-json",
           "--verbose",
@@ -2001,9 +2023,21 @@ export class ClaudeBridgeManager {
               resolve: (result: McpCallToolResult) => void
               cleanup?: () => void
             }
+            /** Canonical arguments (keys sorted at every level), so a retry matches its original. */
             const argsKeyOf = (args: unknown): string => {
+              const canonical = (v: unknown): unknown => {
+                if (Array.isArray(v)) return v.map(canonical)
+                if (v && typeof v === "object") {
+                  return Object.fromEntries(
+                    Object.keys(v as Record<string, unknown>)
+                      .sort()
+                      .map((k) => [k, canonical((v as Record<string, unknown>)[k])]),
+                  )
+                }
+                return v
+              }
               try {
-                return JSON.stringify(args ?? {})
+                return JSON.stringify(canonical(args ?? {}))
               } catch {
                 return String(args)
               }
