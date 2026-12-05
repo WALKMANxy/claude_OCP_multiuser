@@ -72,19 +72,15 @@ function makeBridge(assertPermission?: (input: any) => Promise<void>) {
 }
 
 describe("approval mapping", () => {
-  test("Claude tools map to OpenCode's own permission checks", () => {
-    const sh = permissionRequestsFor("Bash", { command: "git status && rm -rf build" }, "/repo", "linux")
-    expect(sh).toEqual([{ action: "shell", resources: ["git status && rm -rf build", "git status", "rm -rf build"], metadata: { claudeTool: "Bash" } }])
-    expect(permissionRequestsFor("Edit", { file_path: "/repo/a.ts" }, "/repo", "linux").map((r) => r.action)).toEqual(["edit"])
-    expect(permissionRequestsFor("Write", { file_path: "/etc/x.conf" }, "/repo", "linux")).toMatchObject([
-      { action: "external_directory", resources: ["/etc"] },
-      { action: "edit", resources: ["/etc/x.conf"] },
+  test("Claude tools map to Claude's own OpenCode permission actions", () => {
+    expect(permissionRequestsFor("Bash", { command: "git status && rm -rf build" })).toEqual([
+      { action: "claude.execute", resources: ["git status && rm -rf build"], metadata: { claudeTool: "Bash" } },
     ])
-    expect(permissionRequestsFor("Edit", { file_path: "D:\\Repo\\a.ts" }, "d:\\repo", "win32").map((r) => r.action)).toEqual(["edit"])
-    expect(permissionRequestsFor("Grep", { pattern: "foo", path: "/repo/src" }, "/repo", "linux")).toMatchObject([{ action: "grep", resources: ["foo"] }])
-    expect(permissionRequestsFor("WebFetch", { url: "https://x" }, "/repo", "linux")).toMatchObject([{ action: "webfetch", resources: ["https://x"] }])
+    expect(permissionRequestsFor("Write", { file_path: "/etc/x.conf" })).toMatchObject([{ action: "claude.edit", resources: ["/etc/x.conf"] }])
+    expect(permissionRequestsFor("Grep", { pattern: "foo", path: "/repo/src" })).toMatchObject([{ action: "claude.read", resources: ["/repo/src"] }])
+    expect(permissionRequestsFor("WebFetch", { url: "https://x" })).toMatchObject([{ action: "claude.fetch", resources: ["https://x"] }])
+    expect(permissionRequestsFor("mcp__github__create_issue", { title: "t" })[0].action).toBe("claude.mcp__github__create_issue")
   })
-
   test("answers are the single JSON text Claude Code expects; large inputs are not echoed", () => {
     expect(JSON.parse(permissionAnswer(true, { command: "ls" }))).toEqual({ behavior: "allow", updatedInput: { command: "ls" } })
     expect(JSON.parse(permissionAnswer(true, { content: "x".repeat(50_000) }))).toEqual({ behavior: "allow" })
@@ -122,7 +118,7 @@ describe("approvals through OpenCode", () => {
       (bridge as any).handleRelayCall("claude1|a2", "approve", { tool_name: "Bash", input }, new AbortController().signal)
     const ok = await approve({ command: "npm test" })
     expect(JSON.parse(ok.content[0].text)).toEqual({ behavior: "allow", updatedInput: { command: "npm test" } })
-    expect(asked[0]).toMatchObject({ sessionID: "a2", action: "shell", resources: ["npm test"] })
+    expect(asked[0]).toMatchObject({ sessionID: "a2", action: "claude.execute", resources: ["npm test"] })
     allow = false
     const no = await approve({ command: "rm -rf x" })
     expect(JSON.parse(no.content[0].text)).toEqual({ behavior: "deny", message: "Denied in OpenCode: not now" })

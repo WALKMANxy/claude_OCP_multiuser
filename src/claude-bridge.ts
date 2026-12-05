@@ -1673,7 +1673,7 @@ export class ClaudeBridgeManager {
       if (signal.aborted) resolve("cancelled")
       signal.addEventListener("abort", () => resolve("cancelled"), { once: true })
     })
-    for (const request of permissionRequestsFor(toolName, a.input, this.cwd ?? process.cwd(), this.platform ?? process.platform)) {
+    for (const request of permissionRequestsFor(toolName, a.input)) {
       const asserted = this.assertPermission({
         sessionID,
         action: request.action,
