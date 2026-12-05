@@ -224,6 +224,23 @@ describe("OpenCode request kinds", () => {
   })
 })
 
+describe("session map persistence", () => {
+  test("two plugin instances sharing a profile keep each other's mappings", () => {
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const profile = (m: any) => m.profiles.get("claude1")
+    ;(a as any).setStoredClaudeSessionId(profile(a), "thread-a", "cs-a")
+    ;(b as any).setStoredClaudeSessionId(profile(b), "thread-b", "cs-b")
+    ;(a as any).setStoredClaudeSessionId(profile(a), "thread-a2", "cs-a2")
+    const file = JSON.parse(readFileSync(join(root, ".claude1", "opencode-sessions.json"), "utf8"))
+    expect(file).toEqual({ "thread-a": "cs-a", "thread-b": "cs-b", "thread-a2": "cs-a2" })
+    ;(b as any).clearStoredClaudeSessionId(profile(b), "thread-b")
+    expect(JSON.parse(readFileSync(join(root, ".claude1", "opencode-sessions.json"), "utf8"))).toEqual({ "thread-a": "cs-a", "thread-a2": "cs-a2" })
+    a.disposeAll()
+    b.disposeAll()
+  })
+})
+
 describe("prompt transport", () => {
   test("the prompt goes over stdin, never into the spawn arguments", async () => {
     const seen: { args: string[]; stdin: string; stdio: unknown }[] = []

@@ -1,5 +1,6 @@
+import { randomBytes } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { relative, resolve, isAbsolute } from "node:path"
 
@@ -41,6 +42,24 @@ export function writePrivateFile(path: string, text: string, platform: NodeJS.Pl
     try {
       chmodSync(path, 0o600)
     } catch {}
+  }
+}
+
+/**
+ * Like {@link writePrivateFile}, but readers never see a half-written file: write a unique temp
+ * file next to it, then rename over the target.
+ */
+export function writePrivateFileAtomic(path: string, text: string, platform: NodeJS.Platform = process.platform): void {
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
+  try {
+    writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
+    if (platform !== "win32") chmodSync(tmp, 0o600)
+    renameSync(tmp, path)
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {}
+    throw err
   }
 }
 

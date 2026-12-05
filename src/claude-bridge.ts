@@ -35,7 +35,7 @@ import type {
 } from "./rpc.js"
 import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
 import { openStreamDebugLog, redactSecrets } from "./debug-stream.js"
-import { createPrivateDir, writePrivateFile } from "./private-fs.js"
+import { createPrivateDir, writePrivateFileAtomic } from "./private-fs.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import {
   APPROVE_DESCRIPTOR,
@@ -646,11 +646,19 @@ function loadSessionMap(configDir: string): Record<string, string> {
   }
 }
 
-function saveSessionMap(configDir: string, map: Record<string, string>): void {
+/**
+ * Persists one thread's entry. Several plugin instances (one per OpenCode location) share a
+ * profile's file, so the entry is merged into what is on disk now, never a whole in-memory copy
+ * that would drop the others' mappings (a lost mapping means a cold, full-price cache write).
+ */
+function saveSessionMap(configDir: string, map: Record<string, string>, sessionID: string): void {
   const filePath = join(configDir, SESSION_STORE_FILENAME)
   try {
     createPrivateDir(configDir)
-    writePrivateFile(filePath, JSON.stringify(map, null, 2))
+    const onDisk = loadSessionMap(configDir)
+    if (map[sessionID] === undefined) delete onDisk[sessionID]
+    else onDisk[sessionID] = map[sessionID]
+    writePrivateFileAtomic(filePath, JSON.stringify(onDisk, null, 2))
   } catch {
     // Non-fatal; in-memory map still works for this process
   }
@@ -692,10 +700,14 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
   }
 }
 
-function saveSessionSettings(configDir: string, map: Record<string, StoredSessionSettings>): void {
+/** Persists one thread's settings, merged into the file on disk (see saveSessionMap). */
+function saveSessionSettings(configDir: string, map: Record<string, StoredSessionSettings>, sessionID: string): void {
   try {
     createPrivateDir(configDir)
-    writePrivateFile(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(map, null, 2))
+    const onDisk = loadSessionSettings(configDir)
+    if (map[sessionID] === undefined) delete onDisk[sessionID]
+    else onDisk[sessionID] = map[sessionID]
+    writePrivateFileAtomic(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(onDisk, null, 2))
   } catch {
     // Non-fatal; the in-memory value still applies for this process
   }
@@ -1533,14 +1545,14 @@ export class ClaudeBridgeManager {
     const map = this.getSessionMap(profile.id)
     if (map[sessionID] === claudeSessionId) return
     map[sessionID] = claudeSessionId
-    saveSessionMap(profile.configDir, map)
+    saveSessionMap(profile.configDir, map, sessionID)
   }
 
   private clearStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string): void {
     const map = this.getSessionMap(profile.id)
     if (!(sessionID in map)) return
     delete map[sessionID]
-    saveSessionMap(profile.configDir, map)
+    saveSessionMap(profile.configDir, map, sessionID)
   }
 
   /** Persists the Code Mode toggle; only "off" is stored (on is the default). */
@@ -1559,7 +1571,7 @@ export class ClaudeBridgeManager {
     } else {
       settings[sessionID] = entry
     }
-    saveSessionSettings(profile.configDir, settings)
+    saveSessionSettings(profile.configDir, settings, sessionID)
   }
 
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
@@ -1577,7 +1589,7 @@ export class ClaudeBridgeManager {
       delete settings[sessionID]
     }
     else settings[sessionID] = entry
-    saveSessionSettings(profile.configDir, settings)
+    saveSessionSettings(profile.configDir, settings, sessionID)
   }
 
   /** True when a completed turn already handed off for this foreign checkpoint. */
@@ -1597,7 +1609,7 @@ export class ClaudeBridgeManager {
     handled.push(checkpointId)
     entry.handledCheckpoints = handled.slice(-MAX_HANDLED_CHECKPOINTS)
     settings[sessionID] = entry
-    saveSessionSettings(profile.configDir, settings)
+    saveSessionSettings(profile.configDir, settings, sessionID)
   }
 
   /**
@@ -1980,7 +1992,7 @@ export class ClaudeBridgeManager {
       const settings = this.sessionSettings.get(profile.id)
       if (settings?.[sessionID]) {
         delete settings[sessionID]
-        saveSessionSettings(profile.configDir, settings)
+        saveSessionSettings(profile.configDir, settings, sessionID)
       }
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
       removeRelayMcpConfig(sessionID, profile.configDir)
@@ -2125,10 +2137,9 @@ export class ClaudeBridgeManager {
           (handoffCheckpoint !== undefined || hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id))
         let resumeSessionId = ephemeral ? null : bridge.getStoredClaudeSessionId(activeProfile.id, sessionID)
 
-        if (resumeSessionId && needsHandoff) {
-          bridge.clearStoredClaudeSessionId(activeProfile, sessionID)
-          resumeSessionId = null
-        }
+        // A handoff starts a new Claude session; the stored one is kept until the new one's id
+        // arrives (it replaces it), so a handoff that fails early loses nothing.
+        if (resumeSessionId && needsHandoff) resumeSessionId = null
 
         const effectiveMode: ClaudeApprovalMode = session.modeExplicit
           ? session.mode
