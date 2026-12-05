@@ -1290,6 +1290,8 @@ export class ClaudeBridgeManager {
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
   private readonly explicitClaudePath?: string
   private effectiveClaudePath?: string
+  /** The resolved `claude` launch for {@link effectiveClaudePath} (see spawnClaude). */
+  private resolvedBinary?: { key: string; value: ResolvedClaudeBinary }
   private profileList: ClaudeProfileInfo[] = []
   private readonly profiles = new Map<string, ClaudeProfileInfo>()
   private readonly metadataById = new Map<string, ClaudeProfileMetadata>()
@@ -1640,16 +1642,24 @@ export class ClaudeBridgeManager {
       )
     }
 
-    const resolveFn = this.resolveBinaryFn ?? resolveClaudeBinary
-    const resolved = resolveFn({
-      claudePath: this.effectiveClaudePath,
-      env: this.env,
-      platform: this.platform,
-      homeDir: this.homeDir,
-    })
+    // Finding the binary scans PATH and standard locations synchronously (tens of ms): do it
+    // once per configured path, again only after a launch fails.
+    const cacheKey = this.effectiveClaudePath ?? ""
+    let resolved = this.resolvedBinary?.key === cacheKey ? this.resolvedBinary.value : undefined
+    if (!resolved) {
+      const resolveFn = this.resolveBinaryFn ?? resolveClaudeBinary
+      resolved = resolveFn({
+        claudePath: this.effectiveClaudePath,
+        env: this.env,
+        platform: this.platform,
+        homeDir: this.homeDir,
+      })
+      if (resolved.kind !== "fallback") this.resolvedBinary = { key: cacheKey, value: resolved }
+    }
 
-    return feed(
-      spawnResolvedClaude(
+    let child: ChildProcess
+    try {
+      child = spawnResolvedClaude(
         resolved,
         args,
         {
@@ -1659,8 +1669,15 @@ export class ClaudeBridgeManager {
           windowsHide: true,
         },
         this.spawnFn,
-      ),
-    )
+      )
+    } catch (err) {
+      this.resolvedBinary = undefined
+      throw err
+    }
+    child.once?.("error", () => {
+      this.resolvedBinary = undefined
+    })
+    return feed(child)
   }
 
   private killProc(proc: ChildProcess): void {

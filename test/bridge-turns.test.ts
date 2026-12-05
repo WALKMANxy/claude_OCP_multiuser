@@ -224,6 +224,37 @@ describe("OpenCode request kinds", () => {
   })
 })
 
+describe("binary resolution", () => {
+  test("resolved once per configured path, again after a launch error", async () => {
+    let resolves = 0
+    const procs: any[] = []
+    const bridge = new ClaudeBridgeManager({
+      homeDir: root,
+      cwd: root,
+      resolveBinaryFn: () => {
+        resolves += 1
+        return { command: "/bin/claude", prefixArgs: [], kind: "posix-bin", resolvedPath: "/bin/claude" } as any
+      },
+      spawnFn: ((_cmd: string, args: string[]) => {
+        const proc = capturePrompt(makeFakeProc(), args)
+        procs.push(proc)
+        queueMicrotask(() => {
+          line(proc, { type: "result", subtype: "success", is_error: false, result: "ok" })
+          exit(proc)
+        })
+        return proc
+      }) as any,
+    })
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    for (const sid of ["b1", "b2"]) await readAll((await lm.doStream({ headers: { "x-opencode-session-id": sid }, prompt: userPrompt("hi") } as any)).stream)
+    expect(resolves).toBe(1)
+    procs[1].emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }))
+    await readAll((await lm.doStream({ headers: { "x-opencode-session-id": "b3" }, prompt: userPrompt("hi") } as any)).stream)
+    expect(resolves).toBe(2)
+    bridge.disposeAll()
+  })
+})
+
 describe("session map persistence", () => {
   test("two plugin instances sharing a profile keep each other's mappings", () => {
     const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
