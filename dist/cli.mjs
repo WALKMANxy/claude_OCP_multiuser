@@ -2166,15 +2166,15 @@ function createClaudeUsageFetcher(options) {
   const failures = /* @__PURE__ */ new Map();
   const folderOf = /* @__PURE__ */ new Map();
   const inFlight = /* @__PURE__ */ new Map();
-  let generation = 0;
+  const generations = /* @__PURE__ */ new Map();
+  const generationOf = (profileId) => generations.get(profileId) ?? 0;
   const getUsage = async function getUsage2(profileId, force = false) {
     const profile = resolveProfile(profileId);
     if (!profile) {
       return makeErrorSummary(profileId, now(), `Unknown Claude profile: ${profileId}`);
     }
     if (folderOf.get(profileId) !== profile.configDir) {
-      cache.delete(profileId);
-      failures.delete(profileId);
+      invalidate(profileId);
       folderOf.set(profileId, profile.configDir);
     }
     const cached = cache.get(profileId);
@@ -2189,8 +2189,8 @@ function createClaudeUsageFetcher(options) {
     if (existingInFlight) {
       return existingInFlight;
     }
-    const startGeneration = generation;
-    const current = () => generation === startGeneration;
+    const startGeneration = generationOf(profileId);
+    const current = () => generationOf(profileId) === startGeneration && folderOf.get(profileId) === profile.configDir;
     const fail = (summary) => {
       if (current()) failures.set(profileId, summary);
       return summary;
@@ -2230,19 +2230,22 @@ function createClaudeUsageFetcher(options) {
     inFlight.set(profileId, promise);
     return promise;
   };
-  const invalidate = (profileId) => {
-    generation += 1;
+  function invalidate(profileId) {
     if (profileId) {
+      generations.set(profileId, generationOf(profileId) + 1);
       cache.delete(profileId);
       failures.delete(profileId);
       inFlight.delete(profileId);
     } else {
+      for (const id of /* @__PURE__ */ new Set([...generations.keys(), ...cache.keys(), ...inFlight.keys()])) generations.set(id, generationOf(id) + 1);
       cache.clear();
       failures.clear();
       inFlight.clear();
     }
-  };
+  }
   const peek = (profileId) => {
+    const folder = resolveProfile(profileId)?.configDir;
+    if (folder === void 0 || folderOf.get(profileId) !== folder) return void 0;
     const cached = cache.get(profileId);
     return cached && !cached.error ? cached : void 0;
   };
