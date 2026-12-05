@@ -3234,8 +3234,8 @@ export default Plugin.define({
             </div>
             <p id={chromeHintId} class="clm-hint">
               {chromeEnabled()
-                ? "Claude can drive your browser via the Claude in Chrome extension."
-                : "Uses your Claude settings. Turn on to let Claude drive your browser."}
+                ? "Claude can drive your browser via the Claude in Chrome extension. Switching mid-thread costs one partial cache rebuild."
+                : "Uses your Claude settings. Turn on to let Claude drive your browser; best at the start of a thread (switching mid-thread costs one partial cache rebuild)."}
             </p>
           </div>
 
