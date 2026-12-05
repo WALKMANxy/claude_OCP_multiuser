@@ -4,6 +4,8 @@ import type { LanguageModelV3StreamPart, SharedV3ProviderMetadata } from "@ai-sd
 export const MAX_TOOL_RESULT_CHARS = 30_000
 /** Max characters of a subagent text or tool summary shown in a progress line. */
 const MAX_PROGRESS_SNIPPET = 160
+/** Max characters of a subagent's latest action in the live status. */
+const MAX_ACTIVITY_ACTION = 120
 
 const AGENT_TOOL_NAMES = new Set(["Agent", "Task"])
 const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_use"])
@@ -141,6 +143,10 @@ export class ClaudeStreamTranslator {
   /** tool_use id of a background task -> "Subagent" or "Background task". */
   private readonly taskKinds = new Map<string, string>()
   private progressQueue: string[] = []
+  /** Subagents and background tasks running now, by their tool_use id (live status only). */
+  private readonly running = new Map<string, SubagentActivity>()
+  /** A thinking block started but nothing to show yet (empty thinking is never emitted). */
+  private reasoningPending = false
   private lastCall: MainCallUsage | null = null
   private outputTokensTotal = 0
   private callOutputCounted = 0
@@ -154,8 +160,15 @@ export class ClaudeStreamTranslator {
        * MCP, which the bridge emits as OpenCode's own tool calls instead.
        */
       readonly suppressTool?: (name: string) => boolean
+      /** Called whenever the running subagents change (see `activity`). */
+      readonly onActivity?: () => void
+      readonly now?: () => number
     },
   ) {}
+
+  private now(): number {
+    return this.options?.now?.() ?? Date.now()
+  }
 
   get emittedAnyText(): boolean {
     return this.anyText
@@ -274,6 +287,11 @@ export class ClaudeStreamTranslator {
    */
   finalize(reason: "completed" | "interrupted" | "failed"): void {
     this.closeOpenBlocks()
+    if (this.running.size > 0) {
+      // The process is done: nothing it started is running any more.
+      this.running.clear()
+      this.activityChanged()
+    }
     for (const pending of this.pendingById.values()) {
       this.emitToolCall(pending)
     }
@@ -301,6 +319,7 @@ export class ClaudeStreamTranslator {
   }
 
   private closeTextAndReasoning(): void {
+    this.reasoningPending = false
     if (this.openTextId) {
       this.emit({ type: "text-end", id: this.openTextId, providerMetadata: this.meta })
       this.openTextId = null
@@ -347,7 +366,9 @@ export class ClaudeStreamTranslator {
           this.ensureText()
         } else if (block.type === "thinking") {
           this.closeOpenBlocks()
-          this.ensureReasoning()
+          // Opened on the first non-empty thinking text: a thinking block with no visible text
+          // (only a signature) would otherwise leave an empty reasoning part in the chat.
+          this.reasoningPending = true
         } else if (TOOL_USE_BLOCK_TYPES.has(block.type) && typeof block.id === "string") {
           this.startToolInput(ev.index, block.id, String(block.name ?? "tool"))
         } else if (typeof block.tool_use_id === "string") {
@@ -364,6 +385,9 @@ export class ClaudeStreamTranslator {
           this.anyText = true
           this.emit({ type: "text-delta", id, delta: delta.text, providerMetadata: this.meta })
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          if (!delta.thinking) return
+          if (!this.openReasoningId && !this.reasoningPending) return
+          this.reasoningPending = false
           const id = this.ensureReasoning()
           this.emit({ type: "reasoning-delta", id, delta: delta.thinking, providerMetadata: this.meta })
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
@@ -445,6 +469,7 @@ export class ClaudeStreamTranslator {
       try {
         this.registerAgent(pending.id, JSON.parse(input))
       } catch {}
+      this.trackAgentCall(pending.id)
     }
     this.emit({ type: "tool-input-end", id: pending.id, providerMetadata: this.meta })
     this.emittedCalls.set(pending.id, { name: pending.name, resolved: false })
@@ -489,6 +514,44 @@ export class ClaudeStreamTranslator {
     return this.agentLabels.get(parentId) ?? "subagent"
   }
 
+  /** Subagents and background tasks running now (for the GUI's live status, not the chat). */
+  get activity(): SubagentActivity[] {
+    return [...this.running.values()].map((a) => ({ ...a }))
+  }
+
+  /** A main-thread Agent call: tracked until its result (or, if backgrounded, its notification). */
+  private trackAgentCall(id: string): void {
+    if (this.running.has(id)) return
+    this.running.set(id, { id, kind: "subagent", label: this.labelFor(id), startedAt: this.now(), tools: 0 })
+    this.activityChanged()
+  }
+
+  private finishActivity(id: string): SubagentActivity | undefined {
+    const entry = this.running.get(id)
+    if (!entry) return undefined
+    this.running.delete(id)
+    this.activityChanged()
+    return entry
+  }
+
+  private activityChanged(): void {
+    try {
+      this.options?.onActivity?.()
+    } catch {}
+  }
+
+  private noteAction(parent: string, action: string, countsAsTool: boolean): void {
+    let entry = this.running.get(parent)
+    if (!entry) {
+      // Activity of an agent whose start we didn't see (e.g. a resumed process).
+      entry = { id: parent, kind: "subagent", label: this.labelFor(parent), startedAt: this.now(), tools: 0 }
+      this.running.set(parent, entry)
+    }
+    if (countsAsTool) entry.tools += 1
+    entry.lastAction = truncate(oneLine(action), MAX_ACTIVITY_ACTION)
+    this.activityChanged()
+  }
+
   private handleAssistant(msg: any): void {
     const content = Array.isArray(msg.message?.content) ? msg.message.content : []
     const parent = typeof msg.parent_tool_use_id === "string" ? msg.parent_tool_use_id : null
@@ -517,8 +580,8 @@ export class ClaudeStreamTranslator {
       return
     }
 
+    // Inside a subagent: live status only (the chat gets start and finish lines).
     this.agentsWithMessages.add(parent)
-    const label = this.labelFor(parent)
     for (const block of content) {
       if (!block || typeof block !== "object") continue
       if (block.type === "tool_use" && typeof block.name === "string") {
@@ -526,9 +589,9 @@ export class ClaudeStreamTranslator {
           this.registerAgent(block.id, block.input)
         }
         const summary = summarizeToolInput(block.name, block.input)
-        this.queueProgress(`[${label}] ${block.name}${summary ? `: ${summary}` : ""}`)
+        this.noteAction(parent, `${block.name}${summary ? `: ${summary}` : ""}`, true)
       } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-        this.queueProgress(`[${label}] ${truncate(oneLine(block.text), MAX_PROGRESS_SNIPPET)}`)
+        this.noteAction(parent, block.text, false)
       }
     }
   }
@@ -536,22 +599,15 @@ export class ClaudeStreamTranslator {
   private handleUser(msg: any): void {
     const content = Array.isArray(msg.message?.content) ? msg.message.content : []
     const parent = typeof msg.parent_tool_use_id === "string" ? msg.parent_tool_use_id : null
-
-    if (!parent) {
-      for (const block of content) {
-        if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
-          this.emitToolResult(block.tool_use_id, block.content, Boolean(block.is_error))
-        }
-      }
-      return
-    }
-
-    this.agentsWithMessages.add(parent)
-    const label = this.labelFor(parent)
+    if (parent) return
     for (const block of content) {
-      if (block?.type === "tool_result" && block.is_error) {
-        const text = truncate(oneLine(toolResultToText(block.content)), MAX_PROGRESS_SNIPPET)
-        this.queueProgress(`[${label}] tool error${text ? `: ${text}` : ""}`)
+      if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
+        // A foreground Agent call ends with its result; a backgrounded one ends with its
+        // task_notification (its result only says it was launched).
+        if (this.running.has(block.tool_use_id) && !this.running.get(block.tool_use_id)!.background) {
+          this.finishActivity(block.tool_use_id)
+        }
+        this.emitToolResult(block.tool_use_id, block.content, Boolean(block.is_error))
       }
     }
   }
@@ -567,33 +623,63 @@ export class ClaudeStreamTranslator {
         }
         const desc = typeof msg.description === "string" ? oneLine(msg.description) : ""
         const mode = msg.is_backgrounded ? " in background" : ""
+        const label = isAgent ? (toolUseId ? this.labelFor(toolUseId) : String(msg.subagent_type ?? "subagent")) : desc || "Background task"
+        if (toolUseId) {
+          const prev = this.running.get(toolUseId)
+          this.running.set(toolUseId, {
+            id: toolUseId,
+            kind: isAgent ? "subagent" : "task",
+            label: isAgent ? label : "Background task",
+            ...(desc ? { description: truncate(desc, MAX_ACTIVITY_ACTION) } : {}),
+            startedAt: prev?.startedAt ?? this.now(),
+            tools: prev?.tools ?? 0,
+            ...(prev?.lastAction ? { lastAction: prev.lastAction } : {}),
+            ...(msg.is_backgrounded ? { background: true } : {}),
+          })
+          this.activityChanged()
+        }
         if (isAgent) {
-          const label = toolUseId ? this.labelFor(toolUseId) : String(msg.subagent_type ?? "subagent")
-          const detail = desc && desc !== label ? `: ${desc}` : ""
+          const detail = desc && desc !== label ? `: ${truncate(desc, MAX_PROGRESS_SNIPPET)}` : ""
           this.queueProgress(`▸ Subagent ${label} started${mode}${detail}`)
         } else {
-          this.queueProgress(`▸ Background task started${desc ? `: ${desc}` : ""}`)
+          this.queueProgress(`▸ Background task started${desc ? `: ${truncate(desc, MAX_PROGRESS_SNIPPET)}` : ""}`)
         }
         return
       }
       case "task_progress": {
         if (!toolUseId || this.agentsWithMessages.has(toolUseId)) return
         const tool = typeof msg.last_tool_name === "string" ? msg.last_tool_name : ""
-        if (!tool || this.lastProgressTool.get(toolUseId) === tool) return
+        const entry = this.running.get(toolUseId)
+        const reported = typeof msg.usage?.tool_uses === "number" ? msg.usage.tool_uses : undefined
+        if (entry && reported !== undefined && reported > entry.tools) entry.tools = reported
+        if (!tool || this.lastProgressTool.get(toolUseId) === tool) {
+          if (entry && reported !== undefined) this.activityChanged()
+          return
+        }
         this.lastProgressTool.set(toolUseId, tool)
-        this.queueProgress(`[${this.labelFor(toolUseId)}] ${tool}`)
+        this.noteAction(toolUseId, tool, reported === undefined)
         return
       }
       case "task_notification": {
         const kind = (toolUseId && this.taskKinds.get(toolUseId)) || (isAgentTask(msg) ? "Subagent" : "Background task")
         const label = kind === "Subagent" ? ` ${toolUseId ? this.labelFor(toolUseId) : "subagent"}` : ""
         const status = typeof msg.status === "string" ? msg.status : "finished"
+        const entry = toolUseId ? this.finishActivity(toolUseId) : undefined
+        const durationMs =
+          typeof msg.usage?.duration_ms === "number" ? msg.usage.duration_ms : entry ? this.now() - entry.startedAt : undefined
+        const tools = typeof msg.usage?.tool_uses === "number" ? msg.usage.tool_uses : entry?.tools
+        const stats = [
+          durationMs !== undefined && durationMs >= 1000 ? `in ${formatDuration(durationMs)}` : "",
+          tools ? `· ${tools} ${tools === 1 ? "tool" : "tools"}` : "",
+        ]
+          .filter(Boolean)
+          .join(" ")
         const summary =
           typeof msg.summary === "string" && msg.summary.trim()
             ? `: ${truncate(oneLine(msg.summary), MAX_PROGRESS_SNIPPET)}`
             : ""
         const mark = status === "completed" ? "✓" : "✗"
-        this.queueProgress(`${mark} ${kind}${label} ${status}${summary}`)
+        this.queueProgress(`${mark} ${kind}${label} ${status}${stats ? ` ${stats}` : ""}${summary}`)
         return
       }
     }
@@ -615,4 +701,25 @@ export class ClaudeStreamTranslator {
     this.emit({ type: "reasoning-delta", id, delta: `${lines.join("\n")}\n`, providerMetadata: this.meta })
     this.emit({ type: "reasoning-end", id, providerMetadata: this.meta })
   }
+}
+
+/** A subagent or background task running now, for the GUI's live status. */
+export interface SubagentActivity {
+  readonly id: string
+  readonly kind: "subagent" | "task"
+  readonly label: string
+  readonly description?: string
+  readonly startedAt: number
+  tools: number
+  lastAction?: string
+  readonly background?: boolean
+}
+
+/** `45s`, `4m 12s`, `1h 3m`. */
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${s % 60}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
 }

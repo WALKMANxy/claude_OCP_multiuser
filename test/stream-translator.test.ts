@@ -10,9 +10,9 @@ const META = { claude1: { claudeMultiuser: true } }
 const AGENT_ID = "toolu_agent_1"
 const BASH_IN_AGENT = "toolu_bash_sub"
 
-function makeTranslator() {
+function makeTranslator(options?: ConstructorParameters<typeof ClaudeStreamTranslator>[2]) {
   const parts: any[] = []
-  const translator = new ClaudeStreamTranslator((p) => parts.push(p), META)
+  const translator = new ClaudeStreamTranslator((p) => parts.push(p), META, options)
   const feed = (...msgs: any[]) => {
     for (const msg of msgs) translator.handle(msg)
   }
@@ -177,11 +177,26 @@ describe("ClaudeStreamTranslator", () => {
     expect(parts.indexOf(calls[0])).toBeLessThan(parts.indexOf(results[0]))
   })
 
-  test("surfaces subagent activity as reasoning progress lines without splitting streamed text", () => {
-    const { parts, translator, feed } = makeTranslator()
-    feed(...backgroundSubagentRun())
+  test("the chat gets only start and finish lines; per-action activity goes to the live status", () => {
+    let clock = 1_000
+    const snapshots: any[][] = []
+    const { parts, translator, feed } = makeTranslator({
+      now: () => clock,
+      onActivity: () => snapshots.push(translator.activity),
+    })
+    const run = backgroundSubagentRun()
+    const bash = run.findIndex((m: any) => m.type === "assistant" && m.parent_tool_use_id === AGENT_ID)
+    feed(...run.slice(0, bash + 1))
+    // While the subagent runs: one entry, with its tool count and latest action.
+    expect(translator.activity).toMatchObject([
+      { id: AGENT_ID, kind: "subagent", label: "general-purpose", background: true, tools: 1, lastAction: "Bash: echo hi" },
+    ])
+    clock += 252_000
+    feed(...run.slice(bash + 1))
     translator.finalize("completed")
     assertWellFormed(parts)
+    expect(translator.activity).toEqual([])
+    expect(snapshots.at(-1)).toEqual([])
 
     // Main reply text is intact and never includes subagent partial deltas.
     const texts = parts.filter((p) => p.type === "text-delta").map((p) => p.delta)
@@ -192,37 +207,59 @@ describe("ClaudeStreamTranslator", () => {
       .filter((p) => p.type === "reasoning-delta" && String(p.id).startsWith("subagent-"))
       .map((p) => p.delta)
       .join("")
-    expect(progress).toContain("▸ Subagent general-purpose started in background: Run echo hi")
-    expect(progress).toContain("[general-purpose] Bash: echo hi")
-    expect(progress).toContain("[general-purpose] The command `echo hi` returned exactly `hi`.")
-    expect(progress).toContain("✓ Subagent general-purpose completed: The command `echo hi` returned exactly `hi`.")
-    // task_progress is redundant once subagent messages are visible.
-    expect(progress.match(/Bash/g)).toHaveLength(1)
-
-    // The Bash progress line arrived while "Runn|ing" was streaming: it is emitted after that text block ends.
-    const textEnd = parts.findIndex((p) => p.type === "text-end")
-    const bashLine = parts.findIndex((p) => p.type === "reasoning-delta" && String(p.delta).includes("Bash: echo hi"))
-    expect(bashLine).toBeGreaterThan(textEnd)
+    expect(progress).toBe(
+      "▸ Subagent general-purpose started in background: Run echo hi\n" +
+        "✓ Subagent general-purpose completed in 4m 12s · 1 tool: The command `echo hi` returned exactly `hi`.\n",
+    )
+    // No per-action lines, and only two reasoning parts for the whole subagent.
+    expect(parts.filter((p) => p.type === "reasoning-start")).toHaveLength(2)
     // Subagent tool calls are not emitted as top-level tool parts.
     expect(parts.some((p) => p.type === "tool-call" && p.toolCallId === BASH_IN_AGENT)).toBe(false)
   })
 
-  test("falls back to task_progress when no subagent messages are reported", () => {
-    const { parts, feed } = makeTranslator()
+  test("task_progress only feeds the live status; usage stats from the notification win", () => {
+    const { parts, translator, feed } = makeTranslator({ now: () => 0 })
     feed(
       { type: "system", subtype: "task_started", tool_use_id: "a1", subagent_type: "Explore", description: "Find X" },
       { type: "system", subtype: "task_progress", tool_use_id: "a1", last_tool_name: "Grep" },
       { type: "system", subtype: "task_progress", tool_use_id: "a1", last_tool_name: "Grep" },
       { type: "system", subtype: "task_progress", tool_use_id: "a1", last_tool_name: "Read" },
-      { type: "system", subtype: "task_notification", tool_use_id: "a1", status: "failed" },
     )
+    expect(translator.activity).toMatchObject([{ id: "a1", label: "Explore", tools: 2, lastAction: "Read" }])
+    feed({ type: "system", subtype: "task_notification", tool_use_id: "a1", status: "failed", usage: { tool_uses: 9, duration_ms: 75_000 } })
     assertWellFormed(parts)
     const progress = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
-    expect(progress).toBe(
-      "▸ Subagent Explore started: Find X\n[Explore] Grep\n[Explore] Read\n✗ Subagent Explore failed\n",
-    )
+    expect(progress).toBe("▸ Subagent Explore started: Find X\n✗ Subagent Explore failed in 1m 15s · 9 tools\n")
+    expect(translator.activity).toEqual([])
   })
 
+  test("a foreground Agent call is live until its result; no chat lines without task events", () => {
+    const { parts, translator, feed } = makeTranslator()
+    feed(
+      { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "fg", name: "Agent", input: { subagent_type: "Explore", prompt: "x" } }] } },
+      { type: "assistant", parent_tool_use_id: "fg", message: { content: [{ type: "tool_use", id: "g1", name: "Grep", input: { pattern: "needle" } }] } },
+    )
+    expect(translator.activity).toMatchObject([{ id: "fg", label: "Explore", tools: 1, lastAction: "Grep: needle" }])
+    feed({ type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "fg", content: "found" }] } })
+    expect(translator.activity).toEqual([])
+    expect(parts.some((p) => p.type.startsWith("reasoning"))).toBe(false)
+  })
+
+  test("a thinking block with no visible text leaves no reasoning part", () => {
+    const { parts, feed } = makeTranslator()
+    feed(
+      se({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+      se({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig" } }),
+      se({ type: "content_block_stop", index: 0 }),
+      se({ type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" } }),
+      se({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "" } }),
+      se({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "Hmm" } }),
+      se({ type: "content_block_stop", index: 1 }),
+    )
+    assertWellFormed(parts)
+    expect(parts.filter((p) => p.type === "reasoning-start")).toHaveLength(1)
+    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual(["Hmm"])
+  })
   test("emits a complete tool call from an assistant message when partial events were missed", () => {
     const { parts, feed } = makeTranslator()
     feed(

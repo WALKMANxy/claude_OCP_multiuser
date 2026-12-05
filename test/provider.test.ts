@@ -927,7 +927,7 @@ describe("ClaudeBridgeManager tool and subagent visibility", () => {
     expect(parts.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "toolu_a", result: "found it" })
     const progress = parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta).join("")
     expect(progress).toContain("▸ Subagent Explore started: Look")
-    expect(progress).toContain("[Explore] Grep: needle")
+    expect(progress).not.toContain("Grep")
     // No streamed text: the final result text is still emitted once as the reply.
     expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["found it"])
     expect(types.at(-1)).toBe("finish")
