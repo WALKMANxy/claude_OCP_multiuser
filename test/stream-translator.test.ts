@@ -432,6 +432,62 @@ describe("ClaudeStreamTranslator", () => {
       expect(translator.activity).toEqual([])
     })
 
+    test("a subagent's command known only by task id stays hidden when a later notice has both ids", () => {
+      const { parts, feed, translator } = setup()
+      feed(
+        { type: "system", subtype: "task_started", task_id: "S", task_type: "local_bash", owned_by_subagent: true, parent_task_id: "A", description: "sleep" },
+        { type: "system", subtype: "task_notification", task_id: "S", tool_use_id: "sb", status: "completed", summary: "done" },
+        // Also from the task list alone: a command with a parent task is the subagent's.
+        { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "S2", task_type: "local_bash", parent_task_id: "A" }] },
+        { type: "system", subtype: "task_notification", task_id: "S2", tool_use_id: "sb2", status: "completed" },
+        // A nested agent with a parent task is still an agent.
+        { type: "system", subtype: "task_started", task_id: "N", tool_use_id: "nest", task_type: "local_agent", subagent_type: "Explore", parent_task_id: "A", is_backgrounded: true },
+      )
+      expect(lines(parts)).toBe("▸ Subagent Explore started in background\n")
+      expect(translator.activity.map((a) => a.id)).toEqual(["nest"])
+    })
+
+    test("entries given a grace period are checked again when it ends; nested foreground agents stay", async () => {
+      const { feed, translator, tick } = setup()
+      feed(
+        // A nested foreground agent (its call seen inside a subagent).
+        { type: "assistant", parent_tool_use_id: "top", message: { content: [{ type: "tool_use", id: "fg", name: "Agent", input: { subagent_type: "Explore" } }] } },
+        { type: "assistant", parent_tool_use_id: "fg", message: { content: [{ type: "tool_use", id: "r", name: "Read", input: { file_path: "x" } }] } },
+        // An agent known only from its messages.
+        { type: "assistant", parent_tool_use_id: "ghost", message: { content: [{ type: "text", text: "still here?" }] } },
+      )
+      tick(9_990)
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [] })
+      expect(translator.activity.map((a) => a.id).sort()).toEqual(["fg", "ghost", "top"])
+      tick(20)
+      await new Promise((r) => setTimeout(r, 40))
+      // "top" and "ghost" were seen only through messages; "fg"'s foreground call was seen.
+      expect(translator.activity.map((a) => a.id)).toEqual(["fg"])
+    })
+
+    test("a missing end notice still gets an end line, and a late one changes nothing", () => {
+      const { parts, feed, translator, tick } = setup()
+      feed(
+        { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", run_id: "r1", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+        { type: "system", subtype: "task_started", tool_use_id: "b1", task_id: "B", run_id: "rb", task_type: "local_bash", description: "npm test", is_backgrounded: true },
+      )
+      tick(5_000)
+      feed(
+        { type: "system", subtype: "task_updated", task_id: "A", run_id: "r1", patch: { status: "completed" } },
+        { type: "system", subtype: "task_updated", task_id: "B", run_id: "rb", patch: { status: "failed" } },
+        { type: "system", subtype: "background_tasks_changed", tasks: [] },
+        // The agent resumes (new run); the first run's late notice must not close it.
+        { type: "system", subtype: "task_started", tool_use_id: "ag", task_id: "A", run_id: "r2", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+        { type: "system", subtype: "task_notification", tool_use_id: "ag", task_id: "A", run_id: "r1", status: "completed", summary: "late" },
+      )
+      expect(lines(parts)).toBe(
+        "▸ Subagent general-purpose started in background\n" +
+        "✓ Subagent general-purpose completed in 5s\n✗ Background task failed in 5s: npm test\n" +
+        "▸ Subagent general-purpose resumed in background\n",
+      )
+      expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
+    })
+
     test("an agent woken again after it finished says resumed", () => {
       const { parts, feed, translator } = setup()
       feed(

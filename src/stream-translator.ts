@@ -157,6 +157,18 @@ export class ClaudeStreamTranslator {
   private readonly knownTasks = new Set<string>()
   /** Entries made from a subagent's messages without seeing it start (e.g. a resumed agent). */
   private readonly unverified = new Set<string>()
+  /** Agent calls seen (main thread or nested): whether each runs in the background. */
+  private readonly agentCalls = new Map<string, boolean>()
+  /** Latest status Claude Code reported for a task's current run (task_updated). */
+  private readonly taskStatus = new Map<string, string>()
+  /** Each task's current run, and runs already closed: a late notice for them changes nothing. */
+  private readonly currentRun = new Map<string, string>()
+  private readonly closedRuns = new Set<string>()
+  /** Claude Code's latest background task list, and a recheck when a grace period ends. */
+  private lastListed?: Set<string>
+  private graceTimer?: ReturnType<typeof setTimeout>
+  /** The turn was finalized: no more lines or rechecks. */
+  private done = false
   /** A thinking block started but nothing to show yet (empty thinking is never emitted). */
   private reasoningPending = false
   private lastCall: MainCallUsage | null = null
@@ -298,6 +310,9 @@ export class ClaudeStreamTranslator {
    * never got a result so OpenCode does not show them as running forever.
    */
   finalize(reason: "completed" | "interrupted" | "failed"): void {
+    this.done = true
+    if (this.graceTimer) clearTimeout(this.graceTimer)
+    this.graceTimer = undefined
     this.closeOpenBlocks()
     for (const pending of this.pendingById.values()) {
       this.emitToolCall(pending)
@@ -535,6 +550,7 @@ export class ClaudeStreamTranslator {
 
   /** A main-thread Agent call: tracked until its result (or, if backgrounded, its notification). */
   private trackAgentCall(id: string, background: boolean): void {
+    this.agentCalls.set(id, background)
     if (this.running.has(id) || this.finished.has(id)) return
     this.running.set(id, {
       id,
@@ -579,9 +595,10 @@ export class ClaudeStreamTranslator {
     let entry = this.running.get(parent)
     if (!entry) {
       // Activity of an agent whose start we didn't see (e.g. a resumed process).
-      entry = { id: parent, kind: "subagent", label: this.labelFor(parent), startedAt: this.now(), tools: 0 }
+      const background = this.agentCalls.get(parent)
+      entry = { id: parent, kind: "subagent", label: this.labelFor(parent), startedAt: this.now(), tools: 0, ...(background ? { background: true } : {}) }
       this.running.set(parent, entry)
-      this.unverified.add(parent)
+      if (background === undefined) this.unverified.add(parent)
     }
     if (countsAsTool) entry.tools += 1
     entry.lastAction = truncate(oneLine(action), MAX_ACTIVITY_ACTION)
@@ -625,6 +642,7 @@ export class ClaudeStreamTranslator {
       if (block.type === "tool_use" && typeof block.name === "string") {
         if (AGENT_TOOL_NAMES.has(block.name) && typeof block.id === "string") {
           this.registerAgent(block.id, block.input)
+          this.agentCalls.set(block.id, block.input?.run_in_background === true)
         }
         const summary = summarizeToolInput(block.name, block.input)
         this.noteAction(parent, `${block.name}${summary ? `: ${summary}` : ""}`, true, false)
@@ -661,18 +679,33 @@ export class ClaudeStreamTranslator {
     }
   }
 
+  /**
+   * A background command a subagent started is part of that subagent (its tool count and latest
+   * action already show it): no chat lines, no entry of its own. Known by task id and tool use id,
+   * since later events may carry either; nested agents are never hidden this way.
+   */
+  private isOwnedCommand(msg: any, key: string | null): boolean {
+    const taskId = typeof msg.task_id === "string" ? msg.task_id : ""
+    if ((taskId && this.ownedTasks.has(taskId)) || (key && this.ownedTasks.has(key))) {
+      if (taskId) this.ownedTasks.add(taskId)
+      if (key) this.ownedTasks.add(key)
+      return true
+    }
+    const flagged = msg.owned_by_subagent === true || (typeof msg.parent_task_id === "string" && msg.parent_task_id.length > 0)
+    if (!flagged || isAgentTask(msg)) return false
+    if (taskId) this.ownedTasks.add(taskId)
+    if (key) this.ownedTasks.add(key)
+    return true
+  }
+
   private handleSystem(msg: any): void {
     if (msg.subtype === "background_tasks_changed") {
       this.reconcileTasks(msg.tasks)
       return
     }
     const toolUseId = this.taskKey(msg)
-    // A background command a subagent started is part of that subagent (its tool count and latest
-    // action already show it): no chat lines, no entry of its own.
-    if (toolUseId && (msg.owned_by_subagent === true || (typeof msg.parent_task_id === "string" && msg.parent_task_id))) {
-      this.ownedTasks.add(toolUseId)
-    }
-    if (toolUseId && this.ownedTasks.has(toolUseId)) return
+    if (this.isOwnedCommand(msg, toolUseId)) return
+    const runId = typeof msg.run_id === "string" && msg.run_id ? msg.run_id : undefined
     switch (msg.subtype) {
       case "task_started": {
         const isAgent = isAgentTask(msg)
@@ -682,6 +715,8 @@ export class ClaudeStreamTranslator {
           this.finished.delete(toolUseId)
           this.unverified.delete(toolUseId)
           this.knownTasks.add(toolUseId)
+          this.taskStatus.delete(toolUseId)
+          if (runId) this.currentRun.set(toolUseId, runId)
           this.registerAgent(toolUseId, { subagent_type: msg.subagent_type, description: msg.description })
           this.taskKinds.set(toolUseId, isAgent ? "Subagent" : "Background task")
         }
@@ -707,6 +742,11 @@ export class ClaudeStreamTranslator {
           this.queueProgress(`▸ Subagent ${label} ${resumed ? "resumed" : "started"}${mode}${detail}`)
         }
         // A background command's start is its own Bash call in the chat: only its end gets a line.
+        return
+      }
+      case "task_updated": {
+        const status = msg.patch?.status
+        if (toolUseId && typeof status === "string" && (!runId || this.currentRun.get(toolUseId) === runId)) this.taskStatus.set(toolUseId, status)
         return
       }
       case "task_progress": {
@@ -737,54 +777,92 @@ export class ClaudeStreamTranslator {
         return
       }
       case "task_notification": {
+        // A late notice for a run already closed (by the task list) or replaced by a newer run.
+        if (runId && (this.closedRuns.has(runId) || (toolUseId && this.currentRun.has(toolUseId) && this.currentRun.get(toolUseId) !== runId))) return
+        if (runId) this.closedRuns.add(runId)
         const kind = (toolUseId && this.taskKinds.get(toolUseId)) || (isAgentTask(msg) ? "Subagent" : "Background task")
-        const label = kind === "Subagent" ? ` ${toolUseId ? this.labelFor(toolUseId) : "subagent"}` : ""
         const status = typeof msg.status === "string" ? msg.status : "finished"
         const entry = toolUseId ? this.finishActivity(toolUseId) : undefined
         const durationMs =
           typeof msg.usage?.duration_ms === "number" ? msg.usage.duration_ms : entry ? this.now() - entry.startedAt : undefined
         const tools = typeof msg.usage?.tool_uses === "number" ? msg.usage.tool_uses : entry?.tools
-        const stats = [
-          durationMs !== undefined && durationMs >= 1000 ? `in ${formatDuration(durationMs)}` : "",
-          tools ? `· ${tools} ${tools === 1 ? "tool" : "tools"}` : "",
-        ]
-          .filter(Boolean)
-          .join(" ")
         // A background command has no start line: without a summary its description says which.
         const text = typeof msg.summary === "string" && msg.summary.trim() ? msg.summary : kind === "Background task" ? entry?.description : undefined
-        const summary = text ? `: ${truncate(oneLine(text), MAX_PROGRESS_SNIPPET)}` : ""
-        const mark = status === "completed" ? "✓" : "✗"
-        this.queueProgress(`${mark} ${kind}${label} ${status}${stats ? ` ${stats}` : ""}${summary}`)
+        this.finishLine(kind, toolUseId, status, durationMs, tools, text)
         return
       }
     }
   }
 
+  private finishLine(kind: string, id: string | null, status: string, durationMs: number | undefined, tools: number | undefined, text: string | undefined): void {
+    const label = kind === "Subagent" ? ` ${id ? this.labelFor(id) : "subagent"}` : ""
+    const stats = [
+      durationMs !== undefined && durationMs >= 1000 ? `in ${formatDuration(durationMs)}` : "",
+      tools ? `· ${tools} ${tools === 1 ? "tool" : "tools"}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ")
+    const summary = text ? `: ${truncate(oneLine(text), MAX_PROGRESS_SNIPPET)}` : ""
+    const mark = status === "completed" ? "✓" : status === "ended" ? "•" : "✗"
+    this.queueProgress(`${mark} ${kind}${label} ${status}${stats ? ` ${stats}` : ""}${summary}`)
+  }
+
   /**
    * Claude Code's own list of background tasks running now: a background entry it no longer lists
    * has ended (whether or not its notification reached us). Entries it hasn't reported as tasks
-   * yet are given a moment, since the list can arrive just before their task_started.
+   * yet get a moment (the list can arrive just before their task_started), then are checked again.
    */
   private reconcileTasks(tasks: unknown): void {
     if (!Array.isArray(tasks)) return
     const listed = new Set<string>()
     for (const task of tasks) {
       const id = typeof task?.task_id === "string" ? task.task_id : ""
-      if (id) listed.add(this.taskIds.get(id) ?? id)
+      if (!id) continue
+      // A subagent's own command, as the list describes it.
+      if (typeof task.parent_task_id === "string" && task.parent_task_id && typeof task.task_type === "string" && !isAgentTask(task)) {
+        this.ownedTasks.add(id)
+      }
+      listed.add(this.taskIds.get(id) ?? id)
     }
+    this.lastListed = listed
+    this.pruneUnlisted()
+  }
+
+  private pruneUnlisted(): void {
+    const listed = this.lastListed
+    if (!listed) return
     const now = this.now()
+    let wait = 0
     let changed = false
     for (const entry of [...this.running.values()]) {
       if (listed.has(entry.id)) continue
       if (!entry.background && entry.kind !== "task" && !this.unverified.has(entry.id)) continue
-      if (!this.knownTasks.has(entry.id) && now - entry.startedAt < UNLISTED_GRACE_MS) continue
+      if (!this.knownTasks.has(entry.id)) {
+        const left = UNLISTED_GRACE_MS - (now - entry.startedAt)
+        if (left > 0) {
+          wait = wait ? Math.min(wait, left) : left
+          continue
+        }
+      }
+      // It ended without a notice reaching us: its end line, with Claude Code's last status.
       this.running.delete(entry.id)
       this.finished.set(entry.id, entry)
       this.unverified.delete(entry.id)
+      const run = this.currentRun.get(entry.id)
+      if (run) this.closedRuns.add(run)
+      const kind = entry.kind === "task" ? "Background task" : "Subagent"
+      this.finishLine(kind, entry.id, this.taskStatus.get(entry.id) ?? "ended", now - entry.startedAt, entry.tools, kind === "Background task" ? entry.description : undefined)
       changed = true
     }
     if (this.finished.size > 50) for (const id of [...this.finished.keys()].slice(0, this.finished.size - 50)) this.finished.delete(id)
     if (changed) this.activityChanged()
+    if (wait && !this.graceTimer && !this.done) {
+      this.graceTimer = setTimeout(() => {
+        this.graceTimer = undefined
+        if (!this.done) this.pruneUnlisted()
+      }, wait)
+      this.graceTimer.unref?.()
+    }
   }
 
   private queueProgress(line: string): void {
