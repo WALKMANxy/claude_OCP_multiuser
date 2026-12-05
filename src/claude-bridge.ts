@@ -3246,6 +3246,11 @@ export class ClaudeBridgeManager {
               try {
                 child.stdin?.end()
               } catch {}
+              startGrace()
+            }
+
+            /** After a result with input closed: Claude Code should exit; if it doesn't, it is stopped. */
+            const startGrace = () => {
               if (resultGraceTimer) clearTimeout(resultGraceTimer)
               resultGraceTimer = setTimeout(() => {
                 resultGraceTimer = undefined
@@ -3262,7 +3267,9 @@ export class ClaudeBridgeManager {
              * empty list). Work listed again, or the main agent running again, keeps it open.
              */
             const settleAfterResult = () => {
-              if (!pendingResult || closed || finished || inputClosed) return
+              if (!pendingResult || closed || finished) return
+              // A result of a run that started after input closed: the exit grace starts again.
+              if (inputClosed) return startGrace()
               if (!translator.backgroundIdle) {
                 if (closeTimer) clearTimeout(closeTimer)
                 closeTimer = undefined

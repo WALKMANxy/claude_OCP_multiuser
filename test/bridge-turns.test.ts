@@ -536,6 +536,21 @@ describe("prompt transport", () => {
       expect(state).toBe("open")
     })
 
+    test("a run after input closed still ends by the exit grace after its result", async () => {
+      const started = Date.now()
+      const { parts } = await run(async (proc, ended) => {
+        await tick()
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "first" })
+        await tick(60)
+        expect(ended()).toBe(true)
+        // Claude Code runs again after input closed, answers, and never exits.
+        line(proc, { type: "system", subtype: "init" })
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "second" })
+      }, { execFileFn: () => {} })
+      expect(parts.some((p: any) => p.type === "finish")).toBe(true)
+      expect(Date.now() - started).toBeLessThan(5_000)
+    })
+
     test("a Claude Code silent before any result is stopped with an error", async () => {
       const { parts } = await run(async () => {}, { backgroundSilenceMs: 80, execFileFn: () => {} })
       expect(parts.some((p: any) => p.type === "error" && /no output/.test(String(p.error?.message)))).toBe(true)
