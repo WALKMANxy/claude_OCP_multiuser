@@ -16,7 +16,13 @@ import type {
   ClaudeUsageSummary,
 } from "./rpc.js"
 
-const USAGE_CACHE_TTL_MS = 60_000
+/**
+ * How long a `/usage` result serves passive reads (opening the popover). The session and weekly
+ * bars stay live from Claude Code's own stream in between; an explicit refresh always fetches.
+ */
+const USAGE_CACHE_TTL_MS = 10 * 60_000
+/** After a failed `/usage`, passive reads wait this long before spawning it again. */
+const USAGE_ERROR_BACKOFF_MS = 60_000
 const USAGE_TIMEOUT_MS = 20_000
 
 const QUOTA_LINE_RE = /^(.+?):\s*(\d+)%\s*used\s*·\s*resets\s*(.+)$/gm
@@ -317,6 +323,7 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
       }))
 
   const cache = new Map<string, ClaudeUsageSummary>()
+  const failures = new Map<string, ClaudeUsageSummary>()
   const inFlight = new Map<string, Promise<ClaudeUsageSummary>>()
 
   const getUsage = async function getUsage(profileId: string, force = false): Promise<ClaudeUsageSummary> {
@@ -329,12 +336,20 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
     if (!force && cached && !cached.error && now() - cached.fetchedAt < ttlMs) {
       return cached
     }
+    const failed = failures.get(profileId)
+    if (!force && failed && now() - failed.fetchedAt < USAGE_ERROR_BACKOFF_MS) {
+      return cached ?? failed
+    }
 
     const existingInFlight = inFlight.get(profileId)
     if (existingInFlight) {
       return existingInFlight
     }
 
+    const fail = (summary: ClaudeUsageSummary): ClaudeUsageSummary => {
+      failures.set(profileId, summary)
+      return summary
+    }
     let promise!: Promise<ClaudeUsageSummary>
     promise = (async (): Promise<ClaudeUsageSummary> => {
       try {
@@ -348,17 +363,19 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
 
         if (code !== 0) {
           const msg = redactSecrets(stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`)
-          return makeErrorSummary(profileId, now(), msg)
+          return fail(makeErrorSummary(profileId, now(), msg))
         }
 
         const summary = parseClaudeUsageOutput(stdout, profileId, now())
         if (!summary.error) {
           cache.set(profileId, summary)
+          failures.delete(profileId)
+          return summary
         }
-        return summary
+        return fail(summary)
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        return makeErrorSummary(profileId, now(), msg)
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err))
+        return fail(makeErrorSummary(profileId, now(), msg))
       } finally {
         if (inFlight.get(profileId) === promise) {
           inFlight.delete(profileId)
@@ -373,9 +390,11 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
   const invalidate = (profileId?: string): void => {
     if (profileId) {
       cache.delete(profileId)
+      failures.delete(profileId)
       inFlight.delete(profileId)
     } else {
       cache.clear()
+      failures.clear()
       inFlight.clear()
     }
   }

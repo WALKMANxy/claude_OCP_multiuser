@@ -238,13 +238,45 @@ describe("createClaudeUsageFetcher", () => {
     expect(err1.error).toBe("claude auth expired")
     expect(err1.buckets).toHaveLength(0)
 
-    const err2 = await getUsage("claude1")
+    // A passive read right after a failure doesn't spawn again; an explicit refresh does.
+    expect((await getUsage("claude1")).error).toBe("claude auth expired")
+    expect(attempt).toBe(1)
+
+    const err2 = await getUsage("claude1", true)
     expect(err2.error).toBe("Invalid JSON from claude /usage")
 
-    const ok = await getUsage("claude1")
+    const ok = await getUsage("claude1", true)
     expect(ok.error).toBeNull()
     expect(ok.buckets).toHaveLength(3)
     expect(attempt).toBe(3)
+  })
+
+  test("passive reads use a result for 10 minutes by default, and back off 60s after a failure", async () => {
+    let clock = 0
+    let fail = true
+    let calls = 0
+    const getUsage = createClaudeUsageFetcher({
+      now: () => clock,
+      profiles: [{ id: "claude1", configDir: "/tmp/.claude1" }],
+      runner: async () => {
+        calls += 1
+        return fail ? { stdout: "", stderr: "offline", code: 1 } : { stdout: REAL_CLAUDE_USAGE_JSON, stderr: "", code: 0 }
+      },
+    })
+    await getUsage("claude1")
+    clock += 30_000
+    await getUsage("claude1")
+    expect(calls).toBe(1)
+    clock += 31_000
+    fail = false
+    expect((await getUsage("claude1")).error).toBeNull()
+    expect(calls).toBe(2)
+    clock += 9 * 60_000
+    await getUsage("claude1")
+    expect(calls).toBe(2)
+    clock += 2 * 60_000
+    await getUsage("claude1")
+    expect(calls).toBe(3)
   })
 
   test("returns error when process exceeds timeout and unknown profile fails cleanly", async () => {
