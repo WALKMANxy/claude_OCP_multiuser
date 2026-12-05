@@ -275,3 +275,79 @@ export function relayKeySessionID(key: string): string {
   const i = key.indexOf("|")
   return i >= 0 ? key.slice(i + 1) : key
 }
+
+/**
+ * Approval prompts: Claude Code asks this relay tool (`--permission-prompt-tool
+ * mcp__oc__approve`) before running something its permission mode doesn't allow by itself, and
+ * the bridge shows OpenCode's own permission prompt, so the user's OpenCode permission rules
+ * apply too. Offered only while the mode needs it (Ask, Accept edits).
+ */
+export const APPROVE_TOOL = "approve"
+export const APPROVE_TOOL_FULL_NAME = `${RELAY_TOOL_PREFIX}${APPROVE_TOOL}`
+
+export const APPROVE_DESCRIPTOR: McpToolDescriptor = {
+  name: APPROVE_TOOL,
+  description:
+    "Internal: Claude Code calls this itself to ask the user for permission before running a tool. Never call it directly.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      tool_name: { type: "string" },
+      input: { type: "object" },
+      tool_use_id: { type: "string" },
+    },
+    required: ["tool_name", "input"],
+  },
+}
+
+export interface PermissionRequest {
+  /** OpenCode permission action (`bash`, `edit`, `webfetch`, ...), so OpenCode's rules apply. */
+  readonly action: string
+  /** What the action touches (a command, a file path, a URL). */
+  readonly resources: string[]
+  readonly metadata: Record<string, unknown>
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 ? v : undefined
+}
+
+/** Maps a Claude Code permission request to OpenCode's permission vocabulary. */
+export function permissionRequestFor(toolName: string, input: unknown): PermissionRequest {
+  const i = (input && typeof input === "object" ? input : {}) as Record<string, unknown>
+  const metadata = { claudeTool: toolName }
+  switch (toolName) {
+    case "Bash":
+    case "PowerShell":
+      return { action: "bash", resources: [str(i.command) ?? ""], metadata }
+    case "Edit":
+    case "MultiEdit":
+    case "Write":
+    case "NotebookEdit":
+      return { action: "edit", resources: [str(i.file_path) ?? str(i.notebook_path) ?? ""], metadata }
+    case "Read":
+    case "Glob":
+    case "Grep":
+      return { action: "read", resources: [str(i.file_path) ?? str(i.path) ?? str(i.pattern) ?? ""], metadata }
+    case "WebFetch":
+      return { action: "webfetch", resources: [str(i.url) ?? ""], metadata }
+    case "WebSearch":
+      return { action: "websearch", resources: [str(i.query) ?? ""], metadata }
+    default: {
+      let summary = ""
+      try {
+        summary = JSON.stringify(input ?? {}).slice(0, 500)
+      } catch {}
+      return { action: toolName.startsWith("mcp__") ? toolName : toolName.toLowerCase(), resources: [summary], metadata }
+    }
+  }
+}
+
+/** The single text block Claude Code expects back from a permission prompt tool. */
+export function permissionAnswer(allowed: boolean, input: unknown, message?: string): string {
+  return JSON.stringify(
+    allowed
+      ? { behavior: "allow", updatedInput: input && typeof input === "object" ? input : {} }
+      : { behavior: "deny", message: message || "The user denied this action." },
+  )
+}

@@ -1,6 +1,6 @@
 # Backport plan: features from the Antigravity plugin
 
-Status (5 Dec 2026): items 1, 2, 3, 4 and 6 are **done** and merged on `dev` (item 4 verified live, see HANDOFF.md). Item 5 (approval prompts) is **not started**. Each item waits for its own go-ahead.
+Status (5 Dec 2026): items 1 to 6 are **done** and merged on `dev` (item 4 verified live, see HANDOFF.md). Item 5 (approval prompts) is **done**. Each item waits for its own go-ahead.
 
 Source of the ideas: `D:\coding\opencode-antigravity-acp_471` (see its `PARITY_PLAN.md`).
 
@@ -78,7 +78,7 @@ Implemented as planned, with these differences: the MCP server is named `oc` (to
    - `question`: OpenCode shows the prompt, and the answer reaches Claude
    - the session map and cache stay intact across the steps
 
-## Item 5 (follow-up to item 4): approval prompts, making Ask mode work (medium): not started
+## Item 5 (follow-up to item 4): approval prompts, making Ask mode work (medium): done (no step split needed: the plugin API's `permission.assert` shows OpenCode's prompt and waits; also active in Accept edits)
 
 **Plan:**
 1. With the relay in place, start the CLI with `--permission-prompt-tool mcp__opencode__approve` when the mode is `default` (Ask).

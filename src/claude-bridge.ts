@@ -36,7 +36,12 @@ import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.
 import { openStreamDebugLog } from "./debug-stream.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import {
+  APPROVE_DESCRIPTOR,
+  APPROVE_TOOL,
+  APPROVE_TOOL_FULL_NAME,
   RELAY_TOOL_PREFIX,
+  permissionAnswer,
+  permissionRequestFor,
   buildRelayToolSnapshot,
   buildFollowUpPrompt,
   steerMessagesAfterResults,
@@ -121,6 +126,17 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
+  /**
+   * Shows OpenCode's permission prompt (the plugin API's `permission.assert`): resolves when
+   * allowed, rejects when denied. Used for Claude Code's approval requests in Ask and Accept
+   * edits modes.
+   */
+  readonly assertPermission?: (input: {
+    readonly sessionID: string
+    readonly action: string
+    readonly resources: string[]
+    readonly metadata?: Record<string, unknown>
+  }) => Promise<void>
   /** Called when a turn reports new rate-limit data for a profile (live quota card). */
   readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
 }
@@ -1227,6 +1243,9 @@ export class ClaudeBridgeManager {
   private readonly toolSnapshots = new Map<string, RelayToolSnapshot>()
   /** The running Claude turn per OpenCode session that relayed calls belong to. */
   private readonly relayTurns = new Map<string, RelayTurnHandle>()
+  /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
+  private readonly approvalKeys = new Set<string>()
+  private readonly assertPermission?: ClaudeBridgeManagerOptions["assertPermission"]
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
@@ -1239,6 +1258,7 @@ export class ClaudeBridgeManager {
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.onRateLimit = options?.onRateLimit
+    this.assertPermission = options?.assertPermission
     this.relay = new McpRelayServer({
       getTools: (key) => this.relayToolsFor(key),
       callTool: (key, toolName, args, signal) => this.handleRelayCall(key, toolName, args, signal),
@@ -1615,13 +1635,54 @@ export class ClaudeBridgeManager {
     this.toolSnapshots.set(key, next)
   }
 
+  /** Code Mode is on for the profile and thread a relay key belongs to. */
+  private codeModeForKey(key: string): boolean {
+    const i = key.indexOf("|")
+    return i > 0 && this.isCodeModeEnabled(key.slice(0, i), key.slice(i + 1))
+  }
+
+  /** `tools/list`: OpenCode's tools in Code Mode, plus the approval tool while it is needed. */
   private relayToolsFor(key: string): McpToolDescriptor[] {
-    return [...(this.toolSnapshots.get(key)?.descriptors ?? [])]
+    const tools = this.codeModeForKey(key) ? [...(this.toolSnapshots.get(key)?.descriptors ?? [])] : []
+    if (this.approvalKeys.has(key)) tools.push(APPROVE_DESCRIPTOR)
+    return tools
+  }
+
+  /**
+   * Claude Code's approval request (`--permission-prompt-tool`): OpenCode's own permission prompt
+   * decides, with the user's OpenCode permission rules applied.
+   */
+  private async handleApproval(key: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
+    const a = (args && typeof args === "object" ? args : {}) as { tool_name?: unknown; input?: unknown }
+    const toolName = typeof a.tool_name === "string" ? a.tool_name : "tool"
+    const answer = (allowed: boolean, message?: string): McpCallToolResult => ({
+      content: [{ type: "text", text: permissionAnswer(allowed, a.input, message) }],
+    })
+    if (!this.assertPermission) return answer(false, "OpenCode's permission prompt is not available.")
+    const sessionID = key.slice(key.indexOf("|") + 1)
+    const request = permissionRequestFor(toolName, a.input)
+    try {
+      await Promise.race([
+        this.assertPermission({ sessionID, action: request.action, resources: request.resources, metadata: request.metadata }),
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(new Error("The approval request was cancelled."))
+          signal.addEventListener("abort", () => reject(new Error("The approval request was cancelled.")), { once: true })
+        }),
+      ])
+      return answer(true)
+    } catch (err) {
+      const reason = err instanceof Error && err.message ? err.message : ""
+      return answer(false, reason ? `Denied in OpenCode: ${reason}` : "The user denied this action in OpenCode.")
+    }
   }
 
   private handleRelayCall(key: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
     const turn = this.relayTurns.get(key)
-    const original = this.toolSnapshots.get(key)?.safeToOriginal.get(safeName)
+    if (safeName === APPROVE_TOOL && this.approvalKeys.has(key)) {
+      if (!turn) return Promise.resolve({ content: [{ type: "text", text: permissionAnswer(false, {}, "No active Claude turn.") }] })
+      return this.handleApproval(key, args, signal)
+    }
+    const original = this.codeModeForKey(key) ? this.toolSnapshots.get(key)?.safeToOriginal.get(safeName) : undefined
     if (!turn) {
       return Promise.resolve({ content: [{ type: "text", text: "No active Claude turn for this OpenCode session." }], isError: true })
     }
@@ -1735,6 +1796,7 @@ export class ClaudeBridgeManager {
       removeRelayMcpConfig(sessionID, profile.configDir)
       this.relay.revokeSession(relayKey(profile.id, sessionID))
       this.toolSnapshots.delete(relayKey(profile.id, sessionID))
+      this.approvalKeys.delete(relayKey(profile.id, sessionID))
     }
   }
 
@@ -1883,8 +1945,13 @@ export class ClaudeBridgeManager {
 
         // Code Mode: OpenCode's tools for this turn (none for throwaway runs or when it's off).
         const relaySnapshot = !ephemeral && session.codeMode ? bridge.toolSnapshots.get(relayKey(activeProfile.id, sessionID)) : undefined
+        // Ask and Accept edits: Claude Code's approval requests go to OpenCode's permission prompt.
+        const approvalsNeeded =
+          !ephemeral && Boolean(bridge.assertPermission) && (effectiveMode === "default" || effectiveMode === "accept-edits")
+        if (approvalsNeeded) bridge.approvalKeys.add(relayKey(activeProfile.id, sessionID))
+        else bridge.approvalKeys.delete(relayKey(activeProfile.id, sessionID))
         let relayConfigPath: string | null = null
-        if (relaySnapshot && relaySnapshot.descriptors.length > 0) {
+        if ((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded) {
           const key = relayKey(activeProfile.id, sessionID)
           try {
             await bridge.relay.start()
@@ -1906,7 +1973,7 @@ export class ClaudeBridgeManager {
             return localStatusReply("This session was closed.", "session_closed")
           }
         }
-        const relayedTools = relayConfigPath ? [...relaySnapshot!.safeToOriginal.values()] : []
+        const relayedTools = relayConfigPath && relaySnapshot ? [...relaySnapshot.safeToOriginal.values()] : []
 
         const attachmentDir = join(tmpdir(), "claude-multiuser-attachments", sessionID.replace(/[^\w.-]+/g, "_"))
         let savedAttachments = false
@@ -1954,6 +2021,7 @@ export class ClaudeBridgeManager {
           // runs them). Claude Code's own question tool can't reach the user under -p.
           cliArgs.push("--mcp-config", relayConfigPath, "--allowedTools", "mcp__oc")
           if (relayedTools.includes("question")) cliArgs.push("--disallowedTools", "AskUserQuestion")
+          if (approvalsNeeded) cliArgs.push("--permission-prompt-tool", APPROVE_TOOL_FULL_NAME)
         }
 
         if (resumeSessionId) {

@@ -322,6 +322,10 @@ export default Plugin.define({
       spawnFn: spawnFnOpt,
       execFileFn: execFileFnOpt,
       resolveBinaryFn: resolveBinaryFnOpt,
+      // Ask / Accept edits: Claude Code's approval requests show OpenCode's permission prompt.
+      assertPermission: ctx.permission?.assert
+        ? (input) => ctx.permission.assert(input as any)
+        : undefined,
       // Live quota: Claude Code reports rate-limit data on every turn; tell the GUI to refresh.
       onRateLimit: (profileId, snapshot) => {
         void emitRpcEvent("usageChanged", { profileId, live: liveQuotaFromSnapshot(snapshot) as any })
