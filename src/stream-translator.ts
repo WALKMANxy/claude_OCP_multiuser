@@ -164,7 +164,7 @@ export class ClaudeStreamTranslator {
   /** Each task's current run, and runs already closed: a late notice for them changes nothing. */
   private readonly currentRun = new Map<string, string>()
   private readonly closedRuns = new Set<string>()
-  /** Claude Code's latest background task list, and a recheck when a grace period ends. */
+  /** Claude Code's latest background task list (raw task ids), and a recheck when a grace ends. */
   private lastListed?: Set<string>
   private graceTimer?: ReturnType<typeof setTimeout>
   /** The turn was finalized: no more lines or rechecks. */
@@ -309,10 +309,15 @@ export class ClaudeStreamTranslator {
    * Ends the turn: closes blocks, ends dangling tool inputs and resolves tool calls that
    * never got a result so OpenCode does not show them as running forever.
    */
-  finalize(reason: "completed" | "interrupted" | "failed"): void {
+  /** No more rechecks or activity updates (the process is gone, whichever way it ended). */
+  stop(): void {
     this.done = true
     if (this.graceTimer) clearTimeout(this.graceTimer)
     this.graceTimer = undefined
+  }
+
+  finalize(reason: "completed" | "interrupted" | "failed"): void {
+    this.stop()
     this.closeOpenBlocks()
     for (const pending of this.pendingById.values()) {
       this.emitToolCall(pending)
@@ -585,6 +590,7 @@ export class ClaudeStreamTranslator {
   }
 
   private activityChanged(): void {
+    if (this.done && this.running.size > 0) return
     try {
       this.options?.onActivity?.()
     } catch {}
@@ -691,8 +697,15 @@ export class ClaudeStreamTranslator {
       if (key) this.ownedTasks.add(key)
       return true
     }
-    const flagged = msg.owned_by_subagent === true || (typeof msg.parent_task_id === "string" && msg.parent_task_id.length > 0)
-    if (!flagged || isAgentTask(msg)) return false
+    // Named as an agent by the event or by a call we saw: never hidden.
+    const agent =
+      msg.task_type === "local_agent" || msg.task_type === "remote_agent" ||
+      (typeof msg.subagent_type === "string" && msg.subagent_type.length > 0) || (key !== null && this.agentCalls.has(key))
+    if (agent) return false
+    // Explicitly the subagent's; or a child task that is positively a command.
+    const command = typeof msg.task_type === "string" && msg.task_type.length > 0
+    const flagged = msg.owned_by_subagent === true || (command && typeof msg.parent_task_id === "string" && msg.parent_task_id.length > 0)
+    if (!flagged) return false
     if (taskId) this.ownedTasks.add(taskId)
     if (key) this.ownedTasks.add(key)
     return true
@@ -752,12 +765,16 @@ export class ClaudeStreamTranslator {
       case "task_progress": {
         if (!toolUseId) return
         this.knownTasks.add(toolUseId)
-        // An entry made from messages alone gets its name here.
-        const named = this.running.get(toolUseId)
-        if (named?.label === "subagent" && typeof msg.subagent_type === "string" && msg.subagent_type) {
+        // A run seen here first (its start missed) is its current run.
+        if (runId && !this.currentRun.has(toolUseId)) this.currentRun.set(toolUseId, runId)
+        // An agent seen without its start gets its name here (now or for its later entry).
+        if (typeof msg.subagent_type === "string" && msg.subagent_type) {
           this.registerAgent(toolUseId, { subagent_type: msg.subagent_type, description: msg.description })
-          named.label = this.labelFor(toolUseId)
-          this.activityChanged()
+          const named = this.running.get(toolUseId)
+          if (named?.label === "subagent") {
+            named.label = this.labelFor(toolUseId)
+            this.activityChanged()
+          }
         }
         if (this.agentsWithMessages.has(toolUseId)) return
         const tool = typeof msg.last_tool_name === "string" ? msg.last_tool_name : ""
@@ -822,15 +839,19 @@ export class ClaudeStreamTranslator {
       if (typeof task.parent_task_id === "string" && task.parent_task_id && typeof task.task_type === "string" && !isAgentTask(task)) {
         this.ownedTasks.add(id)
       }
-      listed.add(this.taskIds.get(id) ?? id)
+      listed.add(id)
+      // A run seen here first (its start missed) is its current run.
+      const key = this.taskIds.get(id) ?? id
+      if (typeof task.run_id === "string" && task.run_id && !this.currentRun.has(key)) this.currentRun.set(key, task.run_id)
     }
     this.lastListed = listed
     this.pruneUnlisted()
   }
 
   private pruneUnlisted(): void {
-    const listed = this.lastListed
-    if (!listed) return
+    if (!this.lastListed || this.done) return
+    // Resolved now: a task id may have been mapped to its tool use id since the list came.
+    const listed = new Set([...this.lastListed].map((id) => this.taskIds.get(id) ?? id))
     const now = this.now()
     let wait = 0
     let changed = false

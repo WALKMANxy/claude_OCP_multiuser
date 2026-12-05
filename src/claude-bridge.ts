@@ -2803,6 +2803,7 @@ export class ClaudeBridgeManager {
                 bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
               }
               // Nothing this process started is running any more (a newer process's status stays).
+              translator.stop()
               if (!ephemeral) bridge.setActivity(activityKey, translator, [])
               if (session.activeProc === child) {
                 session.activeProc = undefined

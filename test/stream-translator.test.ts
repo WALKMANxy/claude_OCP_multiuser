@@ -488,6 +488,62 @@ describe("ClaudeStreamTranslator", () => {
       expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
     })
 
+    test("a task listed before its start maps later, and a grace recheck doesn't end it", async () => {
+      const { parts, feed, translator, tick } = setup()
+      feed(
+        { type: "assistant", parent_tool_use_id: "ghost", message: { content: [{ type: "text", text: "hm" }] } },
+        { type: "assistant", message: { content: [{ type: "tool_use", id: "agent", name: "Agent", input: { subagent_type: "general-purpose", run_in_background: true } }] } },
+      )
+      tick(9_990)
+      // The list names task A before task_started maps A to "agent".
+      feed(
+        { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] },
+        { type: "system", subtype: "task_started", tool_use_id: "agent", task_id: "A", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true },
+      )
+      tick(20)
+      await new Promise((r) => setTimeout(r, 40))
+      expect(translator.activity.map((a) => a.id)).toEqual(["agent"])
+      feed({ type: "system", subtype: "task_notification", tool_use_id: "agent", task_id: "A", status: "completed", summary: "ok" })
+      expect(lines(parts)).toContain("✓ Subagent general-purpose completed")
+    })
+
+    test("a run first seen through progress gets one end line", () => {
+      const { parts, feed } = setup()
+      feed(
+        { type: "system", subtype: "task_progress", tool_use_id: "old", task_id: "O", run_id: "r9", subagent_type: "Explore", description: "Reading" },
+        { type: "assistant", parent_tool_use_id: "old", message: { content: [{ type: "text", text: "working" }] } },
+        { type: "system", subtype: "task_updated", task_id: "O", run_id: "r9", patch: { status: "completed" } },
+        { type: "system", subtype: "background_tasks_changed", tasks: [] },
+        { type: "system", subtype: "task_notification", tool_use_id: "old", task_id: "O", run_id: "r9", status: "completed", summary: "late" },
+      )
+      expect(lines(parts)).toBe("✓ Subagent Explore completed\n")
+    })
+
+    test("an explicit ownership flag counts even without a task type; a bare parent task id doesn't", () => {
+      const { parts, feed, translator } = setup()
+      feed(
+        { type: "system", subtype: "task_notification", tool_use_id: "sb", task_id: "S", owned_by_subagent: true, status: "completed", summary: "Background command done" },
+        { type: "system", subtype: "task_started", tool_use_id: "x", task_id: "X", parent_task_id: "A", subagent_type: "Explore", is_backgrounded: true },
+      )
+      expect(lines(parts)).toBe("▸ Subagent Explore started in background\n")
+      expect(translator.activity.map((a) => a.id)).toEqual(["x"])
+    })
+
+    test("a stopped translator publishes nothing more", async () => {
+      let published = 0
+      let clock = 0
+      const { feed, translator } = makeTranslator({ now: () => clock, onActivity: () => published++ })
+      feed({ type: "assistant", parent_tool_use_id: "a", message: { content: [{ type: "text", text: "x" }] } })
+      feed({ type: "assistant", parent_tool_use_id: "b", message: { content: [{ type: "text", text: "y" }] } })
+      clock = 9_995
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [] })
+      translator.stop()
+      const before = published
+      clock = 20_000
+      await new Promise((r) => setTimeout(r, 30))
+      expect(published).toBe(before)
+    })
+
     test("an agent woken again after it finished says resumed", () => {
       const { parts, feed, translator } = setup()
       feed(
