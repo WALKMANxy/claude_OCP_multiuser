@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.3.0)
+## 0.3.0 (2026-12-05)
 
 ### Added
 - **Code Mode:** Claude can use OpenCode's own tools (subagents, other models, the question form, MCP tools, ...) through a loopback MCP relay. A relayed call runs as a regular OpenCode tool call, and the same Claude process continues with its result. A message you send while tools run becomes a real follow-up turn. Toggle it per thread in the pill popover.
@@ -18,6 +18,13 @@
 - Removing or moving a profile revokes its relay tokens and deletes its relay config files.
 - Plugin-written files are owner-only; on Windows, new plugin folders on a drive outside your user folder drop inherited access.
 - Error text shown in the UI (and the debug log) masks tokens, keys, emails, your home path and a pasted sign-in code.
+
+### Speed and cost
+- Measured against the Claude Code CLI on the same prompts: follow-up turns write and read exactly the same cache tokens, one model call per turn, same 1-hour cache TTL.
+- Opening the popover reuses a `/usage` result for 10 minutes (the session and weekly bars stay live from Claude Code's own stream) and waits 60 seconds after a failed one; Refresh always fetches.
+- Thread-to-Claude-session links and per-thread settings are read from and merged into the profile's files (atomic writes), so plugin instances for different OpenCode locations never drop each other's entries: a lost link would mean a cold, full-price cache write.
+- A reset fences turns still starting (also across plugin instances), and fails loudly if it couldn't be saved; quota from before a sign-in or from a profile's previous folder is never shown.
+- The `claude` binary is resolved once per configured path instead of on every turn; Pure Claude skips the tool snapshot work.
 
 ### Fixed
 - Compaction: persisted handoff records, no raw slash command over history, superseded results.
