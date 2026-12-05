@@ -135,7 +135,9 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
     readonly sessionID: string
     readonly action: string
     readonly resources: string[]
+    readonly save?: string[]
     readonly metadata?: Record<string, unknown>
+    readonly source?: { readonly type: "tool"; readonly messageID: string; readonly id: string }
   }) => Promise<void>
   /**
    * Withdraws a pending OpenCode permission prompt (an approval request Claude Code cancelled):
@@ -1678,7 +1680,11 @@ export class ClaudeBridgeManager {
         sessionID,
         action: request.action,
         resources: request.resources,
+        ...(request.save.length > 0 ? { save: request.save } : {}),
         metadata: { ...request.metadata, claudeApprovalId: approvalId },
+        // Its own source: OpenCode rejects every pending request sharing a source when one is
+        // rejected, so withdrawing this one must not reject others.
+        source: { type: "tool", messageID: `claude-approval-${approvalId}`, id: approvalId },
       }).then(
         () => "allowed" as const,
         (err: unknown) => err,

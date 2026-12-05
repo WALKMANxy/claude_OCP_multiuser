@@ -305,6 +305,8 @@ export interface PermissionRequest {
   readonly action: string
   /** What the action touches (a command, a file path, a URL). */
   readonly resources: string[]
+  /** What OpenCode saves when the user picks "Always" (the same command, path or URL). */
+  readonly save: string[]
   readonly metadata: Record<string, unknown>
 }
 
@@ -323,7 +325,7 @@ export function permissionRequestsFor(toolName: string, input: unknown): Permiss
   const i = (input && typeof input === "object" ? input : {}) as Record<string, unknown>
   const metadata = { claudeTool: toolName }
   const one = (kind: string, resource: string | undefined): PermissionRequest[] => [
-    { action: `claude.${kind}`, resources: [resource ?? ""], metadata },
+    { action: `claude.${kind}`, resources: [resource ?? ""], save: resource ? [resource] : [], metadata },
   ]
   switch (toolName) {
     case "Bash":
@@ -352,8 +354,29 @@ export function permissionRequestsFor(toolName: string, input: unknown): Permiss
     }
   }
 }
-/** Inputs larger than this are not echoed back as `updatedInput` (Claude Code can reject large answers). */
+/** Inputs larger than this (UTF-8 bytes) are not echoed back as `updatedInput` (Claude Code can reject large answers). */
 const MAX_ECHOED_INPUT_CHARS = 30_000
+
+/** Claude's approval actions, which OpenCode should ask about unless the user's rules say otherwise. */
+export const CLAUDE_APPROVAL_ACTIONS = "claude.*"
+
+/**
+ * Agent transform: OpenCode's agents start from a catch-all `* -> allow` rule, so Claude's
+ * approval actions would never prompt. Insert `<action> -> ask` right after that catch-all, so it
+ * overrides only the default: the agent's own rules and the user's config rules come later and
+ * still win (last match wins), and saved "Always" approvals settle the ask. Agents without the
+ * catch-all (e.g. those that start from deny-all) are left alone. Returns true when it changed.
+ */
+export function insertDefaultAsk(
+  permissions: { action: string; resource: string; effect: "allow" | "deny" | "ask" }[],
+  action: string,
+): boolean {
+  if (permissions.some((r) => r.action === action)) return false
+  const catchAll = permissions.findIndex((r) => r.action === "*" && r.resource === "*" && r.effect === "allow")
+  if (catchAll < 0) return false
+  permissions.splice(catchAll + 1, 0, { action, resource: "*", effect: "ask" })
+  return true
+}
 /** The single text block Claude Code expects back from a permission prompt tool. */
 export function permissionAnswer(allowed: boolean, input: unknown, message?: string): string {
   if (!allowed) return JSON.stringify({ behavior: "deny", message: message || "The user denied this action." })
@@ -361,7 +384,7 @@ export function permissionAnswer(allowed: boolean, input: unknown, message?: str
   // answers can be rejected).
   let size = Infinity
   try {
-    size = JSON.stringify(input ?? {}).length
+    size = Buffer.byteLength(JSON.stringify(input ?? {}), "utf8")
   } catch {}
   return JSON.stringify(
     size <= MAX_ECHOED_INPUT_CHARS ? { behavior: "allow", updatedInput: input && typeof input === "object" ? input : {} } : { behavior: "allow" },

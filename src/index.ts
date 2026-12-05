@@ -1,5 +1,5 @@
 import * as childProcess from "node:child_process"
-import { isRelayedTool } from "./code-mode.js"
+import { CLAUDE_APPROVAL_ACTIONS, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
 import { basename, dirname } from "node:path"
@@ -426,6 +426,21 @@ export default Plugin.define({
     // added profiles (e.g. via /claude-add-profile or CLI fs.watch) without falling back
     // to npm-installing the virtual aisdk package ID.
     const hookRegs: HookRegistrationLike[] = []
+    // Claude's approval actions (claude.*) ask by default; the user's rules still win.
+    if (typeof ctx.agent?.transform === "function") {
+      try {
+        hookRegs.push(
+          (await ctx.agent.transform((editor) => {
+            for (const agent of editor.list()) {
+              editor.update(agent.id, (a) => {
+                insertDefaultAsk(a.permissions as any, CLAUDE_APPROVAL_ACTIONS)
+              })
+            }
+          })) as any,
+        )
+        void ctx.agent.reload?.().catch(() => {})
+      } catch {}
+    }
     hookRegs.push(
       await ctx.aisdk.hook("sdk", (input) => {
         const providerID = input.model?.providerID

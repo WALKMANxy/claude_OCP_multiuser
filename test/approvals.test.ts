@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager } from "../src/claude-bridge.js"
-import { permissionAnswer, permissionRequestsFor } from "../src/code-mode.js"
+import { insertDefaultAsk, permissionAnswer, permissionRequestsFor } from "../src/code-mode.js"
 
 function makeFakeProc() {
   const proc = new EventEmitter() as any
@@ -74,7 +74,7 @@ function makeBridge(assertPermission?: (input: any) => Promise<void>) {
 describe("approval mapping", () => {
   test("Claude tools map to Claude's own OpenCode permission actions", () => {
     expect(permissionRequestsFor("Bash", { command: "git status && rm -rf build" })).toEqual([
-      { action: "claude.execute", resources: ["git status && rm -rf build"], metadata: { claudeTool: "Bash" } },
+      { action: "claude.execute", resources: ["git status && rm -rf build"], save: ["git status && rm -rf build"], metadata: { claudeTool: "Bash" } },
     ])
     expect(permissionRequestsFor("Write", { file_path: "/etc/x.conf" })).toMatchObject([{ action: "claude.edit", resources: ["/etc/x.conf"] }])
     expect(permissionRequestsFor("Grep", { pattern: "foo", path: "/repo/src" })).toMatchObject([{ action: "claude.read", resources: ["/repo/src"] }])
@@ -84,6 +84,8 @@ describe("approval mapping", () => {
   test("answers are the single JSON text Claude Code expects; large inputs are not echoed", () => {
     expect(JSON.parse(permissionAnswer(true, { command: "ls" }))).toEqual({ behavior: "allow", updatedInput: { command: "ls" } })
     expect(JSON.parse(permissionAnswer(true, { content: "x".repeat(50_000) }))).toEqual({ behavior: "allow" })
+    // Bytes, not characters: 20,000 Japanese characters are ~60 KB.
+    expect(JSON.parse(permissionAnswer(true, { content: "日".repeat(20_000) }))).toEqual({ behavior: "allow" })
     expect(JSON.parse(permissionAnswer(false, {}, "no"))).toEqual({ behavior: "deny", message: "no" })
   })
 })
@@ -118,7 +120,8 @@ describe("approvals through OpenCode", () => {
       (bridge as any).handleRelayCall("claude1|a2", "approve", { tool_name: "Bash", input }, new AbortController().signal)
     const ok = await approve({ command: "npm test" })
     expect(JSON.parse(ok.content[0].text)).toEqual({ behavior: "allow", updatedInput: { command: "npm test" } })
-    expect(asked[0]).toMatchObject({ sessionID: "a2", action: "claude.execute", resources: ["npm test"] })
+    expect(asked[0]).toMatchObject({ sessionID: "a2", action: "claude.execute", resources: ["npm test"], save: ["npm test"] })
+    expect(asked[0].source).toMatchObject({ type: "tool", id: asked[0].metadata.claudeApprovalId })
     allow = false
     const no = await approve({ command: "rm -rf x" })
     expect(JSON.parse(no.content[0].text)).toEqual({ behavior: "deny", message: "Denied in OpenCode: not now" })
@@ -201,5 +204,24 @@ describe("approval review fixes", () => {
     exit(procs[0])
     await reading
     bridge.disposeAll()
+  })
+})
+
+describe("default ask for Claude's approval actions", () => {
+  test("inserted right after the catch-all allow, so later (user) rules still win", () => {
+    const rules: any[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*.env", effect: "ask" },
+      { action: "claude.execute", resource: "git *", effect: "allow" },
+    ]
+    expect(insertDefaultAsk(rules, "claude.*")).toBe(true)
+    expect(rules.map((r) => `${r.action}:${r.effect}`)).toEqual(["*:allow", "claude.*:ask", "read:ask", "claude.execute:allow"])
+    expect(insertDefaultAsk(rules, "claude.*")).toBe(false)
+  })
+
+  test("agents that start from deny-all are left alone", () => {
+    const rules: any[] = [{ action: "*", resource: "*", effect: "deny" }]
+    expect(insertDefaultAsk(rules, "claude.*")).toBe(false)
+    expect(rules).toHaveLength(1)
   })
 })
