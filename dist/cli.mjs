@@ -1446,7 +1446,7 @@ function parseClaudeAuthStatusOutput(stdout, stderr, code, _profileId, checkedAt
   const accountEmail = normalizeOptionalString(parsed.email) ?? normalizeOptionalString(parsed.accountEmail) ?? normalizeOptionalString(parsed.account?.email);
   const subscriptionType = normalizeOptionalString(parsed.subscriptionType) ?? normalizeOptionalString(parsed.subscription_type) ?? normalizeOptionalString(parsed.plan);
   const credentialExpiresAt = normalizeExpiryValue(parsed.loginExpiresAt) ?? normalizeExpiryValue(parsed.credentialExpiresAt) ?? normalizeExpiryValue(parsed.credential_expires_at) ?? normalizeExpiryValue(parsed.expiresAt);
-  const rawMessage = normalizeOptionalString(parsed.message) ?? normalizeOptionalString(parsed.error) ?? (cleanErr || null);
+  const rawMessage = normalizeOptionalString(parsed.message) ?? normalizeOptionalString(parsed.error) ?? (cleanErr ? redactSecrets(cleanErr) : null);
   const expiresMs = credentialExpiresAt ? Date.parse(credentialExpiresAt) : NaN;
   const isTimestampExpired = Number.isFinite(expiresMs) && expiresMs <= checkedAt;
   const isMessageExpired = Boolean(rawMessage && /\bexpired\b/i.test(rawMessage));

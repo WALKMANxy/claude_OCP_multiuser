@@ -292,7 +292,7 @@ export function parseClaudeAuthStatusOutput(
   const rawMessage =
     normalizeOptionalString(parsed.message) ??
     normalizeOptionalString(parsed.error) ??
-    (cleanErr || null)
+    (cleanErr ? redactSecrets(cleanErr) : null)
 
   const expiresMs = credentialExpiresAt ? Date.parse(credentialExpiresAt) : NaN
   const isTimestampExpired = Number.isFinite(expiresMs) && expiresMs <= checkedAt
