@@ -159,7 +159,7 @@ How it works: a loopback-only MCP server in the plugin (a token per profile and 
 ### Troubleshooting
 
 - **Plugin reloads**: OpenCode reloads a `file://` plugin when its files change. A turn running at that moment stops with a short note ("Interrupted: the Claude multiuser plugin was reloaded…"); the Claude session is kept, so just send a message to continue.
-- **Stream debug log**: set `CLAUDE_MULTIUSER_DEBUG_STREAM=1` for the OpenCode service to write each turn's spawn arguments, raw `stream-json` lines and exit code to `<temp>/claude-multiuser-debug/<session>.jsonl` (thinking signatures dropped, long strings capped, no environment variables).
+- **Stream debug log**: set `CLAUDE_MULTIUSER_DEBUG_STREAM=1` for the OpenCode service to write each turn's spawn arguments, raw `stream-json` lines and exit code to `<temp>/claude-multiuser-debug/<session>.jsonl` (thinking signatures dropped, long strings capped, no environment variables, tokens, keys, emails and your home path masked; the prompt itself is sent over stdin and is not in the spawn arguments).
 
 ### Turns, Context and Quota
 
@@ -167,7 +167,7 @@ How it works: a loopback-only MCP server in the plugin (a token per profile and 
 - **Real context size**: each turn reports the last API call's input as the context size. Claude Code's own `result` usage sums every call of the turn, which made tool-heavy turns look many times larger and could trigger needless OpenCode compactions.
 - **Compaction**: Claude Code keeps the full context in its own resumable session and compacts it itself (`autoCompactWindow`). OpenCode compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch the thread to another model); they never spend quota or touch the Claude session.
 - **Titles and one-off generations** run in a separate, non-persisted `claude -p` (titles on Haiku) with a five-minute prompt-cache TTL, so they never interrupt or enter the resumable session and never pay the one-hour cache-write rate.
-- **Attachments**: files and images attached to a message are saved under the system temp folder (`claude-multiuser-attachments/<session>`) and passed to Claude by path (with `--add-dir`), so it can open them with its Read tool.
+- **Attachments**: files and images attached to a message are saved in the profile's own folder (`opencode-attachments/`, readable only by you, deleted with the thread) and passed to Claude by path (with `--add-dir`), so it can open them with its Read tool.
 - **Subagents**: new sessions are told to work directly and use subagents only for large, parallelizable work, since each subagent starts with a fresh context and costs extra usage.
 
 ---
@@ -220,7 +220,7 @@ Running `claude-multiuser shim <slug>` (or passing `--shim` to `add`) creates an
 - Windows: `%USERPROFILE%\.local\bin\claude-<slug>.cmd`
 - macOS / Linux: `~/.local/bin/claude-<slug>` (`chmod 0o755`, `#!/bin/sh`)
 
-Each shim strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN`, exports `CLAUDE_CONFIG_DIR` for that profile, and forwards all CLI arguments to `claude`. Shims include a `Managed by claude-opencode-multiuser` marker so existing user scripts are never overwritten or deleted without `--force`.
+Each shim strips API keys, auth tokens and anything that would send the profile's login elsewhere (`ANTHROPIC_BASE_URL`, custom headers, Bedrock/Vertex/Foundry switches), exports `CLAUDE_CONFIG_DIR` for that profile, and forwards all CLI arguments to `claude`. Shims include a `Managed by claude-opencode-multiuser` marker so existing user scripts are never overwritten or deleted without `--force`.
 
 ---
 
