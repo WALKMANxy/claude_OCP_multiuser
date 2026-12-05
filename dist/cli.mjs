@@ -6,6 +6,7 @@ import { win32, posix, relative, resolve, isAbsolute, join, normalize, dirname, 
 import * as process$1 from "node:process";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import "node:crypto";
 const DISALLOWED_NODE_HOSTS = /* @__PURE__ */ new Set([
   "opencode",
   "opencode.exe",
@@ -1964,7 +1965,8 @@ class AuthLoginManager {
     }
   }
 }
-const USAGE_CACHE_TTL_MS = 6e4;
+const USAGE_CACHE_TTL_MS = 10 * 6e4;
+const USAGE_ERROR_BACKOFF_MS = 6e4;
 const USAGE_TIMEOUT_MS = 2e4;
 const QUOTA_LINE_RE = /^(.+?):\s*(\d+)%\s*used\s*·\s*resets\s*(.+)$/gm;
 const ACTIVITY_LINE_RE = /^Last (24h|7d)\s*·\s*(\d+)\s*requests\s*·\s*(\d+)\s*sessions$/gm;
@@ -2161,6 +2163,7 @@ function createClaudeUsageFetcher(options) {
     resolveBinaryFn: options?.resolveBinaryFn
   }));
   const cache = /* @__PURE__ */ new Map();
+  const failures = /* @__PURE__ */ new Map();
   const inFlight = /* @__PURE__ */ new Map();
   const getUsage = async function getUsage2(profileId, force = false) {
     const profile = resolveProfile(profileId);
@@ -2171,10 +2174,18 @@ function createClaudeUsageFetcher(options) {
     if (!force && cached && !cached.error && now() - cached.fetchedAt < ttlMs) {
       return cached;
     }
+    const failed = failures.get(profileId);
+    if (!force && failed && now() - failed.fetchedAt < USAGE_ERROR_BACKOFF_MS) {
+      return cached ?? failed;
+    }
     const existingInFlight = inFlight.get(profileId);
     if (existingInFlight) {
       return existingInFlight;
     }
+    const fail = (summary) => {
+      failures.set(profileId, summary);
+      return summary;
+    };
     let promise;
     promise = (async () => {
       try {
@@ -2187,16 +2198,18 @@ function createClaudeUsageFetcher(options) {
         });
         if (code !== 0) {
           const msg = redactSecrets(stderr.trim() || stdout.trim() || `claude /usage exited with code ${code}`);
-          return makeErrorSummary(profileId, now(), msg);
+          return fail(makeErrorSummary(profileId, now(), msg));
         }
         const summary = parseClaudeUsageOutput(stdout, profileId, now());
         if (!summary.error) {
           cache.set(profileId, summary);
+          failures.delete(profileId);
+          return summary;
         }
-        return summary;
+        return fail(summary);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return makeErrorSummary(profileId, now(), msg);
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+        return fail(makeErrorSummary(profileId, now(), msg));
       } finally {
         if (inFlight.get(profileId) === promise) {
           inFlight.delete(profileId);
@@ -2209,9 +2222,11 @@ function createClaudeUsageFetcher(options) {
   const invalidate = (profileId) => {
     if (profileId) {
       cache.delete(profileId);
+      failures.delete(profileId);
       inFlight.delete(profileId);
     } else {
       cache.clear();
+      failures.clear();
       inFlight.clear();
     }
   };
