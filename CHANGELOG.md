@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-05)
 
 ### Changed
 - **Subagents, kept lean:** the chat gets one start line and one finish line per subagent (a woken background agent says "resumed"); what it is doing shows live and unsaved in the pill (`3 agents · Auto`) and the popover's **Running now** list, folded by default (`Running now · 3 agents · 2 tasks`).
