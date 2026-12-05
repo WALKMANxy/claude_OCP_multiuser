@@ -312,42 +312,99 @@ function str(v: unknown): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined
 }
 
-/** Maps a Claude Code permission request to OpenCode's permission vocabulary. */
-export function permissionRequestFor(toolName: string, input: unknown): PermissionRequest {
+/** Subcommands of a shell command line (split on `&&`, `||`, `;`, `|`, newlines; quotes ignored). */
+function shellParts(command: string): string[] {
+  return command
+    .split(/&&|\|\||[;|\n]/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+}
+
+function isInside(path: string, dir: string, win: boolean): boolean {
+  const norm = (p: string) => {
+    let n = p.replace(/[\\/]+/g, "/").replace(/\/+$/, "")
+    if (win) n = n.toLowerCase()
+    return n
+  }
+  const a = norm(path)
+  const b = norm(dir)
+  return a === b || a.startsWith(`${b}/`)
+}
+
+function isAbsolute(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("/") || p.startsWith("\\\\")
+}
+
+/**
+ * Maps a Claude Code permission request to OpenCode's permission checks, so the user's OpenCode
+ * rules decide. Mirrors OpenCode's own tools conservatively: a shell command is checked as the
+ * whole command and as each of its subcommands (any deny rule matches; all must be allowed),
+ * and a path outside the working directory is first checked as `external_directory`.
+ */
+export function permissionRequestsFor(
+  toolName: string,
+  input: unknown,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): PermissionRequest[] {
   const i = (input && typeof input === "object" ? input : {}) as Record<string, unknown>
   const metadata = { claudeTool: toolName }
+  const win = platform === "win32"
+  const external = (path: string | undefined): PermissionRequest[] => {
+    if (!path || !isAbsolute(path) || isInside(path, cwd, win)) return []
+    const dir = path.replace(/[\\/][^\\/]*$/, "") || path
+    return [{ action: "external_directory", resources: [dir], metadata }]
+  }
   switch (toolName) {
     case "Bash":
-    case "PowerShell":
-      return { action: "bash", resources: [str(i.command) ?? ""], metadata }
+    case "PowerShell": {
+      const command = str(i.command) ?? ""
+      const parts = shellParts(command)
+      const resources = [...new Set([command, ...parts])].filter(Boolean)
+      return [{ action: "shell", resources: resources.length > 0 ? resources : [""], metadata }]
+    }
     case "Edit":
     case "MultiEdit":
     case "Write":
-    case "NotebookEdit":
-      return { action: "edit", resources: [str(i.file_path) ?? str(i.notebook_path) ?? ""], metadata }
-    case "Read":
+    case "NotebookEdit": {
+      const path = str(i.file_path) ?? str(i.notebook_path) ?? ""
+      return [...external(path), { action: "edit", resources: [path], metadata }]
+    }
+    case "Read": {
+      const path = str(i.file_path) ?? ""
+      return [...external(path), { action: "read", resources: [path], metadata }]
+    }
     case "Glob":
-    case "Grep":
-      return { action: "read", resources: [str(i.file_path) ?? str(i.path) ?? str(i.pattern) ?? ""], metadata }
+    case "Grep": {
+      const path = str(i.path)
+      return [...external(path), { action: toolName.toLowerCase(), resources: [str(i.pattern) ?? path ?? ""], metadata }]
+    }
     case "WebFetch":
-      return { action: "webfetch", resources: [str(i.url) ?? ""], metadata }
+      return [{ action: "webfetch", resources: [str(i.url) ?? ""], metadata }]
     case "WebSearch":
-      return { action: "websearch", resources: [str(i.query) ?? ""], metadata }
+      return [{ action: "websearch", resources: [str(i.query) ?? ""], metadata }]
     default: {
       let summary = ""
       try {
         summary = JSON.stringify(input ?? {}).slice(0, 500)
       } catch {}
-      return { action: toolName.startsWith("mcp__") ? toolName : toolName.toLowerCase(), resources: [summary], metadata }
+      return [{ action: toolName.startsWith("mcp__") ? toolName : toolName.toLowerCase(), resources: [summary], metadata }]
     }
   }
 }
 
+/** Inputs larger than this are not echoed back as `updatedInput` (Claude Code can reject large answers). */
+const MAX_ECHOED_INPUT_CHARS = 30_000
 /** The single text block Claude Code expects back from a permission prompt tool. */
 export function permissionAnswer(allowed: boolean, input: unknown, message?: string): string {
+  if (!allowed) return JSON.stringify({ behavior: "deny", message: message || "The user denied this action." })
+  // The input is unchanged: echo it only when small (older Claude Code versions want it; large
+  // answers can be rejected).
+  let size = Infinity
+  try {
+    size = JSON.stringify(input ?? {}).length
+  } catch {}
   return JSON.stringify(
-    allowed
-      ? { behavior: "allow", updatedInput: input && typeof input === "object" ? input : {} }
-      : { behavior: "deny", message: message || "The user denied this action." },
+    size <= MAX_ECHOED_INPUT_CHARS ? { behavior: "allow", updatedInput: input && typeof input === "object" ? input : {} } : { behavior: "allow" },
   )
 }

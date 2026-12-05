@@ -326,6 +326,15 @@ export default Plugin.define({
       assertPermission: ctx.permission?.assert
         ? (input) => ctx.permission.assert(input as any)
         : undefined,
+      cancelPermission: ctx.permission?.list
+        ? async (sessionID, approvalId) => {
+            const pending = (await ctx.permission.list({ sessionID } as any)) as any[]
+            for (const request of pending ?? []) {
+              if (request?.metadata?.claudeApprovalId !== approvalId) continue
+              await ctx.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as any)
+            }
+          }
+        : undefined,
       // Live quota: Claude Code reports rate-limit data on every turn; tell the GUI to refresh.
       onRateLimit: (profileId, snapshot) => {
         void emitRpcEvent("usageChanged", { profileId, live: liveQuotaFromSnapshot(snapshot) as any })

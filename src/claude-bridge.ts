@@ -41,7 +41,7 @@ import {
   APPROVE_TOOL_FULL_NAME,
   RELAY_TOOL_PREFIX,
   permissionAnswer,
-  permissionRequestFor,
+  permissionRequestsFor,
   buildRelayToolSnapshot,
   buildFollowUpPrompt,
   steerMessagesAfterResults,
@@ -137,6 +137,11 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
     readonly resources: string[]
     readonly metadata?: Record<string, unknown>
   }) => Promise<void>
+  /**
+   * Withdraws a pending OpenCode permission prompt (an approval request Claude Code cancelled):
+   * the request carries `metadata.claudeApprovalId`.
+   */
+  readonly cancelPermission?: (sessionID: string, approvalId: string) => Promise<void>
   /** Called when a turn reports new rate-limit data for a profile (live quota card). */
   readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
 }
@@ -1246,6 +1251,7 @@ export class ClaudeBridgeManager {
   /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
   private readonly approvalKeys = new Set<string>()
   private readonly assertPermission?: ClaudeBridgeManagerOptions["assertPermission"]
+  private readonly cancelPermission?: ClaudeBridgeManagerOptions["cancelPermission"]
   private readonly activeProcs = new Set<ChildProcess>()
   private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
@@ -1259,6 +1265,7 @@ export class ClaudeBridgeManager {
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.onRateLimit = options?.onRateLimit
     this.assertPermission = options?.assertPermission
+    this.cancelPermission = options?.cancelPermission
     this.relay = new McpRelayServer({
       getTools: (key) => this.relayToolsFor(key),
       callTool: (key, toolName, args, signal) => this.handleRelayCall(key, toolName, args, signal),
@@ -1616,7 +1623,7 @@ export class ClaudeBridgeManager {
     const session = this.getOrCreateSession(sessionID, profile)
     session.codeMode = Boolean(enabled)
     this.storeCodeMode(profile, sessionID, session.codeMode)
-    if (!session.codeMode) this.relay.revokeSession(relayKey(profile.id, sessionID))
+
     return this.getState(sessionID, profileId)
   }
 
@@ -1659,21 +1666,40 @@ export class ClaudeBridgeManager {
       content: [{ type: "text", text: permissionAnswer(allowed, a.input, message) }],
     })
     if (!this.assertPermission) return answer(false, "OpenCode's permission prompt is not available.")
+    const profileId = key.slice(0, key.indexOf("|"))
     const sessionID = key.slice(key.indexOf("|") + 1)
-    const request = permissionRequestFor(toolName, a.input)
-    try {
-      await Promise.race([
-        this.assertPermission({ sessionID, action: request.action, resources: request.resources, metadata: request.metadata }),
-        new Promise<never>((_, reject) => {
-          if (signal.aborted) reject(new Error("The approval request was cancelled."))
-          signal.addEventListener("abort", () => reject(new Error("The approval request was cancelled.")), { once: true })
-        }),
-      ])
-      return answer(true)
-    } catch (err) {
-      const reason = err instanceof Error && err.message ? err.message : ""
-      return answer(false, reason ? `Denied in OpenCode: ${reason}` : "The user denied this action in OpenCode.")
+    const approvalId = randomUUID()
+    const cancelled = new Promise<"cancelled">((resolve) => {
+      if (signal.aborted) resolve("cancelled")
+      signal.addEventListener("abort", () => resolve("cancelled"), { once: true })
+    })
+    for (const request of permissionRequestsFor(toolName, a.input, this.cwd ?? process.cwd(), this.platform ?? process.platform)) {
+      const asserted = this.assertPermission({
+        sessionID,
+        action: request.action,
+        resources: request.resources,
+        metadata: { ...request.metadata, claudeApprovalId: approvalId },
+      }).then(
+        () => "allowed" as const,
+        (err: unknown) => err,
+      )
+      const outcome = await Promise.race([asserted, cancelled])
+      if (outcome === "allowed") continue
+      if (outcome === "cancelled") {
+        // Claude Code gave up on the request: withdraw OpenCode's prompt too.
+        void this.cancelPermission?.(sessionID, approvalId).catch(() => {})
+        return answer(false, "The approval request was cancelled.")
+      }
+      // A deny rule or a rejection with feedback (Tool.Error) goes back to Claude, which continues.
+      if ((outcome as any)?._tag === "Tool.Error") {
+        const reason = (outcome as any).message ? String((outcome as any).message) : ""
+        return answer(false, reason ? `Denied in OpenCode: ${reason}` : "Denied in OpenCode.")
+      }
+      // A plain rejection stops the turn, as it does for OpenCode's own tools.
+      setTimeout(() => this.interruptSession(sessionID, profileId), 0)
+      return answer(false, "The user rejected this action and stopped the turn.")
     }
+    return answer(true)
   }
 
   private handleRelayCall(key: string, safeName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult> {
@@ -1948,8 +1974,11 @@ export class ClaudeBridgeManager {
         // Ask and Accept edits: Claude Code's approval requests go to OpenCode's permission prompt.
         const approvalsNeeded =
           !ephemeral && Boolean(bridge.assertPermission) && (effectiveMode === "default" || effectiveMode === "accept-edits")
-        if (approvalsNeeded) bridge.approvalKeys.add(relayKey(activeProfile.id, sessionID))
-        else bridge.approvalKeys.delete(relayKey(activeProfile.id, sessionID))
+        // Throwaway title/generate runs never touch the main turn's approvals.
+        if (!ephemeral) {
+          if (approvalsNeeded) bridge.approvalKeys.add(relayKey(activeProfile.id, sessionID))
+          else bridge.approvalKeys.delete(relayKey(activeProfile.id, sessionID))
+        }
         let relayConfigPath: string | null = null
         if ((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded) {
           const key = relayKey(activeProfile.id, sessionID)
