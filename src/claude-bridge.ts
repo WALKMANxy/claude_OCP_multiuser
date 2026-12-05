@@ -2359,7 +2359,7 @@ export class ClaudeBridgeManager {
               bridge.relay.authHeaders(key)[0].value,
             )
           } catch (err) {
-            session.lastError = `Code Mode is unavailable for this turn: ${redactSecrets(err instanceof Error ? err.message : String(err))}`
+            session.lastError = `OpenCode tools are unavailable for this turn: ${redactSecrets(err instanceof Error ? err.message : String(err))}`
             relayConfigPath = null
           }
         }

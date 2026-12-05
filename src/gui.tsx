@@ -51,6 +51,7 @@ import {
   type ClaudeSubmitLoginCodeOutput,
   type ClaudeUsageSummary,
   type ClaudeLiveQuota,
+  type ClaudeChatDefaultsState,
 } from "./rpc.js"
 
 const ERROR_BACKOFF_MS = 10_000
@@ -102,16 +103,6 @@ const MODE_OPTIONS: ReadonlyArray<{
   },
   { id: "default", label: "Ask", detail: "Prompts before file edits and shell commands." },
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
-]
-
-const CODE_MODE_OPTIONS: ReadonlyArray<{ readonly enabled: boolean; readonly label: string }> = [
-  { enabled: false, label: "Pure Claude" },
-  { enabled: true, label: "Code Mode" },
-]
-
-const CHROME_OPTIONS: ReadonlyArray<{ readonly enabled: boolean; readonly label: string }> = [
-  { enabled: false, label: "Off" },
-  { enabled: true, label: "On" },
 ]
 
 function fmtErr(e: unknown): string {
@@ -983,6 +974,8 @@ interface ClaudeMultiuserRpcEvents {
 }
 
 interface ClaudeMultiuserRpcClient {
+  getChatDefaults(input: Record<string, never>, options?: RpcCallOptions): Promise<ClaudeChatDefaultsState>
+  setChatDefaults(input: Partial<ClaudeChatDefaultsState>, options?: RpcCallOptions): Promise<ClaudeChatDefaultsState>
   listProfiles(
     input: Record<string, never>,
     options?: RpcCallOptions,
@@ -1900,6 +1893,116 @@ export default Plugin.define({
     queueMicrotask(() => {
       void ensureProfilesLoaded()
     })
+
+    /** Manage window > Settings: what new chats start with (one set for all Claude profiles). */
+    function ChatDefaultsSettings(props: { readonly directory?: string }) {
+      const [defaults, setDefaults] = createSignal<ClaudeChatDefaultsState | undefined>(undefined)
+      const [saving, setSaving] = createSignal(false)
+      const uid = `clm-defaults-${Math.random().toString(36).slice(2, 8)}`
+
+      void getRpc()
+        .getChatDefaults({}, buildOpts(props.directory))
+        .then((d: ClaudeChatDefaultsState) => {
+          if (!ctx.signal.aborted) setDefaults(d)
+        })
+        .catch(() => {})
+
+      const save = async (patch: Partial<ClaudeChatDefaultsState>) => {
+        if (saving()) return
+        setSaving(true)
+        try {
+          const next = await getRpc().setChatDefaults(patch, buildOpts(props.directory))
+          if (!ctx.signal.aborted) setDefaults(next)
+        } catch (err) {
+          ctx.toast.show({ title: "Couldn't save the settings", description: fmtErr(err), variant: "error" })
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      return (
+        <div class="clm-sec clm-settings">
+          <div class="clm-sec-head">
+            <span class="clm-sec-title">Settings: defaults for new chats</span>
+          </div>
+          <Show
+            when={defaults()}
+            fallback={
+              <div class="clm-loading-row">
+                <ctx.ui.Loader size="small" />
+                <span>Loading settings...</span>
+              </div>
+            }
+          >
+            {(d) => (
+              <>
+                <div class="clm-switch-group">
+                  <ctx.ui.Switch
+                    label="OpenCode tools"
+                    description="Subagents, questions and MCP from OpenCode, next to Claude Code's own tools."
+                    checked={d().codeMode}
+                    onChange={(v: boolean) => void save({ codeMode: v })}
+                    disabled={saving()}
+                  />
+                </div>
+                <p class="clm-hint">
+                  Claude also gets OpenCode's own tools, through a private connection inside the plugin: real OpenCode
+                  subagents on any model, OpenCode's question form, Code Mode's execute, and your MCP servers. Tools
+                  Claude Code already has (files, shell, web) aren't passed. The tool list adds a little context once
+                  per chat (then it's read from cache). Switching it in the middle of a chat costs a small cache rebuild,
+                  so pick it at the start.
+                </p>
+
+                <div class="clm-sec-head">
+                  <span id={`${uid}-mode`} class="clm-sec-title">
+                    Approval mode
+                  </span>
+                </div>
+                <div role="group" aria-labelledby={`${uid}-mode`} class="clm-mode-grid">
+                  <For each={MODE_OPTIONS}>
+                    {(opt) => (
+                      <button
+                        type="button"
+                        class="clm-seg-btn"
+                        aria-pressed={d().mode === opt.id}
+                        disabled={saving()}
+                        title={opt.detail}
+                        onClick={() => void save({ mode: opt.id })}
+                      >
+                        <span>{opt.label}</span>
+                        <Show when={d().mode === opt.id}>
+                          <span class="clm-check-icon" aria-hidden="true">
+                            <ctx.ui.Icon name="check-small" size="small" />
+                          </span>
+                        </Show>
+                      </button>
+                    )}
+                  </For>
+                </div>
+                <p class="clm-hint">
+                  Ask and Accept edits stop at OpenCode's permission prompt, so unattended runs (subagents, automations)
+                  on these profiles wait until someone answers. OpenCode's plan agent always uses Plan.
+                </p>
+
+                <div class="clm-switch-group">
+                  <ctx.ui.Switch
+                    label="Remember my last choice"
+                    description="Your latest OpenCode tools and approval mode choice in a chat becomes the default for the next new chat."
+                    checked={d().remember}
+                    onChange={(v: boolean) => void save({ remember: v })}
+                    disabled={saving()}
+                  />
+                </div>
+                <p class="clm-hint">
+                  These apply to new chats only; a chat keeps the settings it started with. Claude in Chrome is offered
+                  on request: Claude asks before connecting your browser.
+                </p>
+              </>
+            )}
+          </Show>
+        </div>
+      )
+    }
 
     function ProfileAuthBlock(props: {
       readonly profileId: string
@@ -2849,6 +2952,8 @@ export default Plugin.define({
                   </div>
                 </Show>
               </Show>
+
+              <ChatDefaultsSettings directory={directory} />
             </div>
           </ctx.ui.Dialog>
         )
@@ -2858,7 +2963,6 @@ export default Plugin.define({
     function ClaudeControlsPopover(input: ComposerPillMenuProps) {
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<ClaudeApprovalMode | null>(null)
-      const [chromeSaving, setChromeSaving] = createSignal<boolean | null>(null)
       const [codeModeSaving, setCodeModeSaving] = createSignal<boolean | null>(null)
       const [resetting, setResetting] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
@@ -3017,28 +3121,6 @@ export default Plugin.define({
         }
       }
 
-      const selectChrome = async (enabled: boolean) => {
-        const pid = profileId()
-        if (!pid || chromeSaving() !== null || chromeEnabled() === enabled) return
-        const sid = sessionID()
-        const dir = directory()
-        setActionError(null)
-        setChromeSaving(enabled)
-        const key = stateKey(sid, pid)
-        const gen = nextGen(key)
-        try {
-          const next = await getRpc().setChrome(
-            { sessionID: sid, profileId: pid, enabled },
-            buildOpts(dir),
-          )
-          updateSessionState(sid, pid, next, gen)
-        } catch (err) {
-          setActionError(fmtErr(err))
-        } finally {
-          setChromeSaving(null)
-        }
-      }
-
       const handleResetSession = async () => {
         const pid = profileId()
         if (!pid || resetting()) return
@@ -3076,10 +3158,7 @@ export default Plugin.define({
 
       const modeHeadingId = `${uid}-mode`
       const modeHintId = `${uid}-mode-hint`
-      const codeModeHeadingId = `${uid}-codemode`
       const codeModeHintId = `${uid}-codemode-hint`
-      const chromeHeadingId = `${uid}-chrome`
-      const chromeHintId = `${uid}-chrome-hint`
 
       return (
         <div class="clm-pop">
@@ -3161,82 +3240,23 @@ export default Plugin.define({
           </div>
 
           <div class="clm-sec">
-            <div class="clm-sec-head">
-              <span id={codeModeHeadingId} class="clm-sec-title">
-                Tools
-              </span>
-            </div>
-            <div role="group" aria-labelledby={codeModeHeadingId} class="clm-mode-grid">
-              <For each={CODE_MODE_OPTIONS}>
-                {(opt) => {
-                  const selected = () => codeModeEnabled() === opt.enabled
-                  const saving = () => codeModeSaving() === opt.enabled
-                  return (
-                    <button
-                      type="button"
-                      class="clm-seg-btn"
-                      aria-pressed={selected()}
-                      aria-describedby={codeModeHintId}
-                      disabled={codeModeSaving() !== null}
-                      onClick={() => void selectCodeMode(opt.enabled)}
-                    >
-                      <span>{opt.enabled && relayedToolCount() > 0 ? `${opt.label} (${relayedToolCount()})` : opt.label}</span>
-                      <Show when={!saving()} fallback={<ctx.ui.Loader size="small" />}>
-                        <Show when={selected()}>
-                          <span class="clm-check-icon" aria-hidden="true">
-                            <ctx.ui.Icon name="check-small" size="small" />
-                          </span>
-                        </Show>
-                      </Show>
-                    </button>
-                  )
-                }}
-              </For>
+            <div class="clm-switch-group">
+              <ctx.ui.Switch
+                label={relayedToolCount() > 0 && codeModeEnabled() ? `OpenCode tools (${relayedToolCount()})` : "OpenCode tools"}
+                description="Subagents, questions, MCP"
+                checked={codeModeEnabled()}
+                onChange={(v: boolean) => void selectCodeMode(v)}
+                disabled={codeModeSaving() !== null}
+              />
             </div>
             <p id={codeModeHintId} class="clm-hint">
-              {codeModeEnabled()
-                ? "Claude also gets OpenCode's tools: real OpenCode subagents on any model, questions to you, and Code Mode. Switching mid-thread costs one partial cache rebuild."
-                : "Claude uses only Claude Code's own tools. Switching mid-thread costs one partial cache rebuild."}
+              Switching mid-chat costs a small cache rebuild. More in Manage &gt; Settings.
             </p>
-          </div>
-          <div class="clm-sec">
-            <div class="clm-sec-head">
-              <span id={chromeHeadingId} class="clm-sec-title">
-                Claude in Chrome
-              </span>
-            </div>
-            <div role="group" aria-labelledby={chromeHeadingId} class="clm-mode-grid">
-              <For each={CHROME_OPTIONS}>
-                {(opt) => {
-                  const selected = () => chromeEnabled() === opt.enabled
-                  const saving = () => chromeSaving() === opt.enabled
-                  return (
-                    <button
-                      type="button"
-                      class="clm-seg-btn"
-                      aria-pressed={selected()}
-                      aria-describedby={chromeHintId}
-                      disabled={chromeSaving() !== null}
-                      onClick={() => void selectChrome(opt.enabled)}
-                    >
-                      <span>{opt.label}</span>
-                      <Show when={!saving()} fallback={<ctx.ui.Loader size="small" />}>
-                        <Show when={selected()}>
-                          <span class="clm-check-icon" aria-hidden="true">
-                            <ctx.ui.Icon name="check-small" size="small" />
-                          </span>
-                        </Show>
-                      </Show>
-                    </button>
-                  )
-                }}
-              </For>
-            </div>
-            <p id={chromeHintId} class="clm-hint">
-              {chromeEnabled()
-                ? "Claude can drive your browser via the Claude in Chrome extension. Switching mid-thread costs one partial cache rebuild."
-                : "Uses your Claude settings. Turn on to let Claude drive your browser; best at the start of a thread (switching mid-thread costs one partial cache rebuild)."}
-            </p>
+            <Show when={chromeEnabled()}>
+              <p class="clm-hint clm-chrome-note">
+                <ctx.ui.Icon name="check-small" size="small" /> Claude in Chrome: in use in this chat
+              </p>
+            </Show>
           </div>
 
           <div class="clm-sec">
@@ -3527,52 +3547,6 @@ export default Plugin.define({
           } catch (err) {
             ctx.toast.show({
               title: "Failed to reset Claude session",
-              description: fmtErr(err),
-              variant: "error",
-            })
-          }
-        },
-      }),
-    )
-
-    ctx.add(
-      Command,
-      (): Command => ({
-        id: "chrome",
-        title: "Claude Multiuser: Toggle Claude in Chrome",
-        section: "session",
-        slash: { name: "claude-chrome" },
-        run: async () => {
-          const target = currentSessionTarget()
-          if (!target) {
-            ctx.toast.show({ title: "No active session", variant: "default" })
-            return
-          }
-          const profileId = await resolveTargetProfileId(target.directory)
-          if (!profileId) return
-
-          const key = stateKey(target.sessionID, profileId)
-          try {
-            const current = await getRpc().getState(
-              { sessionID: target.sessionID, profileId },
-              buildOpts(target.directory),
-            )
-            const gen = nextGen(key)
-            const next = await getRpc().setChrome(
-              { sessionID: target.sessionID, profileId, enabled: !current.chrome },
-              buildOpts(target.directory),
-            )
-            updateSessionState(target.sessionID, profileId, next, gen)
-            ctx.toast.show({
-              title: `Claude in Chrome ${next.chrome ? "on" : "off"}`,
-              description: next.chrome
-                ? "Make sure the Claude in Chrome extension is installed and connected."
-                : undefined,
-              variant: "success",
-            })
-          } catch (err) {
-            ctx.toast.show({
-              title: "Failed to toggle Claude in Chrome",
               description: fmtErr(err),
               variant: "error",
             })

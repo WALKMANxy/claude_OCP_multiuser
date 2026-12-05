@@ -528,6 +528,16 @@ const RESERVED_PROFILE_SLUGS = /* @__PURE__ */ new Set([
   "mistral",
   "gitlab"
 ]);
+const APPROVAL_MODES = ["auto", "accept-edits", "default", "plan"];
+function normalizeChatDefaults(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const v = raw;
+  const out = {};
+  if (typeof v.codeMode === "boolean") out.codeMode = v.codeMode;
+  if (typeof v.mode === "string" && APPROVAL_MODES.includes(v.mode)) out.mode = v.mode;
+  if (typeof v.remember === "boolean") out.remember = v.remember;
+  return Object.keys(out).length > 0 ? out : void 0;
+}
 const REGISTRY_FILENAME = "claude-multiuser.json";
 const LOCK_STALE_MS = 15e3;
 const LOCK_TIMEOUT_MS = 5e3;
@@ -846,7 +856,8 @@ function normalizeRegistry(raw) {
     profiles,
     disabledIds,
     ...typeof obj.claudePath === "string" && obj.claudePath.trim() ? { claudePath: obj.claudePath.trim() } : {},
-    ...typeof obj.defaultAutoCompactWindow === "number" && Number.isFinite(obj.defaultAutoCompactWindow) && obj.defaultAutoCompactWindow > 0 ? { defaultAutoCompactWindow: Math.round(obj.defaultAutoCompactWindow) } : {}
+    ...typeof obj.defaultAutoCompactWindow === "number" && Number.isFinite(obj.defaultAutoCompactWindow) && obj.defaultAutoCompactWindow > 0 ? { defaultAutoCompactWindow: Math.round(obj.defaultAutoCompactWindow) } : {},
+    ...normalizeChatDefaults(obj.chatDefaults) ? { chatDefaults: normalizeChatDefaults(obj.chatDefaults) } : {}
   };
 }
 function readRegistry(registryPath) {
