@@ -2164,11 +2164,18 @@ function createClaudeUsageFetcher(options) {
   }));
   const cache = /* @__PURE__ */ new Map();
   const failures = /* @__PURE__ */ new Map();
+  const folderOf = /* @__PURE__ */ new Map();
   const inFlight = /* @__PURE__ */ new Map();
+  let generation = 0;
   const getUsage = async function getUsage2(profileId, force = false) {
     const profile = resolveProfile(profileId);
     if (!profile) {
       return makeErrorSummary(profileId, now(), `Unknown Claude profile: ${profileId}`);
+    }
+    if (folderOf.get(profileId) !== profile.configDir) {
+      cache.delete(profileId);
+      failures.delete(profileId);
+      folderOf.set(profileId, profile.configDir);
     }
     const cached = cache.get(profileId);
     if (!force && cached && !cached.error && now() - cached.fetchedAt < ttlMs) {
@@ -2182,8 +2189,10 @@ function createClaudeUsageFetcher(options) {
     if (existingInFlight) {
       return existingInFlight;
     }
+    const startGeneration = generation;
+    const current = () => generation === startGeneration;
     const fail = (summary) => {
-      failures.set(profileId, summary);
+      if (current()) failures.set(profileId, summary);
       return summary;
     };
     let promise;
@@ -2202,8 +2211,10 @@ function createClaudeUsageFetcher(options) {
         }
         const summary = parseClaudeUsageOutput(stdout, profileId, now());
         if (!summary.error) {
-          cache.set(profileId, summary);
-          failures.delete(profileId);
+          if (current()) {
+            cache.set(profileId, summary);
+            failures.delete(profileId);
+          }
           return summary;
         }
         return fail(summary);
@@ -2220,6 +2231,7 @@ function createClaudeUsageFetcher(options) {
     return promise;
   };
   const invalidate = (profileId) => {
+    generation += 1;
     if (profileId) {
       cache.delete(profileId);
       failures.delete(profileId);
