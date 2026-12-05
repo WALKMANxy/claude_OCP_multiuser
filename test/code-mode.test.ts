@@ -254,7 +254,7 @@ describe("Code Mode review fixes", () => {
     expect(extractSteerAfterResults(resultPrompt("a", [user("also check tests")]) as any, new Set(["a"]))).toBe("also check tests")
     expect(extractSteerAfterResults(resultPrompt("a") as any, new Set(["a"]))).toBeUndefined()
 
-    const { bridge, procs } = makeBridge()
+    const { bridge, procs, spawns } = makeBridge()
     bridge.updateToolSnapshot("claude1", "s6", TOOLS)
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s6" }, prompt: [user("go")] } as any)).stream)
@@ -262,13 +262,28 @@ describe("Code Mode review fixes", () => {
     const relayed = callFor(bridge, "s6")
     const call = (await r1).find((p) => p.type === "tool-call")
     const r2 = readAll(
-      (await lm.doStream({ headers: { "x-opencode-session-id": "s6" }, prompt: resultPrompt(call.toolCallId, [user("also check tests")]) } as any)).stream,
+      (await lm.doStream({ headers: { "x-opencode-session-id": "s6" }, prompt: resultPrompt(call.toolCallId, [user("also check tests")]).map((m: any) => (m.role === "assistant" ? { ...m, providerOptions: { claude1: { claudeMultiuser: true } } } : m)) } as any)).stream,
     )
-    const result = await relayed
-    expect(result.content[0].text).toContain("res")
-    expect(result.content[0].text).toContain("[The user sent this message while the tool ran]: also check tests")
+    // The result goes back unchanged (Claude distrusts instructions inside tool results)...
+    expect(await relayed).toEqual({ content: [{ type: "text", text: "res" }], isError: false })
+    line(procs[0], { type: "system", subtype: "init", session_id: "cs-s6" })
+    text(procs[0], "Here is the result.")
+    line(procs[0], { type: "result", subtype: "success", is_error: false, result: "x" })
     exit(procs[0])
-    await r2
+    // ...and the user's message runs as a real follow-up turn on the same Claude session,
+    // streamed into the same reply.
+    await tick(30)
+    expect(spawns).toHaveLength(2)
+    expect(spawns[1]).toContain("--resume")
+    expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-s6")
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("also check tests")
+    text(procs[1], "Tests checked.")
+    line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
+    exit(procs[1])
+    const parts = await r2
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Here is the result.Tests checked.")
+    expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
+    expect(parts.filter((p) => p.type === "stream-start")).toHaveLength(1)
     bridge.disposeAll()
   })
 

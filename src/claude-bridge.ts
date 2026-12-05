@@ -154,14 +154,17 @@ interface RelayTurnHandle {
   /** The Claude process has finished (it may have, while OpenCode ran the tools). */
   readonly ended: boolean
   /**
-   * The next step: hands OpenCode's results (plus any message the user sent meanwhile) to the
-   * waiting MCP calls and streams on. `toolsAllowed` is false when OpenCode's step limit is
-   * reached (toolChoice none): further relayed calls then fail at once.
+   * The next step: hands OpenCode's results to the waiting MCP calls and streams on.
+   * `followUp` (when the user sent a message while the tools ran) runs that message as a real
+   * follow-up turn on the same Claude session once this one ends, streamed into the same reply:
+   * Claude treats instructions inside tool results as untrusted, so it can't ride along there.
+   * `toolsAllowed` is false when OpenCode's step limit is reached (toolChoice none): further
+   * relayed calls then fail at once.
    */
   continueWith(
     results: ReadonlyMap<string, { readonly text: string; readonly isError: boolean }>,
     abortSignal: AbortSignal | undefined,
-    steer: string | undefined,
+    followUp: (() => PromiseLike<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }>) | undefined,
     toolsAllowed: boolean,
   ): ReadableStream<LanguageModelV3StreamPart>
   /** Another request superseded this turn: cancel pending calls and stop it. */
@@ -1847,8 +1850,11 @@ export class ClaudeBridgeManager {
             // If Claude already finished while the tools ran, a new user message can't ride along
             // with a result: it starts a new (resumed) turn below, which carries the results.
             if (results.size > 0 && !(relayTurn.ended && steer)) {
+              // The user's message is in this prompt: the follow-up turn picks it up (by then this
+              // turn has ended, so that request takes the normal, resumed path).
+              const followUp = steer ? () => lm.doStream(options) : undefined
               return {
-                stream: relayTurn.continueWith(results, options.abortSignal, steer, options.toolChoice?.type !== "none"),
+                stream: relayTurn.continueWith(results, options.abortSignal, followUp, options.toolChoice?.type !== "none"),
               }
             }
             if (results.size > 0) lateRelayResults = formatLateRelayResults(promptMessages, results)
@@ -2057,6 +2063,50 @@ export class ClaudeBridgeManager {
             }
             /** False once OpenCode's step limit is reached (toolChoice none): no more relayed calls. */
             let toolsAllowed = options.toolChoice?.type !== "none"
+            /** A message the user sent while relayed tools ran: a follow-up turn once this one ends. */
+            let followUp: (() => PromiseLike<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }>) | undefined
+
+            /**
+             * Ends this turn without a finish and streams the follow-up turn (the user's message,
+             * resumed on the same Claude session) into the same reply. False when there is none.
+             */
+            const chainFollowUp = (): boolean => {
+              const run = followUp
+              const target = ctrl
+              if (!run || !target || ephemeral) return false
+              followUp = undefined
+              ctrl = undefined
+              closed = true
+              cleanupProc()
+              let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
+              let cancelled = false
+              activeCancel = () => {
+                cancelled = true
+                void reader?.cancel()
+              }
+              void (async () => {
+                try {
+                  const { stream: next } = await run()
+                  reader = next.getReader()
+                  if (cancelled) await reader.cancel()
+                  while (true) {
+                    const { done, value } = await reader.read()
+                    if (done) break
+                    if (value.type === "stream-start") continue
+                    target.enqueue(value)
+                  }
+                } catch (err) {
+                  try {
+                    target.enqueue({ type: "error", error: err instanceof Error ? err : new Error(String(err)) })
+                  } catch {}
+                } finally {
+                  try {
+                    target.close()
+                  } catch {}
+                }
+              })()
+              return true
+            }
 
             const safeEnqueue = (part: LanguageModelV3StreamPart) => {
               if (closed) return
@@ -2297,12 +2347,13 @@ export class ClaudeBridgeManager {
                   scheduleFlush()
                 })
               },
-              continueWith(results, abortSignal, steer, allowed) {
+              continueWith(results, abortSignal, nextFollowUp, allowed) {
                 return new ReadableStream<LanguageModelV3StreamPart>({
                   start(next) {
                     ctrl = next
                     toolsAllowed = allowed
-                    let steerPending = steer
+                    // The latest prompt carries every message sent so far: its follow-up covers them all.
+                    if (nextFollowUp) followUp = nextFollowUp
                     next.enqueue({ type: "stream-start", warnings: [] })
                     let sawEnd = false
                     while (buffered.length > 0) {
@@ -2321,13 +2372,7 @@ export class ClaudeBridgeManager {
                       // Claude cancelled this call and never retried it: nobody waits for the result.
                       if (!pending.waiting) continue
                       const result = results.get(id) ?? { text: `OpenCode returned no result for ${pending.toolName}.`, isError: true }
-                      // Claude can't take new input mid-turn: a message the user sent while the
-                      // tool ran goes along with its result.
-                      const resultText = steerPending
-                        ? `${result.text}\n\n[The user sent this message while the tool ran]: ${steerPending}`
-                        : result.text
-                      steerPending = undefined
-                      pending.resolve({ content: [{ type: "text", text: resultText }], isError: result.isError })
+                      pending.resolve({ content: [{ type: "text", text: result.text }], isError: result.isError })
                     }
                     if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
                     if (closed) {
@@ -2489,6 +2534,7 @@ export class ClaudeBridgeManager {
               }
 
               if (!ephemeral) session.lastError = null
+              if (chainFollowUp()) return
               safeEnqueue({
                 type: "finish",
                 finishReason: {
@@ -2523,6 +2569,7 @@ export class ClaudeBridgeManager {
                 return
               }
               translator.finalize(code && code !== 0 ? "failed" : "completed")
+              if (!(code && code !== 0) && chainFollowUp()) return
               if (code && code !== 0) {
                 const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
                 if (!ephemeral) session.lastError = errMsg
