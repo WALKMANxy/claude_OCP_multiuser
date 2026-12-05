@@ -39,7 +39,8 @@ import {
   RELAY_TOOL_PREFIX,
   buildRelayToolSnapshot,
   extractSteerAfterResults,
-  promptWithCombinedSteer,
+  buildFollowUpPrompt,
+  steerMessagesAfterResults,
   extractToolResultsFromPrompt,
   relayKey,
   removeRelayMcpConfig,
@@ -156,16 +157,18 @@ interface RelayTurnHandle {
   readonly ended: boolean
   /**
    * The next step: hands OpenCode's results to the waiting MCP calls and streams on.
-   * `followUp` (when the user sent a message while the tools ran) runs that message as a real
-   * follow-up turn on the same Claude session once this one ends, streamed into the same reply:
-   * Claude treats instructions inside tool results as untrusted, so it can't ride along there.
+   * `steers` (messages the user sent while the tools ran) are kept for a real follow-up turn on
+   * the same Claude session once this one ends, streamed into the same reply (Claude treats
+   * instructions inside tool results as untrusted, so they can't ride along there); `options`
+   * are this request's, which the follow-up reuses with its combined prompt.
    * `toolsAllowed` is false when OpenCode's step limit is reached (toolChoice none): further
    * relayed calls then fail at once.
    */
   continueWith(
     results: ReadonlyMap<string, { readonly text: string; readonly isError: boolean }>,
     abortSignal: AbortSignal | undefined,
-    followUp: (() => PromiseLike<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }>) | undefined,
+    steers: readonly any[],
+    options: LanguageModelV3CallOptions,
     toolsAllowed: boolean,
   ): ReadableStream<LanguageModelV3StreamPart>
   /** Another request superseded this turn: cancel pending calls and stop it. */
@@ -1851,14 +1854,9 @@ export class ClaudeBridgeManager {
             // If Claude already finished while the tools ran, a new user message can't ride along
             // with a result: it starts a new (resumed) turn below, which carries the results.
             if (results.size > 0 && !(relayTurn.ended && steer)) {
-              // The user's message is in this prompt: the follow-up turn picks it up (by then this
-              // turn has ended, so that request takes the normal, resumed path).
-              const followUpOptions = steer
-                ? { ...options, prompt: promptWithCombinedSteer(promptMessages, relayTurn.dispatched) }
-                : undefined
-              const followUp = followUpOptions ? () => lm.doStream(followUpOptions) : undefined
+              const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched)
               return {
-                stream: relayTurn.continueWith(results, options.abortSignal, followUp, options.toolChoice?.type !== "none"),
+                stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
               }
             }
             if (results.size > 0) lateRelayResults = formatLateRelayResults(promptMessages, results)
@@ -2067,21 +2065,25 @@ export class ClaudeBridgeManager {
             }
             /** False once OpenCode's step limit is reached (toolChoice none): no more relayed calls. */
             let toolsAllowed = options.toolChoice?.type !== "none"
-            /** A message the user sent while relayed tools ran: a follow-up turn once this one ends. */
-            let followUp: (() => PromiseLike<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }>) | undefined
+            /** Messages the user sent during relayed tool rounds (all rounds): a follow-up turn later. */
+            const steerMessages: any[] = []
+            /** The latest step's request options (the follow-up reuses them). */
+            let latestOptions: LanguageModelV3CallOptions = options
 
             /**
              * Ends this turn without a finish and streams the follow-up turn (the user's message,
              * resumed on the same Claude session) into the same reply. False when there is none.
              */
             const chainFollowUp = (): boolean => {
-              const run = followUp
               const target = ctrl
-              if (!run || !target || ephemeral) return false
+              if (steerMessages.length === 0 || !target || ephemeral) return false
+              // By the time it runs this turn has ended, so the request takes the normal, resumed path.
+              const followUpOptions = { ...latestOptions, prompt: buildFollowUpPrompt(latestOptions.prompt, steerMessages) }
+              const run = () => lm.doStream(followUpOptions)
+              steerMessages.length = 0
               // Output of this turn not reported yet: added to the follow-up's (single) finish.
               const carriedOutput = Math.max(0, translator.totalOutputTokens - reportedOutput)
               reportedOutput = translator.totalOutputTokens
-              followUp = undefined
               ctrl = undefined
               closed = true
               cleanupProc()
@@ -2362,13 +2364,13 @@ export class ClaudeBridgeManager {
                   scheduleFlush()
                 })
               },
-              continueWith(results, abortSignal, nextFollowUp, allowed) {
+              continueWith(results, abortSignal, steers, stepOptions, allowed) {
                 return new ReadableStream<LanguageModelV3StreamPart>({
                   start(next) {
                     ctrl = next
                     toolsAllowed = allowed
-                    // The latest prompt carries every message sent so far: its follow-up covers them all.
-                    if (nextFollowUp) followUp = nextFollowUp
+                    latestOptions = stepOptions
+                    steerMessages.push(...steers)
                     next.enqueue({ type: "stream-start", warnings: [] })
                     let sawEnd = false
                     while (buffered.length > 0) {
@@ -2532,7 +2534,7 @@ export class ClaudeBridgeManager {
               })
             }
 
-            const finishFromResult = (rawFallback: string) => {
+            const finishFromResult = (rawFallback: string, allowFollowUp = true) => {
               if (finished || closed) return
               finished = true
               const msg = pendingResult ?? {}
@@ -2549,7 +2551,7 @@ export class ClaudeBridgeManager {
               }
 
               if (!ephemeral) session.lastError = null
-              if (chainFollowUp()) return
+              if (allowFollowUp && chainFollowUp()) return
               safeEnqueue({
                 type: "finish",
                 finishReason: {
@@ -2580,7 +2582,8 @@ export class ClaudeBridgeManager {
                 return
               }
               if (pendingResult) {
-                finishFromResult("success")
+                // No follow-up after a process killed by a signal (code null).
+                finishFromResult("success", code === 0)
                 return
               }
               translator.finalize(code && code !== 0 ? "failed" : "completed")

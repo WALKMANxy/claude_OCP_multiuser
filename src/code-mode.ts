@@ -169,14 +169,8 @@ export function extractSteerAfterResults(prompt: LanguageModelV3Prompt, callIds:
   return texts.length > 0 ? texts.join("\n\n") : undefined
 }
 
-/**
- * The prompt for a follow-up turn: everything up to the tool results, then every message the
- * user sent while the tools ran, combined into one user message (a resumed Claude turn takes
- * only the latest user message).
- */
-export function promptWithCombinedSteer(prompt: LanguageModelV3Prompt, callIds: ReadonlySet<string>): LanguageModelV3Prompt {
-  const steer = extractSteerAfterResults(prompt, callIds)
-  if (!steer) return prompt
+/** The user messages sent while these relayed tools ran (after their results), whole (text and files). */
+export function steerMessagesAfterResults(prompt: LanguageModelV3Prompt, callIds: ReadonlySet<string>): any[] {
   let lastResultIdx = -1
   for (let i = prompt.length - 1; i >= 0 && lastResultIdx < 0; i--) {
     const msg = prompt[i] as any
@@ -184,8 +178,37 @@ export function promptWithCombinedSteer(prompt: LanguageModelV3Prompt, callIds: 
       if (msg.content.some((p: any) => p?.type === "tool-result" && callIds.has(p.toolCallId))) lastResultIdx = i
     }
   }
-  const kept = prompt.slice(lastResultIdx + 1).filter((m: any) => m.role !== "user")
-  return [...prompt.slice(0, lastResultIdx + 1), ...kept, { role: "user", content: [{ type: "text", text: steer }] }] as LanguageModelV3Prompt
+  if (lastResultIdx < 0) return []
+  return prompt.slice(lastResultIdx + 1).filter((m: any) => m.role === "user" && userText(m).length + fileCount(m) > 0)
+}
+
+function fileCount(msg: any): number {
+  return Array.isArray(msg?.content) ? msg.content.filter((p: any) => p?.type === "file").length : 0
+}
+
+function contentKey(msg: any): string {
+  try {
+    return JSON.stringify(msg?.content ?? null)
+  } catch {
+    return String(msg?.content)
+  }
+}
+
+/**
+ * The prompt for a follow-up turn: the latest prompt without the user's messages sent during
+ * the relayed tool rounds, then all of them combined into one user message (text and files; a
+ * resumed Claude turn takes only the latest user message).
+ */
+export function buildFollowUpPrompt(prompt: LanguageModelV3Prompt, steers: readonly any[]): LanguageModelV3Prompt {
+  if (steers.length === 0) return prompt
+  const keys = new Set(steers.map(contentKey))
+  const kept = prompt.filter((m: any) => !(m.role === "user" && keys.has(contentKey(m))))
+  const content: any[] = []
+  for (const msg of steers) {
+    const parts = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : (msg.content ?? [])
+    content.push(...parts)
+  }
+  return [...kept, { role: "user", content }] as LanguageModelV3Prompt
 }
 /** Results OpenCode returned for the relayed calls of the previous step, by tool call ID. */
 export function extractToolResultsFromPrompt(

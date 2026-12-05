@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager, buildClaudePrompt } from "../src/claude-bridge.js"
-import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, promptWithCombinedSteer } from "../src/code-mode.js"
+import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults } from "../src/code-mode.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
 function makeFakeProc() {
@@ -443,10 +443,17 @@ describe("follow-up turn fixes", () => {
     ...extra,
   ]
 
-  test("every message sent while the tools ran goes into the follow-up", () => {
-    const combined = promptWithCombinedSteer(marked("a", [user("first"), user("second")]) as any, new Set(["a"]))
+  test("every message sent while the tools ran goes into the follow-up, files included", () => {
+    const file = { type: "file", data: "aGk=", mediaType: "text/plain", filename: "a.txt" }
+    const round1 = steerMessagesAfterResults(marked("a", [user("first")]) as any, new Set(["a"]))
+    const withFile = { role: "user", content: [{ type: "text", text: "second" }, file] }
+    const latest = [...marked("a", [user("first")]), { role: "assistant", content: [{ type: "tool-call", toolCallId: "b", toolName: "subagent", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "b", toolName: "subagent", output: { type: "text", value: "r2" } }] }, withFile]
+    const round2 = steerMessagesAfterResults(latest as any, new Set(["b"]))
+    const combined = buildFollowUpPrompt(latest as any, [...round1, ...round2])
     expect(combined.filter((m: any) => m.role === "user")).toHaveLength(2)
-    expect((combined.at(-1) as any).content[0].text).toBe("first\n\nsecond")
+    const last = combined.at(-1) as any
+    expect(last.content.filter((p: any) => p.type === "text").map((p: any) => p.text)).toEqual(["first", "second"])
+    expect(last.content).toContainEqual(file)
   })
 
   async function relayWithSteer(endOriginal: (proc: any) => void) {
@@ -472,7 +479,7 @@ describe("follow-up turn fixes", () => {
       line(proc, { type: "result", subtype: "success", is_error: false, result: "x" })
       exit(proc)
     })
-    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("one\n\ntwo")
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("one\ntwo")
     line(procs[1], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
     line(procs[1], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } })
     line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
@@ -485,6 +492,18 @@ describe("follow-up turn fixes", () => {
 
   test("a process killed by a signal does not launch the follow-up", async () => {
     const { bridge, spawns, r2 } = await relayWithSteer((proc) => {
+      proc.stdout.end()
+      proc.stderr.end()
+      proc.signalCode = "SIGTERM"
+      proc.emit("close", null, "SIGTERM")
+    })
+    await r2
+    expect(spawns).toHaveLength(1)
+    bridge.disposeAll()
+  })
+  test("no follow-up when the process is killed after its result", async () => {
+    const { bridge, spawns, r2 } = await relayWithSteer((proc) => {
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "x" })
       proc.stdout.end()
       proc.stderr.end()
       proc.signalCode = "SIGTERM"
