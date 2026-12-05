@@ -125,6 +125,21 @@ describe("translator", () => {
   })
 })
 
+describe("reset during relay startup", () => {
+  test("a turn that chose its --resume before a reset doesn't run", async () => {
+    const { bridge, spawns } = makeBridge()
+    ;(bridge as any).setStoredClaudeSessionId((bridge as any).profiles.get("claude1"), "rr", "old-session")
+    bridge.updateToolSnapshot("claude1", "rr", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const pending = lm.doStream({ headers: { "x-opencode-session-id": "rr" }, prompt: [user("go")] } as any)
+    bridge.resetSession("rr", "claude1")
+    const parts = await readAll((await pending).stream)
+    expect(spawns).toHaveLength(0)
+    expect(JSON.stringify(parts)).toContain("was reset")
+    bridge.disposeAll()
+  })
+})
+
 describe("profile removal", () => {
   test("revokes the profile's relay tokens, ends its relayed turns and removes its config files", async () => {
     const { bridge, procs, spawns } = makeBridge()

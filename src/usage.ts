@@ -322,9 +322,13 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
         resolveBinaryFn: options?.resolveBinaryFn,
       }))
 
+  // Keyed by profile id and folder: a profile moved to another folder is another login.
   const cache = new Map<string, ClaudeUsageSummary>()
   const failures = new Map<string, ClaudeUsageSummary>()
+  const folderOf = new Map<string, string>()
   const inFlight = new Map<string, Promise<ClaudeUsageSummary>>()
+  /** Bumped by invalidate: a fetch that started earlier (another account) must not be cached. */
+  let generation = 0
 
   const getUsage = async function getUsage(profileId: string, force = false): Promise<ClaudeUsageSummary> {
     const profile = resolveProfile(profileId)
@@ -332,6 +336,11 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
       return makeErrorSummary(profileId, now(), `Unknown Claude profile: ${profileId}`)
     }
 
+    if (folderOf.get(profileId) !== profile.configDir) {
+      cache.delete(profileId)
+      failures.delete(profileId)
+      folderOf.set(profileId, profile.configDir)
+    }
     const cached = cache.get(profileId)
     if (!force && cached && !cached.error && now() - cached.fetchedAt < ttlMs) {
       return cached
@@ -346,8 +355,10 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
       return existingInFlight
     }
 
+    const startGeneration = generation
+    const current = () => generation === startGeneration
     const fail = (summary: ClaudeUsageSummary): ClaudeUsageSummary => {
-      failures.set(profileId, summary)
+      if (current()) failures.set(profileId, summary)
       return summary
     }
     let promise!: Promise<ClaudeUsageSummary>
@@ -368,8 +379,10 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
 
         const summary = parseClaudeUsageOutput(stdout, profileId, now())
         if (!summary.error) {
-          cache.set(profileId, summary)
-          failures.delete(profileId)
+          if (current()) {
+            cache.set(profileId, summary)
+            failures.delete(profileId)
+          }
           return summary
         }
         return fail(summary)
@@ -388,6 +401,7 @@ export function createClaudeUsageFetcher(options?: ClaudeUsageFetcherOptions): C
   }
 
   const invalidate = (profileId?: string): void => {
+    generation += 1
     if (profileId) {
       cache.delete(profileId)
       failures.delete(profileId)

@@ -54,7 +54,17 @@ export function writePrivateFileAtomic(path: string, text: string, platform: Nod
   try {
     writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
     if (platform !== "win32") chmodSync(tmp, 0o600)
-    renameSync(tmp, path)
+    // Windows can refuse a rename for a moment while another process (an antivirus scan, a
+    // reader) has the target open.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(tmp, path)
+        break
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (attempt >= 4 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw err
+      }
+    }
   } catch (err) {
     try {
       rmSync(tmp, { force: true })

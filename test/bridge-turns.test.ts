@@ -1,7 +1,7 @@
 import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
@@ -267,6 +267,44 @@ describe("session map persistence", () => {
     expect(file).toEqual({ "thread-a": "cs-a", "thread-b": "cs-b", "thread-a2": "cs-a2" })
     ;(b as any).clearStoredClaudeSessionId(profile(b), "thread-b")
     expect(JSON.parse(readFileSync(join(root, ".claude1", "opencode-sessions.json"), "utf8"))).toEqual({ "thread-a": "cs-a", "thread-a2": "cs-a2" })
+    a.disposeAll()
+    b.disposeAll()
+  })
+
+  test("reads follow another instance's handoff and reset; an unreadable file is never replaced", () => {
+    const file = join(root, ".claude1", "opencode-sessions.json")
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const profile = (m: any) => m.profiles.get("claude1")
+    ;(a as any).setStoredClaudeSessionId(profile(a), "t", "S1")
+    expect((a as any).getStoredClaudeSessionId("claude1", "t")).toBe("S1")
+    // The thread moves to B, which hands off to a new Claude session; back in A, A sees it.
+    ;(b as any).setStoredClaudeSessionId(profile(b), "t", "S2")
+    expect((a as any).getStoredClaudeSessionId("claude1", "t")).toBe("S2")
+    // A fresh instance that never loaded the entry still deletes it on reset.
+    const c = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    ;(c as any).sessionMaps.set("claude1", {})
+    c.resetSession("t", "claude1")
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({})
+    // A corrupt file is left as is (it may hold others' entries).
+    writeFileSync(file, "{not json")
+    ;(a as any).setStoredClaudeSessionId(profile(a), "t2", "S3")
+    expect(readFileSync(file, "utf8")).toBe("{not json")
+    for (const m of [a, b, c]) m.disposeAll()
+  })
+
+  test("settings merge per field across instances", () => {
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const profile = (m: any) => m.profiles.get("claude1")
+    a.storeChrome(profile(a), "t", true)
+    b.storeCodeMode(profile(b), "t", false)
+    ;(a as any).markCheckpointHandled(profile(a), "t", "cp1")
+    const onDisk = JSON.parse(readFileSync(join(root, ".claude1", "opencode-session-settings.json"), "utf8"))
+    expect(onDisk.t).toEqual({ chrome: true, codeMode: false, handledCheckpoints: ["cp1"] })
+    expect(b.isCheckpointHandled("claude1", "t", "cp1")).toBe(true)
+    a.deleteSession("t")
+    expect(JSON.parse(readFileSync(join(root, ".claude1", "opencode-session-settings.json"), "utf8"))).toEqual({})
     a.disposeAll()
     b.disposeAll()
   })

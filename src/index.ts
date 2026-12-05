@@ -657,7 +657,9 @@ export default Plugin.define({
         await enqueueSync(async () => {
           if (disposed || !bridge.hasProfile(profileId)) return
           cachedAuthByProfile.set(profileId, authInfo)
+          // Possibly another account now: no quota from before the sign-in.
           getUsage.invalidate(profileId)
+          bridge.clearRateLimit(profileId)
           nextProfileGeneration(profileId)
           await ctx.provider.reload()
           await emitAuthChanged({ profileId, auth: authInfo })

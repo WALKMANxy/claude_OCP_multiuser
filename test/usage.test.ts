@@ -251,6 +251,30 @@ describe("createClaudeUsageFetcher", () => {
     expect(attempt).toBe(3)
   })
 
+  test("a fetch started before invalidate (sign-in) or a folder change is not reused", async () => {
+    let release!: () => void
+    let calls = 0
+    let dir = "/tmp/.claude1"
+    const getUsage = createClaudeUsageFetcher({
+      resolveProfile: () => ({ id: "claude1", configDir: dir }),
+      runner: async () => {
+        calls += 1
+        if (calls === 1) await new Promise<void>((r) => (release = r))
+        return { stdout: REAL_CLAUDE_USAGE_JSON, stderr: "", code: 0 }
+      },
+    })
+    const old = getUsage("claude1")
+    await new Promise((r) => setTimeout(r, 5))
+    getUsage.invalidate("claude1")
+    release()
+    await old
+    await getUsage("claude1")
+    expect(calls).toBe(2)
+    dir = "/tmp/.claude1-moved"
+    await getUsage("claude1")
+    expect(calls).toBe(3)
+  })
+
   test("passive reads use a result for 10 minutes by default, and back off 60s after a failure", async () => {
     let clock = 0
     let fail = true

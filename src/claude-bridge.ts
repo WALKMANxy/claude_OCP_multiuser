@@ -168,6 +168,8 @@ interface ManagedSession {
   codeMode: boolean
   lastError: string | null
   activeProc?: ChildProcess
+  /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
+  generation: number
 }
 
 /** A Claude turn that can span several OpenCode steps (one per relayed OpenCode tool round). */
@@ -647,23 +649,30 @@ function loadSessionMap(configDir: string): Record<string, string> {
 }
 
 /**
- * Persists one thread's entry. Several plugin instances (one per OpenCode location) share a
- * profile's file, so the entry is merged into what is on disk now, never a whole in-memory copy
- * that would drop the others' mappings (a lost mapping means a cold, full-price cache write).
+ * Read-merge-write of one JSON object file in a profile's folder. Several plugin instances (one
+ * per OpenCode location) share these files, so a change is merged into what is on disk now
+ * (synchronously: nothing else in this process runs in between) and renamed into place
+ * atomically. A file that exists but can't be read or parsed is left alone rather than replaced
+ * by a copy missing everyone else's entries. `mutate` returns false when nothing changed.
  */
-function saveSessionMap(configDir: string, map: Record<string, string>, sessionID: string): void {
-  const filePath = join(configDir, SESSION_STORE_FILENAME)
+function updateJsonFile(configDir: string, filename: string, mutate: (onDisk: Record<string, any>) => void | false): void {
+  const filePath = join(configDir, filename)
   try {
+    let onDisk: Record<string, any> = {}
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8"))
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+      onDisk = parsed
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return
+    }
+    if (mutate(onDisk) === false) return
     createPrivateDir(configDir)
-    const onDisk = loadSessionMap(configDir)
-    if (map[sessionID] === undefined) delete onDisk[sessionID]
-    else onDisk[sessionID] = map[sessionID]
     writePrivateFileAtomic(filePath, JSON.stringify(onDisk, null, 2))
   } catch {
-    // Non-fatal; in-memory map still works for this process
+    // Non-fatal; the in-memory value still applies for this process
   }
 }
-
 const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
 
 /** Per-session settings that must survive plugin reloads and service restarts. */
@@ -677,6 +686,18 @@ interface StoredSessionSettings {
 
 const MAX_HANDLED_CHECKPOINTS = 50
 
+function normalizeSessionSettings(v: unknown): StoredSessionSettings {
+  const entry: StoredSessionSettings = {}
+  if (!v || typeof v !== "object") return entry
+  if (typeof (v as any).chrome === "boolean") entry.chrome = (v as any).chrome
+  if ((v as any).codeMode === false) entry.codeMode = false
+  const handled = (v as any).handledCheckpoints
+  if (Array.isArray(handled)) {
+    entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
+  }
+  return entry
+}
+
 function loadSessionSettings(configDir: string): Record<string, StoredSessionSettings> {
   try {
     const raw = readFileSync(join(configDir, SESSION_SETTINGS_FILENAME), "utf8")
@@ -684,14 +705,7 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
     const out: Record<string, StoredSessionSettings> = {}
     for (const [k, v] of Object.entries(parsed)) {
-      if (!v || typeof v !== "object") continue
-      const entry: StoredSessionSettings = {}
-      if (typeof (v as any).chrome === "boolean") entry.chrome = (v as any).chrome
-      if ((v as any).codeMode === false) entry.codeMode = false
-      const handled = (v as any).handledCheckpoints
-      if (Array.isArray(handled)) {
-        entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
-      }
+      const entry = normalizeSessionSettings(v)
       if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
     }
     return out
@@ -699,20 +713,6 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     return {}
   }
 }
-
-/** Persists one thread's settings, merged into the file on disk (see saveSessionMap). */
-function saveSessionSettings(configDir: string, map: Record<string, StoredSessionSettings>, sessionID: string): void {
-  try {
-    createPrivateDir(configDir)
-    const onDisk = loadSessionSettings(configDir)
-    if (map[sessionID] === undefined) delete onDisk[sessionID]
-    else onDisk[sessionID] = map[sessionID]
-    writePrivateFileAtomic(join(configDir, SESSION_SETTINGS_FILENAME), JSON.stringify(onDisk, null, 2))
-  } catch {
-    // Non-fatal; the in-memory value still applies for this process
-  }
-}
-
 function killProcessTree(
   proc: ChildProcess,
   execFileFn: typeof childProcess.execFile = childProcess.execFile,
@@ -1422,6 +1422,7 @@ export class ClaudeBridgeManager {
       const prev = this.profiles.get(profile.id)
       if (prev && prev.configDir !== profile.configDir) {
         this.disposeProfileSessionsAndProcs(profile.id)
+        this.rateLimits.delete(profile.id)
         this.sessionMaps.set(profile.id, loadSessionMap(profile.configDir))
         this.sessionSettings.set(profile.id, loadSessionSettings(profile.configDir))
       } else if (!this.sessionMaps.has(profile.id)) {
@@ -1520,6 +1521,7 @@ export class ClaudeBridgeManager {
         chrome: this.sessionSettings.get(profile.id)?.[sessionID]?.chrome ?? false,
         codeMode: this.sessionSettings.get(profile.id)?.[sessionID]?.codeMode !== false,
         lastError: null,
+        generation: 0,
       }
       this.sessions.set(key, session)
     } else {
@@ -1537,83 +1539,102 @@ export class ClaudeBridgeManager {
     return map
   }
 
+  /**
+   * The thread's Claude session, read from the profile's file: another plugin instance (another
+   * OpenCode location) may have handed the thread off or reset it since this one last looked.
+   */
   private getStoredClaudeSessionId(profileId: string, sessionID: string): string | null {
-    const map = this.sessionMaps.get(profileId)
+    const profile = this.profiles.get(profileId)
+    const map = profile ? loadSessionMap(profile.configDir) : this.sessionMaps.get(profileId)
+    if (profile && map) this.sessionMaps.set(profileId, map)
     const id = map?.[sessionID]
     return typeof id === "string" && id.length > 0 ? id : null
   }
 
   private setStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): void {
     const map = this.getSessionMap(profile.id)
+    // Every stream line carries the id: only a change is written (the map was read this turn).
     if (map[sessionID] === claudeSessionId) return
     map[sessionID] = claudeSessionId
-    saveSessionMap(profile.configDir, map, sessionID)
+    updateJsonFile(profile.configDir, SESSION_STORE_FILENAME, (onDisk) => {
+      onDisk[sessionID] = claudeSessionId
+    })
   }
 
   private clearStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string): void {
-    const map = this.getSessionMap(profile.id)
-    if (!(sessionID in map)) return
-    delete map[sessionID]
-    saveSessionMap(profile.configDir, map, sessionID)
+    delete this.getSessionMap(profile.id)[sessionID]
+    // Always on disk too: this instance may never have loaded the entry another one wrote.
+    updateJsonFile(profile.configDir, SESSION_STORE_FILENAME, (onDisk) => {
+      if (!(sessionID in onDisk)) return false
+      delete onDisk[sessionID]
+    })
+  }
+
+  /** Changes one thread's settings, field by field, on disk and in memory. */
+  private updateSettings(profile: ClaudeProfileInfo, sessionID: string, change: (entry: StoredSessionSettings) => void): void {
+    let settings = this.sessionSettings.get(profile.id)
+    if (!settings) {
+      settings = {}
+      this.sessionSettings.set(profile.id, settings)
+    }
+    const apply = (current: unknown): StoredSessionSettings | undefined => {
+      const entry: StoredSessionSettings = { ...normalizeSessionSettings(current) }
+      change(entry)
+      return entry.chrome === undefined && entry.codeMode === undefined && !entry.handledCheckpoints?.length ? undefined : entry
+    }
+    let next = apply(settings[sessionID])
+    updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
+      next = apply(onDisk[sessionID])
+      if (next) onDisk[sessionID] = next
+      else if (sessionID in onDisk) delete onDisk[sessionID]
+      else return false
+    })
+    if (next) settings[sessionID] = next
+    else delete settings[sessionID]
   }
 
   /** Persists the Code Mode toggle; only "off" is stored (on is the default). */
   storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
-    let settings = this.sessionSettings.get(profile.id)
-    if (!settings) {
-      settings = {}
-      this.sessionSettings.set(profile.id, settings)
-    }
-    if ((settings[sessionID]?.codeMode !== false) === enabled) return
-    const entry: StoredSessionSettings = { ...settings[sessionID] }
-    if (enabled) delete entry.codeMode
-    else entry.codeMode = false
-    if (entry.chrome === undefined && entry.codeMode === undefined && !entry.handledCheckpoints?.length) {
-      delete settings[sessionID]
-    } else {
-      settings[sessionID] = entry
-    }
-    saveSessionSettings(profile.configDir, settings, sessionID)
+    if ((this.sessionSettings.get(profile.id)?.[sessionID]?.codeMode !== false) === enabled) return
+    this.updateSettings(profile, sessionID, (entry) => {
+      if (enabled) delete entry.codeMode
+      else entry.codeMode = false
+    })
   }
 
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
   storeChrome(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
-    let settings = this.sessionSettings.get(profile.id)
-    if (!settings) {
-      settings = {}
-      this.sessionSettings.set(profile.id, settings)
-    }
-    if (Boolean(settings[sessionID]?.chrome) === enabled) return
-    const entry: StoredSessionSettings = { ...settings[sessionID] }
-    if (enabled) entry.chrome = true
-    else delete entry.chrome
-    if (entry.chrome === undefined && entry.codeMode === undefined && !entry.handledCheckpoints?.length) {
-      delete settings[sessionID]
-    }
-    else settings[sessionID] = entry
-    saveSessionSettings(profile.configDir, settings, sessionID)
+    if (Boolean(this.sessionSettings.get(profile.id)?.[sessionID]?.chrome) === enabled) return
+    this.updateSettings(profile, sessionID, (entry) => {
+      if (enabled) entry.chrome = true
+      else delete entry.chrome
+    })
   }
 
-  /** True when a completed turn already handed off for this foreign checkpoint. */
+  /** True when a completed turn already handed off for this foreign checkpoint (read from disk). */
   isCheckpointHandled(profileId: string, sessionID: string, checkpointId: string): boolean {
-    return Boolean(this.sessionSettings.get(profileId)?.[sessionID]?.handledCheckpoints?.includes(checkpointId))
+    const profile = this.profiles.get(profileId)
+    const entry = profile ? loadSessionSettings(profile.configDir)[sessionID] : this.sessionSettings.get(profileId)?.[sessionID]
+    return Boolean(entry?.handledCheckpoints?.includes(checkpointId))
   }
 
   /** Recorded (and persisted) only when the handoff turn completed, so a failed handoff retries. */
   private markCheckpointHandled(profile: ClaudeProfileInfo, sessionID: string, checkpointId: string): void {
-    let settings = this.sessionSettings.get(profile.id)
-    if (!settings) {
-      settings = {}
-      this.sessionSettings.set(profile.id, settings)
-    }
-    const entry: StoredSessionSettings = { ...settings[sessionID] }
-    const handled = (entry.handledCheckpoints ?? []).filter((id) => id !== checkpointId)
-    handled.push(checkpointId)
-    entry.handledCheckpoints = handled.slice(-MAX_HANDLED_CHECKPOINTS)
-    settings[sessionID] = entry
-    saveSessionSettings(profile.configDir, settings, sessionID)
+    this.updateSettings(profile, sessionID, (entry) => {
+      const handled = (entry.handledCheckpoints ?? []).filter((id) => id !== checkpointId)
+      handled.push(checkpointId)
+      entry.handledCheckpoints = handled.slice(-MAX_HANDLED_CHECKPOINTS)
+    })
   }
 
+  /** Removes all of a thread's stored settings. */
+  private clearSettings(profile: ClaudeProfileInfo, sessionID: string): void {
+    this.updateSettings(profile, sessionID, (entry) => {
+      delete entry.chrome
+      delete entry.codeMode
+      delete entry.handledCheckpoints
+    })
+  }
   /**
    * Spawns `claude` with `args`. The prompt goes over stdin (`stdinText`), never on the command
    * line: argv is visible to other processes and, through a `.cmd` wrapper, parsed by cmd.exe.
@@ -1951,10 +1972,16 @@ export class ClaudeBridgeManager {
     this.interruptSession(sessionID, profile.id)
     const session = this.getOrCreateSession(sessionID, profile)
     session.lastError = null
+    session.generation += 1
     this.clearStoredClaudeSessionId(profile, sessionID)
     // A new Claude session gets a new relay token.
     this.relay.revokeSession(relayKey(profile.id, sessionID))
     return this.getState(sessionID, profile.id)
+  }
+
+  /** Forgets a profile's live quota (after a sign-in, or when it moved to another folder). */
+  clearRateLimit(profileId: string): void {
+    this.rateLimits.delete(profileId)
   }
 
   /** Latest rate-limit data Claude Code reported for a profile, if any. */
@@ -2005,12 +2032,7 @@ export class ClaudeBridgeManager {
     for (const profile of this.profileList) {
       this.interruptSession(sessionID, profile.id)
       this.clearStoredClaudeSessionId(profile, sessionID)
-      this.storeChrome(profile, sessionID, false)
-      const settings = this.sessionSettings.get(profile.id)
-      if (settings?.[sessionID]) {
-        delete settings[sessionID]
-        saveSessionSettings(profile.configDir, settings, sessionID)
-      }
+      this.clearSettings(profile, sessionID)
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
       removeRelayMcpConfig(sessionID, profile.configDir)
       removeAttachments(profile.configDir, sessionID)
@@ -2100,6 +2122,7 @@ export class ClaudeBridgeManager {
         const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
 
         const session = bridge.getOrCreateSession(sessionID, activeProfile)
+        const startGeneration = session.generation
         const promptMessages = options.prompt ?? []
 
         if (requestKind === "compaction") {
@@ -2190,6 +2213,10 @@ export class ClaudeBridgeManager {
           }
           if (bridge.sessions.get(bridge.sessionKey(activeProfile.id, sessionID)) !== session || bridge.profiles.get(activeProfile.id)?.configDir !== activeProfile.configDir) {
             return localStatusReply("This session was closed.", "session_closed")
+          }
+          if (session.generation !== startGeneration) {
+            // Reset while the relay started: this turn chose its --resume before the reset.
+            return localStatusReply("This session was reset. Send your message again to start fresh.", "session_reset")
           }
           try {
             if (startError) throw startError
