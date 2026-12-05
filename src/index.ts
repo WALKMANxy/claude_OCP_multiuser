@@ -346,6 +346,10 @@ export default Plugin.define({
       onRateLimit: (profileId, snapshot) => {
         void emitRpcEvent("usageChanged", { profileId, live: liveQuotaFromSnapshot(snapshot) as any })
       },
+      // Live subagent status for the pill and popover (throttled by the bridge; never stored).
+      onActivity: (profileId, sessionID, items) => {
+        void emitRpcEvent("activityChanged", { profileId, sessionID, items: items as any })
+      },
     })
 
     const effectiveRegistryPath = bridge.getRegistryPath()
@@ -628,7 +632,7 @@ export default Plugin.define({
     let rpcReg: Awaited<ReturnType<typeof ctx.rpc.register<typeof ClaudeMultiuserRpc>>> | undefined
 
     const emitRpcEvent = async (
-      name: "profilesChanged" | "loginProgress" | "authChanged" | "usageChanged",
+      name: "profilesChanged" | "loginProgress" | "authChanged" | "usageChanged" | "activityChanged",
       data: Record<string, unknown>,
     ): Promise<void> => {
       const emit = rpcReg?.events?.emit as
@@ -910,6 +914,11 @@ export default Plugin.define({
       },
 
       getChatDefaults: async () => chatDefaults,
+
+      getActivity: async (input) => {
+        const { sessionID, profileId } = input as { sessionID: string; profileId: string }
+        return { items: bridge.hasProfile(profileId) ? (bridge.getActivity(sessionID, profileId) as any) : [] }
+      },
 
       setChatDefaults: async (input) => {
         const patch = (input ?? {}) as Partial<ClaudeChatDefaults>

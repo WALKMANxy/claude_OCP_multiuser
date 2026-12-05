@@ -224,6 +224,37 @@ describe("OpenCode request kinds", () => {
   })
 })
 
+const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms))
+
+describe("live subagent status", () => {
+  test("throttled updates while subagents run, an immediate empty one when the process ends; never in the chat", async () => {
+    const events: { sid: string; items: any[] }[] = []
+    const { bridge, procs } = makeBridge(() => {}, {
+      onActivity: (_pid: string, sid: string, items: any[]) => events.push({ sid, items: [...items] }),
+    })
+    const reading = readAll((await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({ headers: { "x-opencode-session-id": "act" }, prompt: userPrompt("go") } as any)).stream)
+    await tick()
+    const proc = procs[0]
+    line(proc, { type: "system", subtype: "task_started", tool_use_id: "ag", subagent_type: "Explore", description: "Look", is_backgrounded: true })
+    for (let i = 0; i < 20; i++) {
+      line(proc, { type: "assistant", parent_tool_use_id: "ag", message: { content: [{ type: "tool_use", id: `t${i}`, name: "Grep", input: { pattern: `p${i}` } }] } })
+    }
+    await tick(30)
+    // 21 changes, but only the first went out at once; the rest wait for the 1 s window.
+    expect(events).toHaveLength(1)
+    expect(bridge.getActivity("act", "claude1")).toMatchObject([{ id: "ag", label: "Explore", tools: 20, lastAction: "Grep: p19" }])
+    line(proc, { type: "result", subtype: "success", is_error: false, result: "ok" })
+    exit(proc)
+    const parts = await reading
+    expect(events.at(-1)).toEqual({ sid: "act", items: [] })
+    expect(bridge.getActivity("act", "claude1")).toEqual([])
+    // The chat got one start line, no per-tool lines.
+    const reasoning = parts.filter((p: any) => p.type === "reasoning-delta").map((p: any) => p.delta).join("")
+    expect(reasoning).toBe("▸ Subagent Explore started in background: Look\n")
+    bridge.disposeAll()
+  })
+})
+
 describe("binary resolution", () => {
   test("resolved once per configured path, again after a launch error", async () => {
     let resolves = 0

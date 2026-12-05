@@ -315,6 +315,37 @@ const sessionProfileInputSchema = {
   additionalProperties: false,
 } as const
 
+/** A subagent or background task running now in a chat (live status; never stored). */
+export interface ClaudeSubagentActivity {
+  readonly id: string
+  readonly kind: "subagent" | "task"
+  readonly label: string
+  readonly description?: string
+  /** Epoch ms. */
+  readonly startedAt: number
+  readonly tools: number
+  readonly lastAction?: string
+  readonly background?: boolean
+}
+
+const subagentActivitySchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    kind: { type: "string", enum: ["subagent", "task"] },
+    label: { type: "string" },
+    description: { type: "string" },
+    startedAt: { type: "number" },
+    tools: { type: "number" },
+    lastAction: { type: "string" },
+    background: { type: "boolean" },
+  },
+  required: ["id", "kind", "label", "startedAt", "tools"],
+  additionalProperties: false,
+} as const
+
+const activityListSchema = { type: "array", items: subagentActivitySchema } as const
+
 /** What new chats start with (manage window > Settings). */
 export interface ClaudeChatDefaultsState {
   readonly codeMode: boolean
@@ -477,6 +508,15 @@ export const ClaudeMultiuserRpc = Rpc.define({
     resetSession: {
       input: sessionProfileInputSchema,
       output: sessionStateSchema,
+    },
+    getActivity: {
+      input: sessionProfileInputSchema,
+      output: {
+        type: "object",
+        properties: { items: activityListSchema },
+        required: ["items"],
+        additionalProperties: false,
+      } as const,
     },
     getChatDefaults: {
       input: { type: "object", properties: {}, additionalProperties: false } as const,
@@ -697,6 +737,18 @@ export const ClaudeMultiuserRpc = Rpc.define({
           auth: profileAuthInfoSchema,
         },
         required: ["profileId", "auth"],
+        additionalProperties: false,
+      } as const,
+    },
+    activityChanged: {
+      schema: {
+        type: "object",
+        properties: {
+          profileId: { type: "string" },
+          sessionID: { type: "string" },
+          items: activityListSchema,
+        },
+        required: ["profileId", "sessionID", "items"],
         additionalProperties: false,
       } as const,
     },

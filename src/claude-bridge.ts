@@ -33,7 +33,7 @@ import type {
   ClaudeProfileInfo,
   ClaudeSessionState,
 } from "./rpc.js"
-import { ClaudeStreamTranslator, type MainCallUsage } from "./stream-translator.js"
+import { ClaudeStreamTranslator, type MainCallUsage, type SubagentActivity } from "./stream-translator.js"
 import { openStreamDebugLog, redactSecrets } from "./debug-stream.js"
 import { createPrivateDir, writePrivateFileAtomic } from "./private-fs.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -152,6 +152,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly cancelPermission?: (sessionID: string, approvalId: string) => Promise<void>
   /** Called when a turn reports new rate-limit data for a profile (live quota card). */
   readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
+  /** Running subagents of a chat changed (throttled; an empty list when they're all done). */
+  readonly onActivity?: (profileId: string, sessionID: string, items: readonly SubagentActivity[]) => void
 }
 
 export type ProfileAuthLookup =
@@ -354,6 +356,9 @@ export function canonicalJson(value: unknown): string {
 
 /** An unanswered "use your browser?" prompt counts as "not now" after this long. */
 export const BROWSER_REQUEST_TIMEOUT_MS = 5 * 60_000
+
+/** Live subagent status goes to the GUI at most this often per chat. */
+export const ACTIVITY_EMIT_INTERVAL_MS = 1_000
 
 /** How long an approval request waits for its tool call to show up in Claude Code's stream. */
 export const TOOL_USE_MATCH_WAIT_MS = 3_000
@@ -1324,6 +1329,10 @@ export class ClaudeBridgeManager {
   /** Latest rate-limit snapshot per profile, from `rate_limit_event` stream lines. */
   private readonly rateLimits = new Map<string, ClaudeRateLimitSnapshot>()
   private readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
+  private readonly onActivity?: (profileId: string, sessionID: string, items: readonly SubagentActivity[]) => void
+  /** Live subagent status per relay key, with the translator (process) that reported it. */
+  private readonly activity = new Map<string, { owner: object; items: SubagentActivity[] }>()
+  private readonly activityEmits = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
   /** Code Mode: the loopback MCP server Claude Code reaches OpenCode's tools through. */
   private readonly relay: McpRelayServer
   /** OpenCode's tools per profile and thread (from the context hook), as relayed to Claude. */
@@ -1365,6 +1374,7 @@ export class ClaudeBridgeManager {
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.onRateLimit = options?.onRateLimit
+    this.onActivity = options?.onActivity
     this.assertPermission = options?.assertPermission
     this.cancelPermission = options?.cancelPermission
     this.relay = new McpRelayServer({
@@ -1500,6 +1510,7 @@ export class ClaudeBridgeManager {
       for (const key of [...map.keys()]) if (key.startsWith(relayPrefix)) map.delete(key)
     }
     for (const set of [this.approvalKeys, this.browserKeys]) for (const key of [...set]) if (key.startsWith(relayPrefix)) set.delete(key)
+    for (const key of [...this.activity.keys(), ...this.activityEmits.keys()]) if (key.startsWith(relayPrefix)) this.clearActivity(key)
     const old = this.profiles.get(profileId)
     if (old) removeAllRelayMcpConfigs(old.configDir)
 
@@ -2180,12 +2191,52 @@ export class ClaudeBridgeManager {
     const session = this.getOrCreateSession(sessionID, profile)
     session.lastError = null
     session.generation += 1
+    this.clearActivity(relayKey(profile.id, sessionID))
     if (!this.clearStoredClaudeSessionId(profile, sessionID)) {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
     // A new Claude session gets a new relay token.
     this.relay.revokeSession(relayKey(profile.id, sessionID))
     return this.getState(sessionID, profile.id)
+  }
+
+  /** Subagents and background tasks running now in a chat (live status for the GUI). */
+  getActivity(sessionID: string, profileId: string): SubagentActivity[] {
+    return (this.activity.get(relayKey(profileId, sessionID))?.items ?? []).map((a) => ({ ...a }))
+  }
+
+  /**
+   * Records a chat's running subagents as reported by `owner` (one Claude process); a newer
+   * process's report replaces it, and an older process can't clear a newer one's. GUI updates
+   * go out at most about once a second, except that "nothing running" goes out at once.
+   */
+  private setActivity(key: string, owner: object | null, items: SubagentActivity[]): void {
+    const current = this.activity.get(key)
+    if (owner && current && current.owner !== owner && items.length === 0) return
+    if (items.length === 0) this.activity.delete(key)
+    else this.activity.set(key, { owner: owner ?? current?.owner ?? {}, items })
+    const emit = () => {
+      const state = this.activityEmits.get(key) ?? { at: 0 }
+      if (state.timer) clearTimeout(state.timer)
+      this.activityEmits.set(key, { at: Date.now() })
+      if (!this.activity.has(key)) this.activityEmits.delete(key)
+      const i = key.indexOf("|")
+      try {
+        this.onActivity?.(key.slice(0, i), key.slice(i + 1), this.getActivity(key.slice(i + 1), key.slice(0, i)))
+      } catch {}
+    }
+    const state = this.activityEmits.get(key)
+    if (items.length === 0 || !state) return emit()
+    if (state.timer) return
+    const wait = ACTIVITY_EMIT_INTERVAL_MS - (Date.now() - state.at)
+    if (wait <= 0) return emit()
+    state.timer = setTimeout(emit, wait)
+    state.timer.unref?.()
+  }
+
+  /** Forgets a chat's live subagent status (reset, delete, profile removal, reload). */
+  private clearActivity(key: string): void {
+    if (this.activity.has(key) || this.activityEmits.get(key)?.timer) this.setActivity(key, null, [])
   }
 
   /** Forgets a profile's live quota (after a sign-in, or when it moved to another folder). */
@@ -2249,6 +2300,7 @@ export class ClaudeBridgeManager {
       this.toolSnapshots.delete(relayKey(profile.id, sessionID))
       this.approvalKeys.delete(relayKey(profile.id, sessionID))
       this.browserKeys.delete(relayKey(profile.id, sessionID))
+      this.clearActivity(relayKey(profile.id, sessionID))
       this.openToolUses.delete(relayKey(profile.id, sessionID))
       this.toolUseWaiters.delete(relayKey(profile.id, sessionID))
     }
@@ -2271,6 +2323,7 @@ export class ClaudeBridgeManager {
       }
     }
     for (const key of [...this.relayTurns.keys()]) this.abandonRelayTurn(key, "The Claude multiuser plugin was reloaded.")
+    for (const key of [...this.activity.keys(), ...this.activityEmits.keys()]) this.clearActivity(key)
     void this.relay.stop()
   }
 
@@ -2700,11 +2753,11 @@ export class ClaudeBridgeManager {
               }
             }
 
-            const translator = new ClaudeStreamTranslator(
-              safeEnqueue,
-              profileMeta,
-              relayActive ? { suppressTool: (name) => name.startsWith(RELAY_TOOL_PREFIX) } : undefined,
-            )
+            const activityKey = relayKey(activeProfile.id, sessionID)
+            const translator: ClaudeStreamTranslator = new ClaudeStreamTranslator(safeEnqueue, profileMeta, {
+              ...(relayActive ? { suppressTool: (name: string) => name.startsWith(RELAY_TOOL_PREFIX) } : {}),
+              ...(ephemeral ? {} : { onActivity: () => bridge.setActivity(activityKey, translator, translator.activity) }),
+            })
 
             const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
 
@@ -2738,6 +2791,8 @@ export class ClaudeBridgeManager {
               if (!ephemeral && (session.activeProc === child || session.activeProc === undefined)) {
                 bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
               }
+              // Nothing this process started is running any more (a newer process's status stays).
+              if (!ephemeral) bridge.setActivity(activityKey, translator, [])
               if (session.activeProc === child) {
                 session.activeProc = undefined
               }
