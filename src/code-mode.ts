@@ -169,6 +169,24 @@ export function extractSteerAfterResults(prompt: LanguageModelV3Prompt, callIds:
   return texts.length > 0 ? texts.join("\n\n") : undefined
 }
 
+/**
+ * The prompt for a follow-up turn: everything up to the tool results, then every message the
+ * user sent while the tools ran, combined into one user message (a resumed Claude turn takes
+ * only the latest user message).
+ */
+export function promptWithCombinedSteer(prompt: LanguageModelV3Prompt, callIds: ReadonlySet<string>): LanguageModelV3Prompt {
+  const steer = extractSteerAfterResults(prompt, callIds)
+  if (!steer) return prompt
+  let lastResultIdx = -1
+  for (let i = prompt.length - 1; i >= 0 && lastResultIdx < 0; i--) {
+    const msg = prompt[i] as any
+    if ((msg.role === "tool" || msg.role === "assistant") && Array.isArray(msg.content)) {
+      if (msg.content.some((p: any) => p?.type === "tool-result" && callIds.has(p.toolCallId))) lastResultIdx = i
+    }
+  }
+  const kept = prompt.slice(lastResultIdx + 1).filter((m: any) => m.role !== "user")
+  return [...prompt.slice(0, lastResultIdx + 1), ...kept, { role: "user", content: [{ type: "text", text: steer }] }] as LanguageModelV3Prompt
+}
 /** Results OpenCode returned for the relayed calls of the previous step, by tool call ID. */
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,

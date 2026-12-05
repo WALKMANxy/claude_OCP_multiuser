@@ -39,6 +39,7 @@ import {
   RELAY_TOOL_PREFIX,
   buildRelayToolSnapshot,
   extractSteerAfterResults,
+  promptWithCombinedSteer,
   extractToolResultsFromPrompt,
   relayKey,
   removeRelayMcpConfig,
@@ -1852,7 +1853,10 @@ export class ClaudeBridgeManager {
             if (results.size > 0 && !(relayTurn.ended && steer)) {
               // The user's message is in this prompt: the follow-up turn picks it up (by then this
               // turn has ended, so that request takes the normal, resumed path).
-              const followUp = steer ? () => lm.doStream(options) : undefined
+              const followUpOptions = steer
+                ? { ...options, prompt: promptWithCombinedSteer(promptMessages, relayTurn.dispatched) }
+                : undefined
+              const followUp = followUpOptions ? () => lm.doStream(followUpOptions) : undefined
               return {
                 stream: relayTurn.continueWith(results, options.abortSignal, followUp, options.toolChoice?.type !== "none"),
               }
@@ -2074,6 +2078,9 @@ export class ClaudeBridgeManager {
               const run = followUp
               const target = ctrl
               if (!run || !target || ephemeral) return false
+              // Output of this turn not reported yet: added to the follow-up's (single) finish.
+              const carriedOutput = Math.max(0, translator.totalOutputTokens - reportedOutput)
+              reportedOutput = translator.totalOutputTokens
               followUp = undefined
               ctrl = undefined
               closed = true
@@ -2093,6 +2100,14 @@ export class ClaudeBridgeManager {
                     const { done, value } = await reader.read()
                     if (done) break
                     if (value.type === "stream-start") continue
+                    if (value.type === "finish" && carriedOutput > 0) {
+                      const out = (value.usage.outputTokens.total ?? 0) + carriedOutput
+                      target.enqueue({
+                        ...value,
+                        usage: { ...value.usage, outputTokens: { ...value.usage.outputTokens, total: out, text: out } },
+                      })
+                      continue
+                    }
                     target.enqueue(value)
                   }
                 } catch (err) {
@@ -2569,7 +2584,8 @@ export class ClaudeBridgeManager {
                 return
               }
               translator.finalize(code && code !== 0 ? "failed" : "completed")
-              if (!(code && code !== 0) && chainFollowUp()) return
+              // Only after a clean exit (a signal-killed process reports code null).
+              if (code === 0 && chainFollowUp()) return
               if (code && code !== 0) {
                 const errMsg = `${activeProfile.id} exited with code ${code}: ${stderrBuf.trim()}`
                 if (!ephemeral) session.lastError = errMsg

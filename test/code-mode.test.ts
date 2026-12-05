@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager, buildClaudePrompt } from "../src/claude-bridge.js"
-import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool } from "../src/code-mode.js"
+import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, promptWithCombinedSteer } from "../src/code-mode.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
 function makeFakeProc() {
@@ -432,5 +432,66 @@ describe("Code Mode second review fixes", () => {
     expect(two.getState("t4", "claude2").relayedToolCount).toBe(1)
     bridge.disposeAll()
     two.disposeAll()
+  })
+})
+
+describe("follow-up turn fixes", () => {
+  const marked = (callId: string, extra: any[]) => [
+    user("go"),
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "subagent", input: {} }], providerOptions: { claude1: { claudeMultiuser: true } } },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: callId, toolName: "subagent", output: { type: "text", value: "res" } }] },
+    ...extra,
+  ]
+
+  test("every message sent while the tools ran goes into the follow-up", () => {
+    const combined = promptWithCombinedSteer(marked("a", [user("first"), user("second")]) as any, new Set(["a"]))
+    expect(combined.filter((m: any) => m.role === "user")).toHaveLength(2)
+    expect((combined.at(-1) as any).content[0].text).toBe("first\n\nsecond")
+  })
+
+  async function relayWithSteer(endOriginal: (proc: any) => void) {
+    const { bridge, procs, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "f1", TOOLS)
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f1" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "init", session_id: "cs-f1" })
+    const relayed = (bridge as any).handleRelayCall("claude1|f1", "subagent", {}, new AbortController().signal)
+    const call = (await r1).find((p) => p.type === "tool-call")
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f1" }, prompt: marked(call.toolCallId, [user("one"), user("two")]) } as any)).stream)
+    await relayed
+    endOriginal(procs[0])
+    await tick(30)
+    return { bridge, procs, spawns, r2 }
+  }
+
+  test("the follow-up gets both messages, and the reply's usage includes the original turn's output", async () => {
+    const { bridge, procs, spawns, r2 } = await relayWithSteer((proc) => {
+      line(proc, { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
+      line(proc, { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 7 } } })
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "x" })
+      exit(proc)
+    })
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("one\n\ntwo")
+    line(procs[1], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
+    line(procs[1], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } })
+    line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
+    exit(procs[1])
+    const finishes = (await r2).filter((p) => p.type === "finish")
+    expect(finishes).toHaveLength(1)
+    expect(finishes[0].usage.outputTokens.total).toBe(10)
+    bridge.disposeAll()
+  })
+
+  test("a process killed by a signal does not launch the follow-up", async () => {
+    const { bridge, spawns, r2 } = await relayWithSteer((proc) => {
+      proc.stdout.end()
+      proc.stderr.end()
+      proc.signalCode = "SIGTERM"
+      proc.emit("close", null, "SIGTERM")
+    })
+    await r2
+    expect(spawns).toHaveLength(1)
+    bridge.disposeAll()
   })
 })
