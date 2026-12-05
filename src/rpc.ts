@@ -315,6 +315,24 @@ const sessionProfileInputSchema = {
   additionalProperties: false,
 } as const
 
+/** What new chats start with (manage window > Settings). */
+export interface ClaudeChatDefaultsState {
+  readonly codeMode: boolean
+  readonly mode: ClaudeApprovalMode
+  readonly remember: boolean
+}
+
+const chatDefaultsSchema = {
+  type: "object",
+  properties: {
+    codeMode: { type: "boolean" },
+    mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+    remember: { type: "boolean" },
+  },
+  required: ["codeMode", "mode", "remember"],
+  additionalProperties: false,
+} as const
+
 const sessionStateSchema = {
   type: "object",
   properties: {
@@ -459,6 +477,22 @@ export const ClaudeMultiuserRpc = Rpc.define({
     resetSession: {
       input: sessionProfileInputSchema,
       output: sessionStateSchema,
+    },
+    getChatDefaults: {
+      input: { type: "object", properties: {}, additionalProperties: false } as const,
+      output: chatDefaultsSchema,
+    },
+    setChatDefaults: {
+      input: {
+        type: "object",
+        properties: {
+          codeMode: { type: "boolean" },
+          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+          remember: { type: "boolean" },
+        },
+        additionalProperties: false,
+      } as const,
+      output: chatDefaultsSchema,
     },
     getUsage: {
       input: {

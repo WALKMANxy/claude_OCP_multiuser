@@ -19,7 +19,7 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, normalize, parse, relative, resolve } from "node:path"
 import { createPrivateDir } from "./private-fs.js"
-import type { ClaudeProfileInfo } from "./rpc.js"
+import type { ClaudeApprovalMode, ClaudeProfileInfo } from "./rpc.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 
@@ -73,6 +73,35 @@ export interface ClaudeMultiuserRegistry {
   readonly disabledIds: readonly string[]
   readonly claudePath?: string
   readonly defaultAutoCompactWindow?: number
+  /** Settings new chats start with (manage window). Missing fields use the shipped defaults. */
+  readonly chatDefaults?: Partial<ClaudeChatDefaults>
+}
+
+/** What a new chat starts with. Existing chats keep their own settings. */
+export interface ClaudeChatDefaults {
+  /** OpenCode tools (Code Mode) relayed to Claude. */
+  readonly codeMode: boolean
+  readonly mode: ClaudeApprovalMode
+  /** When true, the latest choice in the popover becomes the default for the next new chat. */
+  readonly remember: boolean
+}
+
+export const SHIPPED_CHAT_DEFAULTS: ClaudeChatDefaults = { codeMode: true, mode: "auto", remember: false }
+const APPROVAL_MODES: readonly ClaudeApprovalMode[] = ["auto", "accept-edits", "default", "plan"]
+
+function normalizeChatDefaults(raw: unknown): Partial<ClaudeChatDefaults> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const v = raw as Record<string, unknown>
+  const out: { codeMode?: boolean; mode?: ClaudeApprovalMode; remember?: boolean } = {}
+  if (typeof v.codeMode === "boolean") out.codeMode = v.codeMode
+  if (typeof v.mode === "string" && (APPROVAL_MODES as readonly string[]).includes(v.mode)) out.mode = v.mode as ClaudeApprovalMode
+  if (typeof v.remember === "boolean") out.remember = v.remember
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/** The effective defaults for new chats (stored values over the shipped ones). */
+export function resolveChatDefaults(registry: Pick<ClaudeMultiuserRegistry, "chatDefaults">): ClaudeChatDefaults {
+  return { ...SHIPPED_CHAT_DEFAULTS, ...(registry.chatDefaults ?? {}) }
 }
 
 export interface ResolveRegistryPathOptions {
@@ -598,7 +627,19 @@ function normalizeRegistry(raw: unknown): ClaudeMultiuserRegistry {
     obj.defaultAutoCompactWindow > 0
       ? { defaultAutoCompactWindow: Math.round(obj.defaultAutoCompactWindow) }
       : {}),
+    ...(normalizeChatDefaults(obj.chatDefaults) ? { chatDefaults: normalizeChatDefaults(obj.chatDefaults) } : {}),
   }
+}
+
+/** Updates the defaults for new chats (under the registry lock) and returns the effective ones. */
+export async function updateChatDefaults(registryPath: string, patch: Partial<ClaudeChatDefaults>): Promise<ClaudeChatDefaults> {
+  const clean = normalizeChatDefaults(patch) ?? {}
+  return withRegistryLock(registryPath, async () => {
+    const registry = readRegistry(registryPath)
+    const chatDefaults = { ...(registry.chatDefaults ?? {}), ...clean }
+    await writeRegistryAtomicUnlocked(registryPath, { ...registry, chatDefaults })
+    return resolveChatDefaults({ chatDefaults })
+  })
 }
 
 /** Reads and validates `claude-multiuser.json`, returning an empty v1 registry if missing. */

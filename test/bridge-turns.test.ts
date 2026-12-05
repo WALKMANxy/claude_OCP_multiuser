@@ -255,6 +255,25 @@ describe("binary resolution", () => {
   })
 })
 
+describe("chat defaults", () => {
+  test("new chats start from the defaults; chats this profile already has keep their own settings", () => {
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const profile = (a as any).profiles.get("claude1")
+    // An older chat (a Claude session exists, nothing stored): OpenCode tools stay on.
+    ;(a as any).setStoredClaudeSessionId(profile, "old", "cs-old")
+    a.setChatDefaults({ codeMode: false, mode: "accept-edits" })
+    expect(a.getState("old", "claude1")).toMatchObject({ codeModeEnabled: true, mode: "auto" })
+    // A new chat starts from the defaults, and its choice is stored.
+    expect(a.getState("new", "claude1")).toMatchObject({ codeModeEnabled: false, mode: "accept-edits" })
+    // Changing the defaults later doesn't touch it (a fresh instance reads the stored choice).
+    const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    b.setChatDefaults({ codeMode: true, mode: "auto" })
+    expect(b.getState("new", "claude1").codeModeEnabled).toBe(false)
+    a.disposeAll()
+    b.disposeAll()
+  })
+})
+
 describe("session map persistence", () => {
   test("two plugin instances sharing a profile keep each other's mappings", () => {
     const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
@@ -301,7 +320,7 @@ describe("session map persistence", () => {
     a.setChrome("t", "claude1", true)
     // B still believes it's off, but its explicit "off" must reach the disk.
     b.setChrome("t", "claude1", false)
-    expect(JSON.parse(readFileSync(join(root, ".claude1", "opencode-session-settings.json"), "utf8")).t).toBeUndefined()
+    expect(JSON.parse(readFileSync(join(root, ".claude1", "opencode-session-settings.json"), "utf8")).t?.chrome).toBeUndefined()
     b.setCodeMode("t", "claude1", false)
     ;(a as any).refreshSessionSettings((a as any).sessions.get((a as any).sessionKey("claude1", "t")))
     expect(a.getState("t", "claude1")).toMatchObject({ chrome: false, codeModeEnabled: false })

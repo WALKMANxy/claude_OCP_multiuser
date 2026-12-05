@@ -35,8 +35,13 @@ import {
 } from "./claude-bridge.js"
 import {
   addProfileToRegistry,
+  readRegistry,
   removeProfileFromRegistry,
+  resolveChatDefaults,
   resolveEffectiveProfiles,
+  SHIPPED_CHAT_DEFAULTS,
+  updateChatDefaults,
+  type ClaudeChatDefaults,
 } from "./registry.js"
 import {
   ClaudeMultiuserRpc,
@@ -347,6 +352,25 @@ export default Plugin.define({
     let effectiveClaudePath = bridge.getClaudePath()
     let lastSyncedRegistryHash = computeRegistryFileHash(effectiveRegistryPath)
 
+    /** What new chats start with (manage window > Settings), kept in the registry file. */
+    let chatDefaults: ClaudeChatDefaults = SHIPPED_CHAT_DEFAULTS
+    const applyChatDefaults = (next: ClaudeChatDefaults) => {
+      chatDefaults = next
+      bridge.setChatDefaults(next)
+    }
+    try {
+      applyChatDefaults(resolveChatDefaults(readRegistry(effectiveRegistryPath)))
+    } catch {
+      // A malformed registry is reported by the profile sync; the shipped defaults apply.
+    }
+    const saveChatDefaults = async (patch: Partial<ClaudeChatDefaults>): Promise<ClaudeChatDefaults> => {
+      const next = await updateChatDefaults(effectiveRegistryPath, patch)
+      // Our own write: the registry watcher must not treat it as an external change.
+      lastSyncedRegistryHash = computeRegistryFileHash(effectiveRegistryPath)
+      applyChatDefaults(next)
+      return next
+    }
+
     const generationSalt = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     let generationSeq = 0
     const generationByProfile = new Map<string, string>()
@@ -413,6 +437,7 @@ export default Plugin.define({
         if (effective.profiles.some((p) => p.id === providerID)) {
           lastSyncedRegistryHash = computeRegistryFileHash(effective.registryPath)
           effectiveClaudePath = configuredClaudePath ?? effective.registry.claudePath
+          applyChatDefaults(resolveChatDefaults(effective.registry))
           bridge.setClaudePath(effectiveClaudePath)
           bridge.replaceProfiles(effective.profiles, effective.metadataById)
           nextProfileGeneration(providerID)
@@ -689,6 +714,7 @@ export default Plugin.define({
 
       lastSyncedRegistryHash = computeRegistryFileHash(effective.registryPath)
       effectiveClaudePath = configuredClaudePath ?? effective.registry.claudePath
+      applyChatDefaults(resolveChatDefaults(effective.registry))
       bridge.setClaudePath(effectiveClaudePath)
 
       const prevIds = new Set<string>(bridge.getProfiles().map((p) => p.id))
@@ -849,7 +875,9 @@ export default Plugin.define({
           profileId: string
           mode: ClaudeApprovalMode
         }
-        return bridge.setMode(sessionID, profileId, mode)
+        const state = bridge.setMode(sessionID, profileId, mode)
+        if (chatDefaults.remember && chatDefaults.mode !== mode) await saveChatDefaults({ mode })
+        return state
       },
 
       setChrome: async (input) => {
@@ -863,7 +891,16 @@ export default Plugin.define({
 
       setCodeMode: async (input) => {
         const { sessionID, profileId, enabled } = input as { sessionID: string; profileId: string; enabled: boolean }
-        return bridge.setCodeMode(sessionID, profileId, Boolean(enabled))
+        const state = bridge.setCodeMode(sessionID, profileId, Boolean(enabled))
+        if (chatDefaults.remember && chatDefaults.codeMode !== Boolean(enabled)) await saveChatDefaults({ codeMode: Boolean(enabled) })
+        return state
+      },
+
+      getChatDefaults: async () => chatDefaults,
+
+      setChatDefaults: async (input) => {
+        const patch = (input ?? {}) as Partial<ClaudeChatDefaults>
+        return saveChatDefaults(patch)
       },
 
       resetSession: async (input) => {

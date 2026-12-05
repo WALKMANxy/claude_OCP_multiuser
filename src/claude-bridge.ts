@@ -689,7 +689,7 @@ const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
 /** Per-session settings that must survive plugin reloads and service restarts. */
 interface StoredSessionSettings {
   chrome?: boolean
-  /** Stored only when Code Mode is turned off (on is the default). */
+  /** OpenCode tools (Code Mode). Missing (threads from before chat defaults existed) means on. */
   codeMode?: boolean
   /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
   handledCheckpoints?: string[]
@@ -701,7 +701,7 @@ function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   const entry: StoredSessionSettings = {}
   if (!v || typeof v !== "object") return entry
   if (typeof (v as any).chrome === "boolean") entry.chrome = (v as any).chrome
-  if ((v as any).codeMode === false) entry.codeMode = false
+  if (typeof (v as any).codeMode === "boolean") entry.codeMode = (v as any).codeMode
   const handled = (v as any).handledCheckpoints
   if (Array.isArray(handled)) {
     entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
@@ -1320,6 +1320,8 @@ export class ClaudeBridgeManager {
   private readonly relayTurns = new Map<string, RelayTurnHandle>()
   /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
   private readonly approvalKeys = new Set<string>()
+  /** Settings a new chat starts with (see setChatDefaults). */
+  private chatDefaults: { codeMode: boolean; mode: ClaudeApprovalMode } = { codeMode: true, mode: "auto" }
   /** Relay keys whose turn offers `use_browser` (Claude in Chrome not loaded yet). */
   private readonly browserKeys = new Set<string>()
   /**
@@ -1538,6 +1540,13 @@ export class ClaudeBridgeManager {
       }
       this.sessions.set(key, session)
       this.refreshSessionSettings(session)
+      // A chat this profile has never seen starts from the chat defaults; its choice is stored so
+      // later default changes leave it alone. Older chats keep their stored (or historical) settings.
+      if (!this.sessionSettings.get(profile.id)?.[sessionID] && !this.getStoredClaudeSessionId(profile.id, sessionID)) {
+        session.codeMode = this.chatDefaults.codeMode
+        session.mode = this.chatDefaults.mode
+        this.storeCodeMode(profile, sessionID, session.codeMode)
+      }
     } else {
       session.profile = profile
     }
@@ -1636,12 +1645,16 @@ export class ClaudeBridgeManager {
     this.refreshSessionSettings(session)
   }
 
-  /** Persists the Code Mode toggle; only "off" is stored (on is the default). */
+  /** Persists the thread's OpenCode tools choice (explicitly, so later default changes don't apply). */
   storeCodeMode(profile: ClaudeProfileInfo, sessionID: string, enabled: boolean): void {
     this.updateSettings(profile, sessionID, (entry) => {
-      if (enabled) delete entry.codeMode
-      else entry.codeMode = false
+      entry.codeMode = enabled
     })
+  }
+
+  /** What new chats start with (the manage window's defaults). */
+  setChatDefaults(defaults: { readonly codeMode: boolean; readonly mode: ClaudeApprovalMode }): void {
+    this.chatDefaults = { codeMode: defaults.codeMode, mode: defaults.mode }
   }
 
   /** Persists the Claude in Chrome toggle; only "on" sessions are stored. */
