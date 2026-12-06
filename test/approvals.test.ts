@@ -47,7 +47,7 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-function makeBridge(assertPermission?: (input: any) => Promise<void>) {
+function makeBridge(assertPermission?: (input: any) => Promise<void>, extra: Record<string, unknown> = {}) {
   const procs: any[] = []
   const spawns: string[][] = []
   const asked: any[] = []
@@ -56,6 +56,7 @@ function makeBridge(assertPermission?: (input: any) => Promise<void>) {
     cwd: root,
     platform: "linux",
     execFileFn: (() => {}) as any,
+    ...extra,
     assertPermission: assertPermission
       ? async (input) => {
           asked.push(input)
@@ -142,6 +143,28 @@ describe("approvals through OpenCode", () => {
     // No running turn: nothing is approved.
     const late = await (bridge as any).handleRelayCall("claude1|a2", "approve", { tool_name: "Bash", input: { command: "ls" } }, new AbortController().signal)
     expect(JSON.parse(late.content[0].text).behavior).toBe("deny")
+    bridge.disposeAll()
+  })
+
+  test("a turn waiting on an approval prompt is not stopped as silent", async () => {
+    let answer!: () => void
+    const { bridge, procs } = makeBridge(() => new Promise<void>((r) => (answer = r)), { backgroundSilenceMs: 60 })
+    bridge.setMode("a9", "claude1", "default")
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "a9" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    await bashCall(procs[0], { command: "npm test" })
+    const pending = (bridge as any).handleRelayCall("claude1|a9", "approve", { tool_name: "Bash", input: { command: "npm test" } }, new AbortController().signal)
+    // The user takes far longer than the silence limit to answer.
+    await tick(300)
+    answer()
+    expect(JSON.parse((await pending).content[0].text).behavior).toBe("allow")
+    procs[0].stdout.write(`${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" })}\n`)
+    await tick()
+    exit(procs[0])
+    const parts = await reading
+    expect(parts.some((p: any) => p.type === "error")).toBe(false)
+    expect(parts.some((p: any) => p.type === "finish")).toBe(true)
     bridge.disposeAll()
   })
 

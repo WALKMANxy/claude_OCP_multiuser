@@ -1351,6 +1351,8 @@ export class ClaudeBridgeManager {
   private readonly toolSnapshots = new Map<string, RelayToolSnapshot>()
   /** The running Claude turn per OpenCode session that relayed calls belong to. */
   private readonly relayTurns = new Map<string, RelayTurnHandle>()
+  /** Approval prompts waiting for the user, per chat: a turn waiting on one is never "silent". */
+  readonly approvalsWaiting = new Map<string, number>()
   /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
   private readonly approvalKeys = new Set<string>()
   /** Settings a new chat starts with (see setChatDefaults). */
@@ -1988,7 +1990,15 @@ export class ClaudeBridgeManager {
         () => "allowed" as const,
         (err: unknown) => err,
       )
-      const outcome = await Promise.race([asserted, cancelled])
+      this.approvalsWaiting.set(key, (this.approvalsWaiting.get(key) ?? 0) + 1)
+      let outcome: unknown
+      try {
+        outcome = await Promise.race([asserted, cancelled])
+      } finally {
+        const left = (this.approvalsWaiting.get(key) ?? 1) - 1
+        if (left > 0) this.approvalsWaiting.set(key, left)
+        else this.approvalsWaiting.delete(key)
+      }
       if (outcome === "allowed") continue
       if (outcome === "cancelled") {
         // Claude Code gave up on the request: withdraw OpenCode's prompt too.
@@ -3291,7 +3301,9 @@ export class ClaudeBridgeManager {
               silenceTimer = setTimeout(() => {
                 silenceTimer = undefined
                 if (closed || finished) return
+                // Waiting on OpenCode (a relayed tool) or on the user (an approval prompt) isn't silence.
                 if ([...relayPending.values()].some((pending) => !pending.resolved)) return armSilence()
+                if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armSilence()
                 if (pendingResult) {
                   finishFromResult("silence_timeout")
                 } else {
