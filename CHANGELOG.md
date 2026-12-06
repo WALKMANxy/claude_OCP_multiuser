@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.3 (2026-12-06)
 
 ### Fixed
 - **A turn waiting on your approval is no longer stopped.** 0.4.2's 30-minute silence limit counted an open approval prompt as silence: in Ask mode it stopped the turn and withdrew the prompt when nobody answered in time. The limit now waits while any approval prompt of the chat is open, as it already did for OpenCode tools.
