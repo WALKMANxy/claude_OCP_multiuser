@@ -1,17 +1,31 @@
 # claude-opencode-multiuser
 
-Native OpenCode 2.4+ plugin and cross-platform CLI for running multiple isolated Claude Code CLI subscriptions (`claude1`, `claude2`, `claude-work`, ...) side by side inside OpenCode Desktop, CLI, and terminal shells — with strict per-profile isolation, zero automatic cross-account fallback, persistent `--resume` prompt-cache session resumption, in-app sign-in and live hot-reload, and a custom GUI popover with live Quota & resets tracking.
+An OpenCode 2.4+ plugin and cross-platform CLI for running multiple Claude Code accounts (`claude1`, `claude2`, `claude-work`, ...) side by side through the official `claude` CLI. It works in OpenCode Desktop, the OpenCode CLI, and terminal shells.
 
-> Built-in `claude-agent` (`~/.claude`) is never touched. All multiuser profiles live in isolated directories (e.g. `~/.claude1`, `~/.claude-work`) and `claude` / `claude-agent` / `~/.claude` are always rejected by validation guardrails.
+It lets you use several Claude Code subscriptions inside OpenCode without signing in and out or switching between separate windows. Each account stays in its own config directory with its own credentials and session history, with no automatic cross-account fallback. Because `claude` itself handles in-app sign-in, turns, compaction, and `--resume` session resumption, you keep Claude Code's prompt caching and behavior while still getting OpenCode's approval prompts, OpenCode tools such as subagents and questions, live hot-reload when profiles change, and quota tracking in the composer pill and popover.
 
----
+> Built-in `claude-agent` (`~/.claude`) is never touched. Multiuser profiles live in separate directories (such as `~/.claude1` or `~/.claude-work`), and `claude`, `claude-agent`, and `~/.claude` are rejected by validation guardrails.
 
-## Prerequisites & Installation
+## Requirements
 
-1. OpenCode 2.4+ (`@opencode/plugin` 2.4.1+)
-2. Official Claude Code CLI (`claude`) installed
-3. Node.js >= 20 (for running the `claude-multiuser` CLI helper)
-4. Clone the repository, install dependencies, and build both the GUI bundle and CLI bundle:
+- OpenCode 2.4+ (`@opencode/plugin` 2.4.1+)
+- Official Claude Code CLI (`claude`)
+- Node.js >= 20 (for the `claude-multiuser` CLI helper)
+
+## Installation
+
+### From npm or GitHub
+
+```bash
+opencode plugin add claude-opencode-multiuser
+opencode service restart
+```
+
+You can also install from GitHub (`opencode plugin add github:WALKMANxy/claude_OCP_multiuser`) or run the CLI standalone via `npx -p claude-opencode-multiuser claude-multiuser --help` (or `npm install -g claude-opencode-multiuser`).
+
+### From a local checkout
+
+Clone the repository, install dependencies, and build the GUI and CLI bundles:
 
 ```bash
 git clone https://github.com/WALKMANxy/claude_OCP_multiuser.git
@@ -20,28 +34,9 @@ npm install
 npm run build
 ```
 
-`npm run build` compiles:
-- `src/gui.tsx` -> `dist/gui-experimental.cjs` (loaded automatically by OpenCode Desktop)
-- `src/cli.ts` -> `dist/cli.mjs` (zero-dependency Node ESM bundle exposed via `bin/cli.mjs` as `claude-multiuser`)
+`npm run build` compiles `src/gui.tsx` to `dist/gui-experimental.cjs` (loaded by OpenCode Desktop) and `src/cli.ts` to `dist/cli.mjs` (a zero-dependency Node ESM bundle exposed through `bin/cli.mjs` as `claude-multiuser`). Run `npm link` to put `claude-multiuser` on your global `PATH`, or invoke `node ./bin/cli.mjs` directly.
 
-To put `claude-multiuser` on your global `PATH`, run `npm link` in the repository directory (or invoke `node ./bin/cli.mjs` directly).
-
----
-
-## OpenCode Configuration (`opencode.jsonc`)
-
-### Option A: Quick Install from npm (OpenCode CLI)
-
-```bash
-opencode plugin add claude-opencode-multiuser
-opencode service restart
-```
-
-You can also install directly from GitHub (`opencode plugin add github:WALKMANxy/claude_OCP_multiuser`) or run the standalone CLI via `npx -p claude-opencode-multiuser claude-multiuser --help` (or `npm install -g claude-opencode-multiuser`).
-
-### Option B: Local Checkout (`opencode.jsonc`)
-
-Add your local checkout to `~/.config/opencode/opencode.jsonc`:
+Add the checkout to `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
@@ -54,7 +49,7 @@ Add your local checkout to `~/.config/opencode/opencode.jsonc`:
 
 On Windows, use a forward-slash file URL such as `"file:///C:/path/to/claude_OCP_multiuser"`.
 
-Then restart OpenCode's background service and reload (`Ctrl+R`) or reopen OpenCode Desktop:
+Restart OpenCode's background service and reload (`Ctrl+R`) or reopen OpenCode Desktop:
 
 ```bash
 # macOS / Linux
@@ -67,14 +62,23 @@ $oc = (Get-ChildItem "$env:APPDATA\ai.opencode.desktop\cli\*\*.exe" | Select-Obj
 & $oc service restart
 ```
 
-### Profile Resolution & Live Hot-Reload
+## Profiles and Setup
 
-Effective profiles are resolved in 3-tier precedence:
-1. `opencode.jsonc` `options.profiles` (optional static overrides; marked read-only in the GUI)
-2. `~/.config/opencode/claude-multiuser.json` (single source of truth managed by both the GUI and `claude-multiuser` CLI, respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`)
-3. Auto-discovery of `~/.claudeN` directories when `options.profiles` is empty (synthesizing default `claude1` on fresh install; removed auto-discovered profiles are suppressed via `disabledIds` without deleting their folder unless requested)
+Profile commands work from any OpenCode session (including Codex or built-in `claude-agent`) and from the Claude Controls popover.
 
-OpenCode watches the registry directory (`fs.watch`) so profiles added, authenticated, or removed from either the GUI or the `claude-multiuser` CLI hot-reload into the model selector with zero restart.
+To add a profile, run `/claude-add-profile [name]` or click Add profile in the popover or manager. Enter a Display Name (such as `Work` or `Claude 2`), check the auto-slugged Profile ID (validated against duplicates and reserved IDs), and pick or browse for an isolated Config Folder (defaults to `~/.claude-work` or `~/.claude2`). Toggle Sign in with Claude in browser and Select in current composer to hot-reload the new provider and complete OAuth sign-in in the dialog.
+
+To manage existing profiles, run `/claude-profiles` or click Manage in the popover. The list shows each configured or discovered profile, its config folder (with a Reveal shortcut on Desktop), and its auth badge (`Signed in`, `Not signed in`, `Expired`). From there you can switch the composer to a profile (Use), sign in or re-authenticate, or remove it. Deleting the folder on disk is opt-in and unchecked by default.
+
+### How profiles are resolved
+
+Effective profiles are resolved in three layers:
+
+1. `opencode.jsonc` `options.profiles` (optional static overrides, shown read-only in the GUI).
+2. `~/.config/opencode/claude-multiuser.json` (shared by the GUI and `claude-multiuser`, respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`).
+3. Auto-discovery of `~/.claudeN` directories when `options.profiles` is empty. On a fresh install this synthesizes a default `claude1`. Removing an auto-discovered profile suppresses it via `disabledIds` without deleting its folder unless requested.
+
+OpenCode watches the registry directory with `fs.watch`, so adding, authenticating, or removing profiles from the GUI or CLI updates the model selector without a restart.
 
 <details>
 <summary>Optional explicit plugin options in opencode.jsonc</summary>
@@ -99,31 +103,28 @@ OpenCode watches the registry directory (`fs.watch`) so profiles added, authenti
 
 </details>
 
----
+## Controls, Modes, and Permissions
 
-## In-App GUI Setup & Management
-
-All profile management commands work from any OpenCode session (including Codex or built-in `claude-agent`), as well as from the Claude Controls popover:
-
-### 1. Create & Sign In (`/claude-add-profile [name]`)
-- Run `/claude-add-profile` (or click Add profile in the popover/manager).
-- Enter a Display Name (e.g. `Work` or `Claude 2`), review the auto-slugged Profile ID (with live duplicate and reserved-ID validation), and choose or browse for an isolated Config Folder (defaults to `~/.claude-work` / `~/.claude2`).
-- Toggle Sign in with Claude in browser and Select in current composer — the new provider appears immediately via live hot-reload and walks you through OAuth sign-in inside the dialog.
-
-### 2. Manage Profiles (`/claude-profiles`)
-- Run `/claude-profiles` (or click Manage in the popover) to view every configured/discovered profile, its config folder (with a Reveal shortcut on Desktop), and its live auth badge (`Signed in`, `Not signed in`, `Expired`).
-- Click Use to switch the active composer to that profile, Sign in / Re-auth to authenticate, or Remove to open the safe removal dialog (folder deletion on disk is opt-in and unchecked by default).
-
-### 3. Inline Sign-In & Composer Pill
-- Whenever a multiuser Claude profile is selected, the Composer Pill (`order: 1000`) shows the active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`) and switches to a warning tone (`Sign in required`) if credentials are missing or expired.
-- Opening the Claude Controls popover reveals an inline auth card with Sign in, clickable Open link and Copy buttons, a paste-code input when Claude prompts for an authorization code, Cancel, or a copyable terminal command (`claude-multiuser login <id>`) when running in a non-TTY headless environment.
-- Below the auth status bar, the popover provides the 2x2 Approval mode selector, an **OpenCode tools** switch, a "Claude in Chrome: in use in this chat" line once Chrome is connected, a live Quota & resets card (percent used per limit, yellow from 75% and red from 90%, plus a `24h`/`7d` activity footer), and Reset session.
-- The pill's icon is a circle that fills with your most-used limit (yellow from 75%, red from 90%); from 75% the percent also shows in the pill, e.g. `82% · Auto`. It updates from each turn's own rate-limit report, without running `/usage`.
-- New chats start with the defaults from **Manage > Settings** (OpenCode tools on and `Auto` unless you change them; with **Remember my last choice** on, your latest pick in a chat becomes the default). Existing chats keep the settings they started with. `Auto` is Claude Code `bypassPermissions`; the profile's own `settings.json` deny rules still apply. `Plan` is used automatically for OpenCode's plan agent unless you pick a mode explicitly. In `Ask` (Claude Code's `manual` mode) and `Accept edits`, each action Claude Code wants approved shows OpenCode's own permission prompt (Claude Code's `--permission-prompt-tool`, through the plugin's loopback MCP relay), requests use Claude's own permission actions (like the Antigravity plugin's `antigravity.*`): `claude.execute` for shell commands, `claude.edit`, `claude.read`, `claude.fetch`, `claude.search`, else `claude.<tool>`. OpenCode prompts for them by default and remembers "Always" per command or path; add rules for these actions in your OpenCode `permission` config to allow or deny them up front. A rejection with feedback (or a deny rule) goes back to Claude; a plain Reject stops the turn.
+When a multiuser Claude profile is active, the composer pill (`order: 1000`) shows the current approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`) or switches to a warning (`Sign in required`) when credentials are missing or expired. Its icon is a circle that fills with your most-used limit (yellow from 75%, red from 90%); at 75% and above the pill also shows the percentage, e.g. `82% · Auto`. It updates from each turn's rate-limit report without running `/usage`.
 
 > Tip: Set Background activity alignment -> Right in OpenCode Desktop Settings to align the pill on the right edge above the composer.
 
-### Slash Commands
+Opening the Claude Controls popover shows:
+
+- An inline auth card with Sign in, clickable Open link and Copy buttons, a paste-code field when Claude prompts for an authorization code, Cancel, or a copyable `claude-multiuser login <id>` command in non-TTY headless environments.
+- A 2x2 Approval mode selector and an OpenCode tools switch.
+- A "Claude in Chrome: in use in this chat" line once Chrome is connected.
+- A Quota & resets card (percent used per limit, yellow from 75% and red from 90%, with a `24h`/`7d` activity footer) and Reset session.
+
+New chats start with the defaults from Manage > Settings: OpenCode tools on and `Auto` unless you change them. With Remember my last choice enabled, your latest pick in a chat becomes the default for future chats. Existing chats keep the settings they started with.
+
+Approval modes behave as follows:
+
+- `Auto` maps to Claude Code's `bypassPermissions`. The profile's own `settings.json` deny rules still apply.
+- `Plan` is selected automatically for OpenCode's plan agent unless you pick another mode explicitly.
+- `Ask` (Claude Code's `manual` mode) and `Accept edits` route each action Claude Code wants approved to OpenCode's permission prompt using `--permission-prompt-tool` and the plugin's loopback MCP relay. Requests use Claude-specific permission actions (matching the Antigravity plugin's `antigravity.*` pattern): `claude.execute` for shell commands, `claude.edit`, `claude.read`, `claude.fetch`, `claude.search`, and `claude.<tool>` for everything else. OpenCode prompts by default and remembers "Always" per command or path; you can allow or deny them ahead of time in your OpenCode `permission` config. A rejection with feedback (or a deny rule) is sent back to Claude, while a plain Reject stops the turn.
+
+### Slash commands
 
 | Command | Palette Title | Behavior |
 | --- | --- | --- |
@@ -132,50 +133,51 @@ All profile management commands work from any OpenCode session (including Codex 
 | `/claude-usage` | `Claude Multiuser: Show Quota & Resets` | Forces a live `getUsage` refresh for the active profile and displays a summary toast. |
 | `/claude-reset` | `Claude Multiuser: Reset Session` | Resets the underlying Claude CLI `--resume` session for the active OpenCode thread. |
 
-### Claude in Chrome and CLI Slash Commands
+## OpenCode Tools for Claude
 
-Every turn runs a fresh `claude -p` process, so interactive CLI toggles don't persist. The plugin keeps them per OpenCode session instead:
+With OpenCode tools enabled (the default for new chats, configurable in the popover and in Manage > Settings), Claude gets OpenCode's tools alongside its own as `mcp__oc__<tool>`:
 
-- **Claude in Chrome, on request**: like Claude Code itself, browser tools aren't loaded by default (they add context to every turn). Instead Claude has one small `use_browser` tool: when you ask for your real browser (for example "run the e2e tests in my real browser, not headless") or a task needs one, Claude calls it (at most once per turn) and OpenCode asks you (`claude.browser`, a one-time approval: nothing is saved for other chats). Once you allow it, the chat uses `--chrome` from your next message on and keeps it (Claude Code loads browser tools when a turn starts, so Claude asks you to send any message to begin); Claude then checks which browsers are connected and tells you if none is (open Chrome with the Claude extension signed in to that profile's account). An unanswered request counts as "not now" after 5 minutes. A rule of yours that allows `claude.*` (or `claude.browser`) also allows it without a prompt; the tool is only offered once the plugin's "ask for claude.* actions" default is in place. If the profile's own Claude Code setting enables Chrome by default, that is respected. You can also send `/chrome on`, `/chrome off` or `/chrome` (toggle) as a chat message; it is answered locally and kept per chat (in `<configDir>/opencode-session-settings.json`). Connecting Chrome mid-chat costs one partial prompt-cache rebuild (about 2,400 tokens, once).
-- **Other slash commands**: a message that starts with `/name` (for example `/review src` or a custom skill like `/my-plugin:skill`) is sent to `claude -p` as-is, without the orchestrator prefix or handoff history, so Claude Code's own commands and skills run. Interactive-only CLI commands don't work in `-p` mode. Commands that OpenCode itself handles (like `/claude-reset`) never reach Claude.
+- `subagent` runs a real OpenCode subagent that appears in OpenCode's subagent list, can target any model (`model: "<provider>/<modelID>"`), and returns its result to the same Claude turn.
+- `question` prompts you through OpenCode's question UI. Claude Code's `AskUserQuestion` cannot reach you under `claude -p`, so it is disabled while `question` is relayed.
+- `execute` (OpenCode Code Mode) and any other OpenCode tool that Claude Code does not already provide. OpenCode's file, shell, search, and web tools are not relayed.
 
-### OpenCode Tools for Claude
+The relay runs as a loopback-only MCP server inside the plugin, using a per-profile, per-thread token passed to Claude Code via `--mcp-config` from `<configDir>/opencode-mcp/`. When Claude calls a relayed tool, the plugin ends the current OpenCode step with a normal tool call, OpenCode runs it under its own permissions, and the result is returned to the waiting `claude -p` process so the same turn continues. A message sent while a tool is running is delivered to Claude as a real follow-up message on the same session once the current turn ends, in the same reply (rather than inside the tool result, which Claude treats as untrusted). At OpenCode's step limit, relayed tools refuse new calls so Claude wraps up. Relayed calls can run up to six hours (the server's own `timeout`, which also lifts Claude Code's 60-second request and 5-minute idle limits for it).
 
-On by default for new chats (popover: **OpenCode tools** switch; default in Manage > Settings). Claude gets OpenCode's own tools next to Claude Code's, as `mcp__oc__<tool>`:
+The relayed tool set stays fixed per session to preserve prompt caching. Toggling Code Mode mid-thread changes Claude's tools and triggers one partial cache rebuild, and switching between Auto/Plan and Ask/Accept edits adds or removes the approval tool in the same way (measured at about 200 cache-write tokens for turning Code Mode off, and about 2,000 for Auto to Ask, while earlier conversation still reads from cache). Pick your modes early in a thread to avoid both.
 
-- **`subagent`**: runs a real OpenCode subagent: it appears in OpenCode's subagent list, can use any model (`model: "<provider>/<modelID>"`), and its result returns to the same Claude turn.
-- **`question`**: asks you through OpenCode's question prompt (Claude Code's own `AskUserQuestion` can't reach you under `claude -p`, so it is turned off while `question` is relayed).
-- **`execute`** (OpenCode Code Mode) and any other OpenCode tool that Claude Code doesn't already have. OpenCode's file, shell, search and web tools are not relayed, since Claude Code has its own.
+## Claude in Chrome and CLI Slash Commands
 
-How it works: a loopback-only MCP server in the plugin (a token per profile and thread, given to Claude Code with `--mcp-config` from a file in the profile's own folder, `<configDir>/opencode-mcp/`). When Claude calls one of these tools, the plugin ends the current OpenCode step with a regular tool call; OpenCode runs it (its own permissions apply) and calls the model again with the result, which goes back to the waiting `claude -p` process, and the same turn continues. A message you send while the tool runs reaches Claude as a real follow-up message on the same session once its current turn ends, in the same reply (Claude treats instructions inside tool results as untrusted, so it isn't passed that way). At OpenCode's step limit the tools refuse new calls so Claude wraps up. Relayed calls may run up to six hours (the server's own `timeout`, which also lifts Claude Code's 60-second request and 5-minute idle limits for it). The relayed tool set is kept stable per session for prompt caching; switching Code Mode mid-thread changes Claude's tools, which costs one partial cache rebuild. Switching the approval mode between Auto/Plan and Ask/Accept edits adds or removes the approval tool the same way (measured: about 200 cache-write tokens for Code Mode off, about 2,000 for Auto to Ask; the earlier conversation is still read from cache). Pick the modes you want early in a thread to avoid both.
+Because each turn runs a fresh `claude -p` process, interactive CLI toggles do not carry over on their own; the plugin tracks them per OpenCode session.
 
-### Tool Calls, Subagents and Model Switching
+Browser tools are not loaded by default since they add context to every turn. Instead, Claude gets a small `use_browser` tool. When you ask for your real browser (for example, "run the e2e tests in my real browser, not headless") or a task requires one, Claude calls it at most once per turn and OpenCode prompts you under `claude.browser` (a one-time approval not saved for other chats). Once approved, the chat passes `--chrome` starting on your next message and keeps it on; because Claude Code loads browser tools at turn start, Claude asks you to send any message to begin, then checks for connected browsers and tells you if none are open (open Chrome with the Claude extension signed in to that profile's account). An unanswered request counts as "not now" after 5 minutes. A rule allowing `claude.*` or `claude.browser` approves it without prompting, and the tool is only offered once the plugin's default ask rule for `claude.*` actions is active. If the profile's own Claude Code setting enables Chrome by default, that setting is respected. You can also send `/chrome on`, `/chrome off`, or `/chrome` (toggle) in chat; it is handled locally and saved per chat in `<configDir>/opencode-session-settings.json`. Connecting Chrome mid-chat costs one partial prompt-cache rebuild (about 2,400 tokens, once).
 
-- **Tool cards**: Claude Code's own tool calls (`Bash`, `Read`, `Edit`, `Agent`, MCP tools, ...) appear in OpenCode as completed tool cards with their input and result. They are marked provider-executed, so OpenCode never runs them itself.
-- **Subagent progress**: when a Claude Code subagent or background task starts and finishes, one short line each appears in the reasoning area (`▸ Subagent general-purpose started in background: …`, `✓ Subagent general-purpose completed in 4m 12s · 37 tools: …`). What it is doing meanwhile shows live, without being saved in the chat: the pill counts running agents (`3 agents · Auto`) and the popover's **Running now** list shows each one's elapsed time, tool count and latest action. Claude Code's own subagents run inside the CLI, so they don't appear in OpenCode's subagent list; with OpenCode tools on, `mcp__oc__subagent` runs real OpenCode subagents instead.
-- **Switching models mid-thread**: when another model continues a thread that a Claude profile worked in, Claude's tool calls and results are rewritten as plain text for that model. Switching back to a Claude profile starts a new Claude session with a plain-text handoff of the history.
+Any other chat message starting with `/name` (such as `/review src` or `/my-plugin:skill`) is sent directly to `claude -p` without the orchestrator prefix or handoff history, so Claude Code's own commands and skills work. Interactive-only CLI commands do not work in `-p` mode, and commands owned by OpenCode (like `/claude-reset`) never reach Claude.
 
-### Troubleshooting
+## Tool Cards, Subagents, and Model Switching
 
-- **Plugin reloads**: OpenCode reloads a `file://` plugin when its files change. A turn running at that moment stops with a short note ("Interrupted: the Claude multiuser plugin was reloaded…"); the Claude session is kept, so just send a message to continue.
-- **Stream debug log**: set `CLAUDE_MULTIUSER_DEBUG_STREAM=1` for the OpenCode service to write each turn's spawn arguments, raw `stream-json` lines and exit code to `<temp>/claude-multiuser-debug/<session>.jsonl` (thinking signatures dropped, long strings capped, no environment variables, tokens, keys, emails and your home path masked; the prompt itself is sent over stdin and is not in the spawn arguments).
+Claude Code's own tool calls (`Bash`, `Read`, `Edit`, `Agent`, MCP tools, ...) appear in OpenCode as completed tool cards with their input and result, marked provider-executed so OpenCode never runs them itself.
 
-### Turns, Context and Quota
+When a Claude Code subagent or background task starts and finishes, one short line each is written to the reasoning area (`▸ Subagent general-purpose started in background: …`, `✓ Subagent general-purpose completed in 4m 12s · 37 tools: …`). Live progress is shown without being saved in the chat: the pill counts running agents (`3 agents · Auto`) and the popover's Running now list shows each agent's elapsed time, tool count, and latest action. Claude Code's own subagents run inside the CLI and do not appear in OpenCode's subagent list; with OpenCode tools on, `mcp__oc__subagent` runs real OpenCode subagents instead.
 
-- **Session resumption**: each OpenCode thread maps to one Claude Code session per profile (`<configDir>/opencode-sessions.json`), resumed with `--resume` on every turn so the prompt cache keeps hitting. The map survives plugin reloads and service restarts; `/claude-reset` or a cross-model handoff starts a new session.
-- **Real context size**: each turn reports the last API call's input as the context size. Claude Code's own `result` usage sums every call of the turn, which made tool-heavy turns look many times larger and could trigger needless OpenCode compactions.
-- **Compaction**: Claude Code keeps the full context in its own resumable session and compacts it itself (`autoCompactWindow`). OpenCode compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch the thread to another model); they never spend quota or touch the Claude session.
-- **Titles and one-off generations** run in a separate, non-persisted `claude -p` (titles on Haiku) with a five-minute prompt-cache TTL, so they never interrupt or enter the resumable session and never pay the one-hour cache-write rate.
-- **Attachments**: files and images attached to a message are saved in the profile's own folder (`opencode-attachments/`, readable only by you, deleted with the thread) and passed to Claude by path (with `--add-dir`), so it can open them with its Read tool.
-- **Subagents**: new sessions are told to work directly and use subagents only for large, parallelizable work, since each subagent starts with a fresh context and costs extra usage.
+If another model continues a thread after a Claude profile, Claude's tool calls and results are rewritten as plain text for that model. Switching back to a Claude profile starts a new Claude session with a plain-text handoff of the history.
 
----
+## Turns, Context, and Quota
 
-## Cross-Platform CLI Helper (`claude-multiuser`)
+Each OpenCode thread maps to one Claude Code session per profile in `<configDir>/opencode-sessions.json` and resumes it with `--resume` on every turn so prompt caching keeps hitting. The mapping survives plugin reloads and service restarts; `/claude-reset` or a cross-model handoff starts a new session.
 
-The `claude-multiuser` CLI works on Windows, macOS, and Linux (including headless VPS over SSH) and shares the exact same `claude-multiuser.json` registry as OpenCode Desktop.
+Each turn reports the last API call's input as the context size. Claude Code's own `result` usage sums every call in a turn, which inflated tool-heavy turns and could trigger unnecessary OpenCode compactions.
 
-### Quick Examples
+Claude Code keeps the full context in its resumable session and compacts it itself (`autoCompactWindow`). OpenCode compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch to another model) and never spend quota or touch the Claude session.
+
+Titles and one-off generations run in a separate, non-persisted `claude -p` process (titles on Haiku) with a 5-minute prompt-cache TTL, so they never enter or interrupt the resumable session and never pay the 1-hour cache-write rate.
+
+Files and images attached to a message are saved in `<configDir>/opencode-attachments/` (readable only by you, deleted with the thread) and passed to Claude by path via `--add-dir` so it can read them with its Read tool.
+
+New sessions are instructed to work directly and use subagents only for large, parallelizable work, since each subagent starts with a fresh context and uses extra quota.
+
+## CLI Helper (`claude-multiuser`)
+
+`claude-multiuser` runs on Windows, macOS, and Linux (including headless VPS over SSH) and shares the same `claude-multiuser.json` registry as OpenCode Desktop.
 
 Windows (PowerShell):
 ```powershell
@@ -198,9 +200,9 @@ claude-multiuser add claude-work --name "Work" --no-login
 claude-multiuser login claude-work --no-browser
 ```
 
-Open the printed `https://claude.ai/...` URL in your local laptop/phone browser, complete sign-in, and paste the verification code back into the SSH terminal. `claude-multiuser` automatically verifies credentials via `claude auth status --json`.
+Open the printed `https://claude.ai/...` URL in a browser on your laptop or phone, sign in, and paste the verification code back into the SSH terminal. `claude-multiuser` verifies credentials with `claude auth status --json`.
 
-### Subcommands & Flags
+### Subcommands and flags
 
 | Command | Description | Key Flags |
 | --- | --- | --- |
@@ -213,17 +215,21 @@ Open the printed `https://claude.ai/...` URL in your local laptop/phone browser,
 
 Global flags: `--home <dir>`, `--registry <path>`, `--claude-bin <path>`, `--json`, `-h` / `--help`, `-v` / `--version`.
 
-### Terminal Shims (`claude-<slug>`)
+### Terminal shims (`claude-<slug>`)
 
-Running `claude-multiuser shim <slug>` (or passing `--shim` to `add`) creates an isolated wrapper outside OpenCode:
+Running `claude-multiuser shim <slug>` (or `add --shim`) creates a wrapper for using a profile outside OpenCode:
+
 - Windows: `%USERPROFILE%\.local\bin\claude-<slug>.cmd`
 - macOS / Linux: `~/.local/bin/claude-<slug>` (`chmod 0o755`, `#!/bin/sh`)
 
-Each shim strips API keys, auth tokens and anything that would send the profile's login elsewhere (`ANTHROPIC_BASE_URL`, custom headers, Bedrock/Vertex/Foundry switches), exports `CLAUDE_CONFIG_DIR` for that profile, and forwards all CLI arguments to `claude`. Shims include a `Managed by claude-opencode-multiuser` marker so existing user scripts are never overwritten or deleted without `--force`.
+Each shim strips API keys, auth tokens, and routing overrides (`ANTHROPIC_BASE_URL`, custom headers, Bedrock/Vertex/Foundry switches), sets `CLAUDE_CONFIG_DIR` for that profile, and forwards all arguments to `claude`. Shims include a `Managed by claude-opencode-multiuser` marker so existing user scripts are not overwritten or deleted without `--force`.
 
----
+## Troubleshooting
 
-## Development, Build & Test
+- If OpenCode reloads a `file://` plugin while a turn is running, the turn stops with a short note ("Interrupted: the Claude multiuser plugin was reloaded…"). The Claude session is preserved; send a message to continue.
+- Set `CLAUDE_MULTIUSER_DEBUG_STREAM=1` on the OpenCode service to log each turn's spawn arguments, raw `stream-json` lines, and exit code to `<temp>/claude-multiuser-debug/<session>.jsonl`. Thinking signatures are dropped, long strings are capped, environment variables are omitted, and tokens, keys, emails, and your home path are masked. Prompts are sent over stdin and never appear in spawn arguments.
+
+## Development
 
 ```bash
 npm run typecheck   # tsc --noEmit

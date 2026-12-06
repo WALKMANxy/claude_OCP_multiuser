@@ -1,7 +1,7 @@
 {
   "name": "claude-opencode-multiuser",
   "version": "0.4.3",
-  "description": "Use multiple isolated Claude Code CLI subscriptions natively in OpenCode 2, with per-profile isolation, live Quota & Resets cards, and prompt-cache session resumption.",
+  "description": "Run multiple isolated Claude Code CLI accounts in OpenCode 2, with session resumption, OpenCode approvals, and quota tracking.",
   "author": "WALKMANxy",
   "license": "MIT",
   "repository": {
