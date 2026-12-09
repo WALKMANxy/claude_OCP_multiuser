@@ -137,6 +137,29 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput | undefi
   }
 }
 
+function storedResultText(parts: readonly any[]): string {
+  return parts.map((part) => {
+    if (part?.type === "text" && typeof part.text === "string") return part.text
+    if (part?.type === "file" && typeof part.uri === "string") return `[Attachment URL: ${part.uri}]`
+    return "[Attachment]"
+  }).join("\n")
+}
+
+function transcriptResult(part: any): { text: string; isError: boolean } | undefined {
+  if (part.output && typeof part.output.type === "string") return formatToolResultOutput(part.output)
+  const result = part.result
+  switch (result?.type) {
+    case "text":
+      return { text: typeof result.value === "string" ? result.value : JSON.stringify(result.value) ?? "", isError: false }
+    case "json":
+      return { text: JSON.stringify(result.value ?? null), isError: false }
+    case "error":
+      return { text: typeof result.value === "string" ? result.value : JSON.stringify(result.value) ?? "The OpenCode tool failed.", isError: true }
+    case "content":
+      if (Array.isArray(result.value)) return { text: storedResultText(result.value), isError: false }
+  }
+}
+
 function userText(msg: any): string {
   const content = msg?.content
   if (typeof content === "string") return content.trim()
@@ -223,13 +246,11 @@ export function extractToolResultsFromPrompt(
     for (const part of msg.content) {
       const id = part?.toolCallId ?? part?.id
       if (!expectedCallIds.has(id) || results.has(id)) continue
-      if (part.type === "tool-result" && (part.output ?? part.result)) {
-        results.set(id, formatToolResultOutput(part.output ?? part.result))
+      if (part.type === "tool-result") {
+        const result = transcriptResult(part)
+        if (result) results.set(id, result)
       } else if (part.type === "tool" && part.state?.status === "completed" && Array.isArray(part.state.content)) {
-        const text = part.state.content.map((block: any) =>
-          block.type === "text" ? block.text : block.type === "file" ? `[Attachment URL: ${block.uri}]` : "[Attachment]",
-        ).join("\n")
-        results.set(id, { text, isError: false })
+        results.set(id, { text: storedResultText(part.state.content), isError: false })
       } else if (part.type === "tool" && part.state?.status === "error") {
         results.set(id, { text: part.state.error?.message || "The OpenCode tool failed.", isError: true })
       }

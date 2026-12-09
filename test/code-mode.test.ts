@@ -273,6 +273,19 @@ describe("Code Mode relay snapshot", () => {
     expect(results.get("a")).toEqual({ text: "done", isError: false })
     expect(results.has("b")).toBe(false)
   })
+
+  test("recovered transcript tool errors stay errors and retain the original text", () => {
+    const results = extractToolResultsFromPrompt([{
+      role: "assistant", content: [
+        { type: "tool-result", id: "failed", result: { type: "error", value: "Tool failed" } },
+        { type: "tool-result", id: "incomplete", result: { type: "pending" } },
+        { type: "tool-result", id: "files", result: { type: "content", value: [{ type: "file", uri: "file:///result" }] } },
+      ],
+    }], new Set(["failed", "incomplete", "files"]))
+    expect(results.get("failed")).toEqual({ text: "Tool failed", isError: true })
+    expect(results.has("incomplete")).toBe(false)
+    expect(results.get("files")).toEqual({ text: "[Attachment URL: file:///result]", isError: false })
+  })
 })
 
 describe("translator", () => {
