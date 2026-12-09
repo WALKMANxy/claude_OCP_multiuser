@@ -213,17 +213,26 @@ export function buildFollowUpPrompt(prompt: LanguageModelV3Prompt, steers: reado
 }
 /** Results OpenCode returned for the relayed calls of the previous step, by tool call ID. */
 export function extractToolResultsFromPrompt(
-  prompt: LanguageModelV3Prompt,
+  prompt: readonly unknown[],
   expectedCallIds: ReadonlySet<string>,
 ): Map<string, { text: string; isError: boolean }> {
   const results = new Map<string, { text: string; isError: boolean }>()
   for (let i = prompt.length - 1; i >= 0; i--) {
-    const msg = prompt[i]
-    if (msg.role !== "tool" && msg.role !== "assistant") continue
-    for (const part of msg.content as any[]) {
-      if (part?.type !== "tool-result") continue
-      if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
-      results.set(part.toolCallId, formatToolResultOutput(part.output))
+    const msg = prompt[i] as any
+    if (!Array.isArray(msg?.content)) continue
+    for (const part of msg.content) {
+      const id = part?.toolCallId ?? part?.id
+      if (!expectedCallIds.has(id) || results.has(id)) continue
+      if (part.type === "tool-result" && (part.output ?? part.result)) {
+        results.set(id, formatToolResultOutput(part.output ?? part.result))
+      } else if (part.type === "tool" && part.state?.status === "completed" && Array.isArray(part.state.content)) {
+        const text = part.state.content.map((block: any) =>
+          block.type === "text" ? block.text : block.type === "file" ? `[Attachment URL: ${block.uri}]` : "[Attachment]",
+        ).join("\n")
+        results.set(id, { text, isError: false })
+      } else if (part.type === "tool" && part.state?.status === "error") {
+        results.set(id, { text: part.state.error?.message || "The OpenCode tool failed.", isError: true })
+      }
     }
     if (results.size >= expectedCallIds.size) break
   }

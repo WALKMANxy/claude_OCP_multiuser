@@ -329,6 +329,7 @@ export default Plugin.define({
       spawnFn: spawnFnOpt,
       execFileFn: execFileFnOpt,
       resolveBinaryFn: resolveBinaryFnOpt,
+      readSessionContext: ctx.session.context ? (sessionID) => ctx.session.context({ sessionID } as any) : undefined,
       // Ask / Accept edits: Claude Code's approval requests show OpenCode's permission prompt.
       assertPermission: ctx.permission?.assert
         ? (input) => ctx.permission.assert(input as any)
@@ -563,6 +564,7 @@ export default Plugin.define({
     // turn treats it as foreign and hands off.
     hookRegs.push(
       await ctx.session.hook("compaction", (input) => {
+        bridge.captureToolResults(input.sessionID, input.messages)
         const profileId = input.model.providerID
         if (!bridge.hasProfile(profileId) || input.result) return
         const messages = input.messages as any[]

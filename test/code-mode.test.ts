@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { ClaudeBridgeManager, buildClaudePrompt } from "../src/claude-bridge.js"
+import { ClaudeBridgeManager, buildClaudePrompt, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
 import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults } from "../src/code-mode.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
@@ -61,10 +61,11 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-function makeBridge() {
+function makeBridge(options?: Partial<ClaudeBridgeManagerOptions>) {
   const procs: any[] = []
   const spawns: string[][] = []
   const bridge = new ClaudeBridgeManager({
+    ...options,
     homeDir: root,
     cwd: root,
     platform: "linux",
@@ -178,6 +179,51 @@ describe("profile removal", () => {
 })
 
 describe("Code Mode turns", () => {
+  for (const source of ["compaction", "context", "timeout"] as const) {
+    test(`a checkpoint continuation handles missing tool results via ${source}`, async () => {
+      let contextReads = 0
+      let history: any[] = []
+      const { bridge, procs } = makeBridge({
+        historyReadMs: 20,
+        readSessionContext: async () => {
+          contextReads++
+          if (source === "timeout") return new Promise(() => {})
+          return history
+        },
+      })
+      try {
+        const headers = { "x-opencode-session-id": "compacted-relay" }
+        bridge.updateToolSnapshot("claude1", "compacted-relay", TOOLS)
+        const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+        const first = await lm.doStream({ headers, prompt: [user("go")] } as any)
+        const pending = (bridge as any).handleRelayCall("claude1|compacted-relay", "subagent", {}, new AbortController().signal)
+        const call = (await readAll(first.stream)).find((p) => p.type === "tool-call")
+        if (source === "compaction") {
+          bridge.captureToolResults("compacted-relay", [{
+            role: "assistant", content: [{ type: "tool-result", id: call.toolCallId, name: "subagent", result: { type: "text", value: "captured" } }],
+          }])
+        } else if (source === "context") {
+          history = [{ content: [{ type: "tool", id: call.toolCallId, state: { status: "completed", content: [{ type: "text", text: "stored" }] } }] }]
+        }
+        const next = await lm.doStream({
+          headers,
+          prompt: [user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>")],
+        } as any)
+        expect(procs).toHaveLength(1)
+        if (source === "timeout") {
+          expect(await pending).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("may already have run") }] })
+        } else {
+          expect(await pending).toEqual({ isError: false, content: [{ type: "text", text: source === "compaction" ? "captured" : "stored" }] })
+        }
+        expect(contextReads).toBe(source === "compaction" ? 0 : 1)
+        exit(procs[0])
+        await readAll(next.stream)
+      } finally {
+        bridge.disposeAll()
+      }
+    })
+  }
+
   test("a relayed call ends the step as an OpenCode tool call; the next step returns the result to the same turn", async () => {
     const { bridge, procs, spawns } = makeBridge()
     bridge.updateToolSnapshot("claude1", "s1", TOOLS)

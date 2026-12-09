@@ -158,6 +158,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
   /** Running subagents of a chat changed (throttled; an empty list when they're all done). */
   readonly onActivity?: (profileId: string, sessionID: string, items: readonly SubagentActivity[]) => void
+  readonly readSessionContext?: (sessionID: string) => Promise<readonly unknown[]>
+  readonly historyReadMs?: number
 }
 
 export type ProfileAuthLookup =
@@ -196,6 +198,8 @@ interface RelayTurnHandle {
   readonly agent: string
   /** Relayed calls sent to OpenCode in the step that just ended, awaiting their results. */
   readonly dispatched: ReadonlySet<string>
+  readonly capturedResults: Map<string, { text: string; isError: boolean }>
+  isContinuation(prompt: LanguageModelV3Prompt): boolean
   /** A relayed tool call from Claude Code (through the MCP relay). */
   call(toolName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult>
   /** True between steps: the turn is waiting for OpenCode to run its relayed calls. */
@@ -228,6 +232,22 @@ interface RelayTurnHandle {
 
 /** A relayed call waits for Claude's own parallel tools to finish, at most this long. */
 const RELAY_NATIVE_WAIT_MS = 120_000
+const HISTORY_READ_MS = 2_000
+
+function readWithin<T>(read: () => Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined)
+  return new Promise((resolve) => {
+    const finish = (value?: T) => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", onAbort)
+      resolve(value)
+    }
+    const onAbort = () => finish()
+    const timer = setTimeout(onAbort, ms)
+    signal.addEventListener("abort", onAbort, { once: true })
+    void Promise.resolve().then(read).then(finish, onAbort)
+  })
+}
 
 function normalizeCompactWindow(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -1323,6 +1343,8 @@ export class ClaudeBridgeManager {
   private readonly resultGraceMs: number
   private readonly backgroundSilenceMs: number
   private readonly idleCloseMs: number
+  private readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
+  private readonly historyReadMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1389,6 +1411,8 @@ export class ClaudeBridgeManager {
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.backgroundSilenceMs = options?.backgroundSilenceMs ?? BACKGROUND_SILENCE_MS
     this.idleCloseMs = options?.idleCloseMs ?? IDLE_CLOSE_MS
+    this.readSessionContext = options?.readSessionContext
+    this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
     this.onRateLimit = options?.onRateLimit
     this.onActivity = options?.onActivity
     this.assertPermission = options?.assertPermission
@@ -2183,6 +2207,16 @@ export class ClaudeBridgeManager {
     this.relayTurns.delete(key)
   }
 
+  captureToolResults(sessionID: string, messages: readonly unknown[]): void {
+    for (const profile of this.profileList) {
+      const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
+      if (!turn?.dispatched.size) continue
+      for (const [id, result] of extractToolResultsFromPrompt(messages, turn.dispatched)) {
+        turn.capturedResults.set(id, result)
+      }
+    }
+  }
+
   /**
    * OpenCode finished the session's run: a turn still waiting between steps will never get
    * its next step (e.g. OpenCode refused the relayed call), so stop it.
@@ -2458,9 +2492,9 @@ export class ClaudeBridgeManager {
           // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
           // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
           const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
-          if (relayTurn && relayTurn.dispatched.size > 0) {
+          if (relayTurn?.detached && relayTurn.dispatched.size > 0) {
             const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
-            if (results.size > 0) {
+            if (results.size > 0 || relayTurn.isContinuation(promptMessages)) {
               const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched)
               return {
                 stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
@@ -2702,6 +2736,8 @@ export class ClaudeBridgeManager {
             }
             const relayPending = new Map<string, PendingRelayCall>()
             const dispatched = new Set<string>()
+            const capturedResults = new Map<string, { text: string; isError: boolean }>()
+            const stopped = new AbortController()
             let flushTimer: ReturnType<typeof setTimeout> | undefined
             /** Output tokens already reported in earlier steps' finish parts. */
             let reportedOutput = 0
@@ -2829,6 +2865,7 @@ export class ClaudeBridgeManager {
             }
 
             const cleanupProc = () => {
+              stopped.abort()
               if (resultGraceTimer) {
                 clearTimeout(resultGraceTimer)
                 resultGraceTimer = undefined
@@ -2990,6 +3027,18 @@ export class ClaudeBridgeManager {
               profileId: activeProfile.id,
               agent,
               dispatched,
+              capturedResults,
+              isContinuation(prompt) {
+                return prompt.some((message) =>
+                  Array.isArray(message.content) && message.content.some((part: any) =>
+                    part.type === "tool-call" && dispatched.has(part.toolCallId),
+                  ),
+                ) || prompt.some((message) => isCheckpointMessage(message) &&
+                  !latestOptions.prompt.some((previous) =>
+                    isCheckpointMessage(previous) && plainMessageText(previous) === plainMessageText(message),
+                  ),
+                )
+              },
               get detached() {
                 return !ctrl && dispatched.size > 0
               },
@@ -3053,6 +3102,30 @@ export class ClaudeBridgeManager {
                 })
               },
               continueWith(results, abortSignal, steers, stepOptions, allowed) {
+                const delivered = new Set(dispatched)
+                const recovered = new Map(capturedResults)
+                for (const [id, result] of results) recovered.set(id, result)
+                capturedResults.clear()
+                const missing = new Set([...delivered].filter((id) => !recovered.has(id)))
+                const readContext = bridge.readSessionContext
+                const settleRelays = () => {
+                  if (closed) return
+                  for (const id of delivered) {
+                    const pending = relayPending.get(id)
+                    if (!pending) continue
+                    relayPending.delete(id)
+                    if (pending.resolved) continue
+                    pending.resolved = true
+                    pending.cleanup?.()
+                    if (!pending.waiting) continue
+                    const result = recovered.get(id)
+                    pending.resolve(result
+                      ? { content: [{ type: "text", text: result.text }], isError: result.isError }
+                      : relayError(`OpenCode could not recover the result for ${pending.toolName}. The tool may already have run: check its effects before running it again.`))
+                  }
+                  if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
+                  if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
+                }
                 return new ReadableStream<LanguageModelV3StreamPart>({
                   start(next) {
                     ctrl = next
@@ -3076,22 +3149,9 @@ export class ClaudeBridgeManager {
                       if (part.type === "finish" || part.type === "error") sawEnd = true
                       next.enqueue(part)
                     }
-                    for (const id of [...dispatched]) {
-                      dispatched.delete(id)
-                      const pending = relayPending.get(id)
-                      if (!pending) continue
-                      relayPending.delete(id)
-                      if (pending.resolved) continue
-                      pending.resolved = true
-                      pending.cleanup?.()
-                      // Claude cancelled this call and never retried it: nobody waits for the result.
-                      if (!pending.waiting) continue
-                      const result = results.get(id) ?? { text: `OpenCode returned no result for ${pending.toolName}.`, isError: true }
-                      pending.resolve({ content: [{ type: "text", text: result.text }], isError: result.isError })
-                    }
-                    if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
+                    dispatched.clear()
                     if (followUpNow) {
-                      const late = { role: "user", content: [{ type: "text", text: formatLateRelayResults(stepOptions.prompt, results) }] }
+                      const late = { role: "user", content: [{ type: "text", text: formatLateRelayResults(stepOptions.prompt, recovered) }] }
                       const prompt = buildFollowUpPrompt(stepOptions.prompt, [late, ...steerMessages])
                       steerMessages.length = 0
                       unregisterRelay()
@@ -3121,7 +3181,14 @@ export class ClaudeBridgeManager {
                       return
                     }
                     abortSignal?.addEventListener("abort", onAbort, { once: true })
-                    if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
+                    if (missing.size && readContext) {
+                      void readWithin(() => readContext(sessionID), bridge.historyReadMs, stopped.signal).then((history) => {
+                        for (const [id, result] of extractToolResultsFromPrompt(history ?? [], missing)) recovered.set(id, result)
+                        settleRelays()
+                      })
+                    } else {
+                      settleRelays()
+                    }
                   },
                   cancel() {
                     activeCancel?.()
