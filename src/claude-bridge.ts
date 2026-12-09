@@ -3263,11 +3263,10 @@ export class ClaudeBridgeManager {
             }
 
             const handOver = () => {
+              // Claude already has the message: waiting for a safe boundary only delays where it
+              // shows, so there's no deadline here. A native tool that never settles keeps the
+              // step streaming as usual; the turn's end delivers the message instead.
               if (closed || !ctrl || recovering || pendingResult || !steerDeadline) return
-              if (Date.now() >= steerDeadline) {
-                steerDeadline = 0
-                return
-              }
               if (relayPending.size || translator.hasOpenToolCalls) return
               translator.closeOpenBlocks()
               safeEnqueue({

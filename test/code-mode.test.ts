@@ -323,7 +323,7 @@ describe("Send now", () => {
     }
   })
 
-  test("a native tool outlasting the steer deadline keeps its result and the delivered steer is not replayed", async () => {
+  test("a native tool outlasting the old steer wait still hands over right after its result, so the message shows in place", async () => {
     const { bridge, procs } = makeBridge({ steerWaitMs: 1 })
     try {
       const headers = { "x-opencode-session-id": "steer-native-timeout" }
@@ -333,15 +333,18 @@ describe("Send now", () => {
       const writes = captureNextInputs(proc)
       line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_native", name: "Bash", input: {} }] } })
       expect(bridge.steerSession("steer-native-timeout", "msg", "in flight")).toBe(true)
-      await tick()
+      // Longer than the 45 s command in the live test outlasting the old 30 s wait.
+      await tick(30)
       line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_native", content: "real native result" }] } })
-      line(proc, { type: "result", result: "done" })
-      exit(proc)
       const parts = await readAll(first.stream)
       expect(parts.filter((p) => p.type === "tool-result")).toMatchObject([{ result: "real native result" }])
-      expect(parts.at(-1)?.finishReason.raw).toBe("success")
-      const next = await lm.doStream({ headers, prompt: [taggedUser("msg", "in flight")] } as any)
-      expect((await readAll(next.stream)).at(-1)?.finishReason.raw).toBe("already_steered")
+      expect(parts.at(-1)?.finishReason.raw).toBe("steer")
+      // Claude answers the steered message after the hand-over: that goes to the next step.
+      text(proc, "done, in flight too")
+      line(proc, { type: "result", result: "done, in flight too" })
+      exit(proc)
+      const next = await lm.doStream({ headers, prompt: [taggedUser("original", "go"), taggedUser("msg", "in flight")] } as any)
+      expect((await readAll(next.stream)).find((p) => p.type === "text-delta")?.delta).toBe("done, in flight too")
       expect(writes).toEqual(["in flight"])
       expect(procs).toHaveLength(1)
     } finally {
