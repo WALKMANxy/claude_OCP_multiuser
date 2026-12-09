@@ -198,23 +198,74 @@ describe("Send now", () => {
     }
   })
 
-  test("an expired relay deadline leaves the real native tool result in the current step", async () => {
+  test("a relayed call made during a long native tool reaches OpenCode at once, and its result reaches Claude", async () => {
+    const { bridge, procs } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "native-parallel" }
+      bridge.updateToolSnapshot("claude1", "native-parallel", TOOLS)
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const original = user("go")
+      const first = await lm.doStream({ headers, prompt: [original] } as any)
+      const proc = procs[0]
+      const reader = first.stream.getReader()
+      const parts: any[] = []
+      const pump = (async () => {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          parts.push(value)
+        }
+      })()
+      line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_long", name: "Bash", input: {} }] } })
+      const pending = (bridge as any).handleRelayCall("claude1|native-parallel", "subagent", { prompt: "x" }, new AbortController().signal)
+      await tick(150)
+      // The relayed call is in the stream while Claude's own command is still running.
+      const call = parts.find((p) => p.type === "tool-call" && p.toolName === "subagent")
+      expect(call).toBeDefined()
+      expect(parts.some((p) => p.type === "finish")).toBe(false)
+      line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_long", content: "native done" }] } })
+      await pump
+      expect(parts.filter((p) => p.type === "tool-result").map((p) => p.result)).toEqual(["native done"])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+      const next = await lm.doStream({ headers, prompt: [
+        original,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "subagent", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, output: { type: "text", value: "subagent answer" } }] },
+      ] } as any)
+      expect(await pending).toMatchObject({ isError: false, content: [{ text: "subagent answer" }] })
+      exit(proc)
+      await readAll(next.stream)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a native tool outlasting the relay wait gets a settled card in the same step; the relayed result still reaches Claude", async () => {
     const { bridge, procs } = makeBridge({ relayNativeWaitMs: 1 })
     try {
       const headers = { "x-opencode-session-id": "native-deadline" }
       bridge.updateToolSnapshot("claude1", "native-deadline", TOOLS)
       const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
-      const first = await lm.doStream({ headers, prompt: [user("go")] } as any)
+      const original = user("go")
+      const first = await lm.doStream({ headers, prompt: [original] } as any)
       const proc = procs[0]
       line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_pending", name: "Bash", input: {} }] } })
       const pending = (bridge as any).handleRelayCall("claude1|native-deadline", "subagent", {}, new AbortController().signal)
-      // On old code OpenCode would get the relay instead, along with a fabricated native result.
-      const parts = readAll(first.stream)
-      const completed = await Promise.race([pending, parts, tick(250).then(() => "still waiting")])
-      expect(completed).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("did not run") }] })
+      const parts = await readAll(first.stream)
+      const call = parts.find((p) => p.type === "tool-call" && p.toolName === "subagent")
+      expect(call).toBeDefined()
+      // The native card is closed in the same step as its call; it is not split across steps.
+      expect(parts.filter((p) => p.type === "tool-result")).toMatchObject([{ toolCallId: "toolu_pending", result: expect.stringContaining("Still running") }])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+      const next = await lm.doStream({ headers, prompt: [
+        original,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "subagent", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, output: { type: "text", value: "subagent answer" } }] },
+      ] } as any)
+      expect(await pending).toMatchObject({ isError: false, content: [{ text: "subagent answer" }] })
       line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_pending", content: "real native result" }] } })
       exit(proc)
-      expect((await parts).filter((p) => p.type === "tool-result")).toMatchObject([{ toolCallId: "toolu_pending", result: "real native result" }])
+      await readAll(next.stream)
     } finally {
       bridge.disposeAll()
     }

@@ -2976,6 +2976,8 @@ export class ClaudeBridgeManager {
               }
             }
             let flushTimer: ReturnType<typeof setTimeout> | undefined
+            /** When this step first emitted a relayed call (bounds its wait for Claude's own tools). */
+            let relayStepSince: number | undefined
             /** Output tokens already reported in earlier steps' finish parts. */
             let reportedOutput = 0
             let stepsEnded = 0
@@ -3238,6 +3240,7 @@ export class ClaudeBridgeManager {
 
             const detachStep = (forSteer: boolean) => {
               stepsEnded++
+              relayStepSince = undefined
               stepSignal?.removeEventListener("abort", onAbort)
               stepSignal = undefined
               cancelOwner = undefined
@@ -3272,33 +3275,41 @@ export class ClaudeBridgeManager {
             }
 
             /**
-             * Ends the current step with the relayed calls as regular OpenCode tool calls, so
-             * OpenCode runs them; the Claude process keeps waiting on the MCP calls. Waits (up to
-             * RELAY_NATIVE_WAIT_MS) while Claude's own parallel tool calls are still running, so
-             * their results stay in this step.
+             * Emits the relayed calls as regular OpenCode tool calls at once (OpenCode starts a
+             * tool as soon as its call is in the stream), then ends the step with them so their
+             * results come back in the next request; the Claude process keeps waiting on the MCP
+             * calls. While Claude's own parallel tool calls are still running the step stays open
+             * (up to relayNativeWaitMs), so their results stay in this step; after that, their
+             * cards are settled here and their real results reach Claude only.
              */
             const flushRelay = () => {
               flushTimer = undefined
               if (closed || !ctrl || recovering) return
               const unsent = [...relayPending.values()].filter((p) => !p.emitted && !p.resolved)
-              if (unsent.length === 0) return
-              const oldest = Math.min(...unsent.map((p) => p.since))
+              if (unsent.length > 0) {
+                translator.closeOpenBlocks()
+                relayStepSince ??= Date.now()
+                emitRelayCalls(unsent)
+              }
+              if (dispatched.size === 0) return
               if (translator.hasOpenToolCalls) {
-                if (Date.now() - oldest < bridge.relayNativeWaitMs) {
+                if (Date.now() - (relayStepSince ?? Date.now()) < bridge.relayNativeWaitMs) {
                   flushTimer = setTimeout(() => serial(flushRelay), 500)
                   return
                 }
-                // This deadline belongs to the relay, not to the native tool. Leave its card in
-                // this step until the actual result arrives. OpenCode never saw the relay call.
-                for (const pending of unsent) {
-                  relayPending.delete(pending.id)
-                  pending.resolved = true
-                  pending.cleanup?.()
-                  pending.resolve(relayError("OpenCode did not run this tool because Claude's own tools were still running. Wait for them to finish before retrying."))
-                }
-                return
+                translator.settleOpenToolCalls("Still running when Claude called an OpenCode tool; its result went to Claude directly.")
               }
               translator.closeOpenBlocks()
+              safeEnqueue({
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: stepUsage(undefined),
+                providerMetadata: profileMeta,
+              })
+              detachStep(false)
+            }
+
+            const emitRelayCalls = (unsent: PendingRelayCall[]) => {
               for (const pending of unsent) {
                 pending.emitted = true
                 dispatched.add(pending.id)
@@ -3319,13 +3330,6 @@ export class ClaudeBridgeManager {
                   providerMetadata: profileMeta,
                 })
               }
-              safeEnqueue({
-                type: "finish",
-                finishReason: { unified: "tool-calls", raw: "tool_calls" },
-                usage: stepUsage(undefined),
-                providerMetadata: profileMeta,
-              })
-              detachStep(false)
             }
 
             const scheduleFlush = () => {
