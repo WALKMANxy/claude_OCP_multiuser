@@ -467,6 +467,7 @@ export default Plugin.define({
     // added profiles (e.g. via /claude-add-profile or CLI fs.watch) without falling back
     // to npm-installing the virtual aisdk package ID.
     const hookRegs: HookRegistrationLike[] = []
+    const latestUserBySession = new Map<string, string>()
     // Claude's approval actions (claude.*) ask by default; the user's rules still win.
     if (typeof ctx.agent?.transform === "function") {
       try {
@@ -514,6 +515,8 @@ export default Plugin.define({
         input.headers["x-opencode-request-kind"] = input.kind
         input.headers["x-opencode-agent"] = input.agent
         input.headers["x-opencode-variant"] = input.model.variant ?? ""
+        const latestUser = latestUserBySession.get(input.sessionID)
+        if (input.kind === "primary" && latestUser) input.headers["x-opencode-user-message-id"] = latestUser
       }),
     )
     hookRegs.push(
@@ -541,6 +544,9 @@ export default Plugin.define({
             ...message,
             providerMetadata: { ...message.providerMetadata, claudeMultiuser: { messageId: message.id } },
           } : message)
+          const latestUser = input.messages.findLast((message) => message.role === "user")?.id
+          if (latestUser) latestUserBySession.set(input.sessionID, latestUser)
+          else latestUserBySession.delete(input.sessionID)
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
@@ -1152,6 +1158,9 @@ export default Plugin.define({
     })
 
     const eventAbort = new AbortController()
+    const samePath = (a: string, b: string) => isCaseInsensitiveFs
+      ? resolve(a).toLowerCase() === resolve(b).toLowerCase()
+      : resolve(a) === resolve(b)
     if (ctx.event?.subscribe) {
       void (async () => {
         try {
@@ -1168,12 +1177,9 @@ export default Plugin.define({
             signal: eventAbort.signal,
           })) {
             const directory = evt.location?.directory
-            const samePath = (a: string, b: string) => isCaseInsensitiveFs
-              ? resolve(a).toLowerCase() === resolve(b).toLowerCase()
-              : resolve(a) === resolve(b)
             if (directory && !samePath(directory, cwd)) continue
             const sid = (evt as any)?.data?.sessionID
-            if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
+            if (typeof sid !== "string" || sid.length === 0) {
               continue
             }
             if (evt.type === "session.inbox.enqueued") {
@@ -1186,7 +1192,10 @@ export default Plugin.define({
               if (evt.type === "session.inbox.cancelled" || evt.data.delivery === "queue") {
                 bridge.cancelSteerBoundary(sid, evt.data.inboxID)
               }
+            } else if (!bridge.hasSession(sid)) {
+              continue
             } else if (evt.type === "session.deleted") {
+              latestUserBySession.delete(sid)
               bridge.deleteSession(sid)
             } else if (evt.type === "session.execution.succeeded") {
               // A Code Mode turn still waiting between steps will never get its next step.
@@ -1212,6 +1221,7 @@ export default Plugin.define({
       } catch {}
       watcher = undefined
       eventAbort.abort()
+      latestUserBySession.clear()
       loginManager.disposeAll()
       bridge.disposeAll()
 

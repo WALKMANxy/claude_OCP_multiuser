@@ -232,6 +232,21 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       for await (const part of stream) parts.push(part)
       expect(parts.at(-1)?.finishReason.raw).toBe("steer")
       expect(proc.stdinChunks.slice(1).map((chunk: string) => JSON.parse(chunk).message.content)).toEqual(["send now"])
+
+      const delivery = { ...input, headers: {}, messages: [
+        { id: "steer", role: "user", content: [{ type: "text", text: "send now" }] },
+      ] }
+      await hook("context")(delivery)
+      hook("model.request")(delivery)
+      expect(delivery.headers).toMatchObject({ "x-opencode-user-message-id": "steer" })
+      const next = await lm.doStream({ headers: delivery.headers, prompt: delivery.messages.map(({ role, content }) => ({ role, content })) })
+      proc.stdout.write(`${JSON.stringify({ type: "result", result: "same turn" })}\n`)
+      proc.exitCode = 0
+      proc.emit("close", 0)
+      const nextParts: any[] = []
+      for await (const part of next.stream) nextParts.push(part)
+      expect(nextParts.find((p) => p.type === "text-delta")?.delta).toBe("same turn")
+      expect(proc.stdinChunks).toHaveLength(2)
     } finally {
       await cleanup?.()
     }
