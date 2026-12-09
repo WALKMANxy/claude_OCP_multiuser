@@ -194,7 +194,7 @@ interface ManagedSession {
   lastError: string | null
   activeProc?: ChildProcess
   starting?: AbortController
-  compactedCheckpoint?: string
+  attemptedCheckpoint?: string
   compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
   steeredMessages?: Set<string>
@@ -246,6 +246,9 @@ interface RelayTurnHandle {
 /** A relayed call waits for Claude's own parallel tools to finish, at most this long. */
 const RELAY_NATIVE_WAIT_MS = 120_000
 const HISTORY_READ_MS = 2_000
+const COMPACTION_WAIT_MS = 5 * 60_000
+const COMPACTION_FAILED_NOTICE = "Claude Code could not confirm compaction. Continuing with your message."
+const COMPACTION_TIMEOUT_NOTICE = "Claude Code compaction timed out. Your message is queued in Claude Code."
 const STEER_NATIVE_WAIT_MS = 30_000
 const STEER_ATTACH_MS = 15_000
 const MAX_STEER_IDS = 64
@@ -548,7 +551,8 @@ function isLocalNoticePart(part: any, profileId?: string): boolean {
   if (hasLocalStatusMeta(part, profileId)) return true
   if (part?.type !== "text" || typeof part.text !== "string") return false
   const text = part.text.trim()
-  return text === PLUGIN_RELOAD_NOTICE || LIMIT_NOTICE_RE.test(text)
+  return text === PLUGIN_RELOAD_NOTICE || text === COMPACTION_FAILED_NOTICE ||
+    text === COMPACTION_TIMEOUT_NOTICE || LIMIT_NOTICE_RE.test(text)
 }
 
 /**
@@ -1479,7 +1483,7 @@ export class ClaudeBridgeManager {
     this.idleCloseMs = options?.idleCloseMs ?? IDLE_CLOSE_MS
     this.readSessionContext = options?.readSessionContext
     this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
-    this.compactWaitMs = options?.compactWaitMs ?? 120_000
+    this.compactWaitMs = options?.compactWaitMs ?? COMPACTION_WAIT_MS
     this.steerWaitMs = options?.steerWaitMs ?? STEER_NATIVE_WAIT_MS
     this.steerAttachMs = options?.steerAttachMs ?? STEER_ATTACH_MS
     this.relayNativeWaitMs = options?.relayNativeWaitMs ?? RELAY_NATIVE_WAIT_MS
@@ -2385,7 +2389,7 @@ export class ClaudeBridgeManager {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
     session.steeredMessages?.clear()
-    session.compactedCheckpoint = undefined
+    session.attemptedCheckpoint = undefined
     if (previousClaudeId) {
       void (session.compactWrite ?? Promise.resolve()).then(() =>
         rm(checkpointPath(profile, sessionID, previousClaudeId), { force: true }).catch(() => {}),
@@ -2709,7 +2713,7 @@ export class ClaudeBridgeManager {
         let toCompact: string | undefined
         let compactPath: string | undefined
         if (checkpoint && resumeSessionId && checkpoint.startsWith(`${checkpointSessionKey(sessionID, resumeSessionId)}.`) &&
-            session.compactedCheckpoint !== checkpoint) {
+            session.attemptedCheckpoint !== checkpoint) {
           const path = checkpointPath(activeProfile, sessionID, resumeSessionId)
           const signal = options.abortSignal ? AbortSignal.any([startup.signal, options.abortSignal]) : startup.signal
           const compacted = await readWithin(() => readFile(path, { encoding: "utf8", signal }), bridge.historyReadMs, signal)
@@ -2859,6 +2863,13 @@ export class ClaudeBridgeManager {
                 userInputLine(compactFirst ? "/compact" : promptText),
                 true,
               )
+              if (child.stdin && toCompact && compactPath) {
+                // Sending /compact spends the attempt, even if Claude later fails or exits.
+                session.attemptedCheckpoint = toCompact
+                const path = compactPath
+                const checkpoint = toCompact
+                session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(path, checkpoint))
+              }
               if (!ephemeral) bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
             } catch (err) {
               const errObj = err instanceof Error ? err : new Error(String(err))
@@ -2884,6 +2895,7 @@ export class ClaudeBridgeManager {
             /** Last successful `result` line; the turn ends when the process exits. */
             let pendingResult: any = null
             let awaitingCompactResult = compactFirst
+            let promptSent = !compactFirst
             let sawCompactBoundary = false
             let compactTimer: ReturnType<typeof setTimeout> | undefined
             /** The rate-limit snapshot this turn's own process reported last. */
@@ -3187,6 +3199,25 @@ export class ClaudeBridgeManager {
               safeEnqueue({ type: "error", error: new Error(text) })
               safeClose()
               bridge.killProc(child)
+            }
+
+            const sendAfterCompaction = (notice?: string) => {
+              if (closed || promptSent) return
+              if (notice) {
+                translator.closeOpenBlocks()
+                const id = `text-compaction-${++blockCounter}`
+                safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
+                safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
+                safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
+              }
+              try {
+                if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
+                child.stdin.write(userInputLine(promptText), "utf8")
+                promptSent = true
+                armSilence()
+              } catch {
+                failCompaction("Claude Code closed its input before your message could be sent.")
+              }
             }
 
             cancelStep = (owner) => serial(() => {
@@ -3556,7 +3587,7 @@ export class ClaudeBridgeManager {
               options.abortSignal.addEventListener("abort", onAbort, { once: true })
             }
             if (awaitingCompactResult) {
-              compactTimer = setTimeout(() => serial(() => failCompaction("Claude Code did not confirm compaction in time. Your message has not been sent.")), bridge.compactWaitMs)
+              compactTimer = setTimeout(() => serial(() => sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), bridge.compactWaitMs)
               compactTimer.unref?.()
             }
 
@@ -3599,27 +3630,13 @@ export class ClaudeBridgeManager {
 
                 if (msg?.type === "system" && msg.subtype === "compact_boundary" && msg.compact_metadata?.trigger === "manual") {
                   sawCompactBoundary = true
-                  if (toCompact && compactPath && session.compactedCheckpoint !== toCompact) {
-                    session.compactedCheckpoint = toCompact
-                    const path = compactPath
-                    const checkpoint = toCompact
-                    session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(path, checkpoint))
-                  }
                 }
                 if (awaitingCompactResult && msg?.type === "result") {
-                  if (msg.is_error || !sawCompactBoundary) {
-                    failCompaction("Claude Code did not complete compaction. Your message has not been sent.")
-                    return
-                  }
+                  // Even after the timeout queued the user input, this is the slash command's
+                  // result, not the user turn's result. Claude serializes the two inputs.
                   clearTimeout(compactTimer)
                   awaitingCompactResult = false
-                  try {
-                    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
-                    child.stdin.write(userInputLine(promptText), "utf8")
-                  } catch {
-                    failCompaction("Claude Code closed its input before your message could be sent.")
-                  }
-                  armSilence()
+                  sendAfterCompaction(msg.is_error || !sawCompactBoundary ? COMPACTION_FAILED_NOTICE : undefined)
                   return
                 }
 
@@ -3808,7 +3825,9 @@ export class ClaudeBridgeManager {
                 return
               }
               if (awaitingCompactResult) {
-                failCompaction("Claude Code exited during compaction. Your message has not been sent.")
+                failCompaction(promptSent
+                  ? "Claude Code exited during compaction before answering your message."
+                  : "Claude Code exited during compaction. Your message has not been sent.")
                 return
               }
               if (pendingResult) {

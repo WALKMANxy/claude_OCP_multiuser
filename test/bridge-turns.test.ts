@@ -681,7 +681,7 @@ describe("compaction checkpoints", () => {
     }
   })
 
-  for (const outcome of ["success", "timeout", "stop", "reset"] as const) {
+  for (const outcome of ["success", "error", "missing-boundary", "timeout", "exit", "stop", "reset"] as const) {
     test(`compacts on the resumed process before sending the new request (${outcome})`, async () => {
       const { bridge, procs, spawns } = makeBridge(() => {}, { compactWaitMs: 30, platform: "linux" })
       const sessionID = "s-applied"
@@ -702,27 +702,45 @@ describe("compaction checkpoints", () => {
       proc.stdin.write = (data: string) => writes.push(JSON.parse(data).message.content)
       expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("/compact")
       expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-applied")
-      if (outcome === "success") {
-        line(proc, { type: "system", subtype: "status", status: "compacting" })
-        line(proc, { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 1200 } })
+      if (outcome === "stop" || outcome === "reset") {
+        if (outcome === "stop") abort.abort()
+        else bridge.resetSession(sessionID, "claude1")
+        await readAll(response.stream)
         expect(writes).toEqual([])
-        line(proc, { type: "result", usage: { input_tokens: 0 } })
-        expect(writes).toEqual(["next"])
-        line(proc, { type: "result", result: "answer" })
-        exit(proc)
-        const parts = await readAll(response.stream)
-        expect(parts.at(-1).usage.inputTokens.total).toBe(1200)
+        expect(proc.signalCode).toBe("SIGTERM")
+      } else {
+        if (outcome === "success") {
+          line(proc, { type: "system", subtype: "status", status: "compacting" })
+          line(proc, { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 1200 } })
+        }
+        expect(writes).toEqual([])
+        if (outcome === "timeout") {
+          await new Promise((resolve) => setTimeout(resolve, 60))
+          expect(writes).toEqual(["next"])
+          expect(proc.signalCode).toBeNull()
+        }
+        if (outcome === "exit") {
+          exit(proc, 1)
+          expect((await readAll(response.stream)).at(-1).error.message).toContain("exited during compaction")
+          expect(writes).toEqual([])
+        } else {
+          line(proc, { type: "result", is_error: outcome === "error" || outcome === "timeout", usage: { input_tokens: 0 } })
+          expect(writes).toEqual(["next"])
+          line(proc, { type: "result", result: "answer" })
+          exit(proc)
+          const parts = await readAll(response.stream)
+          const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta)
+          if (outcome === "success") {
+            expect(parts.at(-1).usage.inputTokens.total).toBe(1200)
+            expect(text).toEqual(["answer"])
+          } else {
+            expect(text).toEqual([expect.stringContaining(outcome === "timeout" ? "compaction timed out" : "could not confirm compaction"), "answer"])
+          }
+        }
         const third = await lm.doStream({ headers, prompt } as any)
         expect(spawns[2][spawns[2].indexOf("-p") + 1]).toBe("next")
         exit(procs[2])
         await readAll(third.stream)
-      } else {
-        if (outcome === "stop") abort.abort()
-        if (outcome === "reset") bridge.resetSession(sessionID, "claude1")
-        const parts = await readAll(response.stream)
-        if (outcome === "timeout") expect(parts.at(-1).error.message).toContain("did not confirm")
-        expect(writes).toEqual([])
-        expect(proc.signalCode).toBe("SIGTERM")
       }
       bridge.disposeAll()
     })
