@@ -44,6 +44,7 @@ import {
   BROWSER_TOOL,
   APPROVE_TOOL_FULL_NAME,
   RELAY_TOOL_PREFIX,
+  RELAY_TOOL_TIMEOUT_MS,
   permissionAnswer,
   permissionRequestsFor,
   buildRelayToolSnapshot,
@@ -161,6 +162,9 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly readSessionContext?: (sessionID: string) => Promise<readonly unknown[]>
   readonly historyReadMs?: number
   readonly compactWaitMs?: number
+  readonly steerWaitMs?: number
+  readonly steerAttachMs?: number
+  readonly relayNativeWaitMs?: number
 }
 
 export type ProfileAuthLookup =
@@ -189,6 +193,8 @@ interface ManagedSession {
   lastError: string | null
   activeProc?: ChildProcess
   compactedCheckpoint?: string
+  /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
+  steeredMessages?: Set<string>
   /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
   generation: number
 }
@@ -201,7 +207,9 @@ interface RelayTurnHandle {
   /** Relayed calls sent to OpenCode in the step that just ended, awaiting their results. */
   readonly dispatched: ReadonlySet<string>
   readonly capturedResults: Map<string, { text: string; isError: boolean }>
-  isContinuation(prompt: LanguageModelV3Prompt): boolean
+  isContinuation(options: LanguageModelV3CallOptions): boolean
+  steer(id: string, text: string): boolean
+  cancelSteerBoundary(id: string): void
   /** A relayed tool call from Claude Code (through the MCP relay). */
   call(toolName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult>
   /** True between steps: the turn is waiting for OpenCode to run its relayed calls. */
@@ -226,7 +234,7 @@ interface RelayTurnHandle {
     toolsAllowed: boolean,
   ): ReadableStream<LanguageModelV3StreamPart>
   /** Another request superseded this turn: cancel pending calls and stop it. */
-  abandon(reason: string): void
+  abandon(reason: string, disposition?: "interrupted" | "disposed"): void
   /** False once OpenCode's step limit is reached (toolChoice none). */
   readonly toolsAllowed: boolean
 }
@@ -235,6 +243,19 @@ interface RelayTurnHandle {
 /** A relayed call waits for Claude's own parallel tools to finish, at most this long. */
 const RELAY_NATIVE_WAIT_MS = 120_000
 const HISTORY_READ_MS = 2_000
+const STEER_NATIVE_WAIT_MS = 30_000
+const STEER_ATTACH_MS = 15_000
+const MAX_STEER_IDS = 64
+
+function taggedUserId(message: LanguageModelV3Prompt[number]): string | undefined {
+  const id = message.role === "user" ? message.providerOptions?.claudeMultiuser?.messageId : undefined
+  return typeof id === "string" ? id : undefined
+}
+
+function latestUserId(options: LanguageModelV3CallOptions): string | undefined {
+  const message = options.prompt.findLast((part) => part.role === "user")
+  return (message && taggedUserId(message)) ?? options.headers?.["x-opencode-user-message-id"]
+}
 
 function readWithin<T>(read: () => Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
   if (signal.aborted) return Promise.resolve(undefined)
@@ -1368,6 +1389,9 @@ export class ClaudeBridgeManager {
   private readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
   private readonly historyReadMs: number
   private readonly compactWaitMs: number
+  private readonly steerWaitMs: number
+  private readonly steerAttachMs: number
+  private readonly relayNativeWaitMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1437,6 +1461,9 @@ export class ClaudeBridgeManager {
     this.readSessionContext = options?.readSessionContext
     this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
     this.compactWaitMs = options?.compactWaitMs ?? 120_000
+    this.steerWaitMs = options?.steerWaitMs ?? STEER_NATIVE_WAIT_MS
+    this.steerAttachMs = options?.steerAttachMs ?? STEER_ATTACH_MS
+    this.relayNativeWaitMs = options?.relayNativeWaitMs ?? RELAY_NATIVE_WAIT_MS
     this.onRateLimit = options?.onRateLimit
     this.onActivity = options?.onActivity
     this.assertPermission = options?.assertPermission
@@ -1567,7 +1594,7 @@ export class ClaudeBridgeManager {
     // profile added later under the same id is another account).
     const relayPrefix = `${profileId}|`
     for (const key of [...this.relayTurns.keys()]) {
-      if (key.startsWith(relayPrefix)) this.abandonRelayTurn(key, "The Claude profile was removed or changed.")
+      if (key.startsWith(relayPrefix)) this.abandonRelayTurn(key, "The Claude profile was removed or changed.", "disposed")
     }
     this.relay.revokeWhere((key) => key.startsWith(relayPrefix))
     for (const map of [this.toolSnapshots, this.openToolUses, this.toolUseWaiters]) {
@@ -2237,9 +2264,8 @@ export class ClaudeBridgeManager {
   }
 
   /** Ends a relayed turn that another request superseded (pending calls get an error). */
-  private abandonRelayTurn(key: string, reason: string): void {
-    this.relayTurns.get(key)?.abandon(reason)
-    this.relayTurns.delete(key)
+  private abandonRelayTurn(key: string, reason: string, disposition?: "interrupted" | "disposed"): void {
+    this.relayTurns.get(key)?.abandon(reason, disposition)
   }
 
   captureToolResults(sessionID: string, messages: readonly unknown[]): void {
@@ -2252,6 +2278,22 @@ export class ClaudeBridgeManager {
     }
   }
 
+  steerSession(sessionID: string, id: string, text: string): boolean {
+    // Slash commands take the regular delivery path; some change the plugin or Claude session.
+    if (!id || !text?.trim() || isCliSlashCommand(text)) return false
+    for (const profile of this.profileList) {
+      const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
+      if (turn?.steer(id, text)) return true
+    }
+    return false
+  }
+
+  cancelSteerBoundary(sessionID: string, id: string): void {
+    for (const profile of this.profileList) {
+      this.relayTurns.get(relayKey(profile.id, sessionID))?.cancelSteerBoundary(id)
+    }
+  }
+
   /**
    * OpenCode finished the session's run: a turn still waiting between steps will never get
    * its next step (e.g. OpenCode refused the relayed call), so stop it.
@@ -2259,7 +2301,7 @@ export class ClaudeBridgeManager {
   endWaitingRelayTurns(sessionID: string): void {
     for (const profile of this.profileList) {
       const key = relayKey(profile.id, sessionID)
-      if (this.relayTurns.get(key)?.detached) this.abandonRelayTurn(key, "OpenCode finished the turn without running this tool.")
+      if (this.relayTurns.get(key)?.detached) this.abandonRelayTurn(key, "OpenCode finished without continuing the Claude turn.")
     }
   }
 
@@ -2291,6 +2333,7 @@ export class ClaudeBridgeManager {
     if (!this.clearStoredClaudeSessionId(profile, sessionID)) {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
+    session.steeredMessages?.clear()
     // A new Claude session gets a new relay token.
     this.relay.revokeSession(relayKey(profile.id, sessionID))
     return this.getState(sessionID, profile.id)
@@ -2527,9 +2570,9 @@ export class ClaudeBridgeManager {
           // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
           // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
           const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
-          if (relayTurn?.detached && relayTurn.dispatched.size > 0) {
+          if (relayTurn?.detached) {
             const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
-            if (results.size > 0 || relayTurn.isContinuation(promptMessages)) {
+            if (results.size > 0 || relayTurn.isContinuation(options)) {
               const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched)
               return {
                 stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
@@ -2538,6 +2581,18 @@ export class ClaudeBridgeManager {
           }
           // Anything else supersedes a running or waiting turn.
           if (relayTurn || session.activeProc) bridge.interruptSession(sessionID, activeProfile.id)
+          const userId = latestUserId(options)
+          if (userId && session.steeredMessages?.has(userId)) {
+            return {
+              stream: new ReadableStream<LanguageModelV3StreamPart>({
+                start(controller) {
+                  controller.enqueue({ type: "stream-start", warnings: [] })
+                  controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "already_steered" }, usage: emptyUsage(), providerMetadata: profileMeta })
+                  controller.close()
+                },
+              }),
+            }
+          }
         }
 
         // A foreign compaction checkpoint (annotated in this request's prompt by the context
@@ -2689,11 +2744,13 @@ export class ClaudeBridgeManager {
         const debugLog = openStreamDebugLog(sessionID, bridge.env ?? process.env)
         debugLog?.spawn(cliArgs)
 
-        let activeCancel: (() => void) | undefined
+        let cancelStep: ((owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void) | undefined
+        let firstStep: ReadableStreamDefaultController<LanguageModelV3StreamPart>
         const relayActive = relayConfigPath !== null
 
         const stream = new ReadableStream<LanguageModelV3StreamPart>({
           start(controller) {
+            firstStep = controller
             let child: ChildProcess
             try {
               child = bridge.spawnClaude(
@@ -2743,10 +2800,13 @@ export class ClaudeBridgeManager {
             // ends the current step's stream, and the next step attaches a new one.
             /** The current step's stream; undefined between steps (OpenCode is running tools). */
             let ctrl: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined = controller
+            let cancelOwner: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined = ctrl
+            let cancelFollowUp: (() => void) | undefined
             /** The current step's abort signal. */
             let stepSignal: AbortSignal | undefined = options.abortSignal
             /** Output produced between steps, delivered at the start of the next one. */
             const buffered: LanguageModelV3StreamPart[] = []
+            let bufferSize = 0
             interface PendingRelayCall {
               readonly id: string
               readonly toolName: string
@@ -2783,6 +2843,26 @@ export class ClaudeBridgeManager {
             const dispatched = new Set<string>()
             const capturedResults = new Map<string, { text: string; isError: boolean }>()
             const stopped = new AbortController()
+            const awaitingDelivery = new Set<string>()
+            const queuedUsers = new Set<string>()
+            let detachedForSteer = false
+            let recovering = false
+            let steerDeadline = 0
+            let detachTimer: ReturnType<typeof setTimeout> | undefined
+            // Stream attachment, inbox admission and process output all mutate the same turn.
+            // Drain synchronously; async history reads rejoin the queue once they settle.
+            const mutations: Array<() => void> = []
+            let draining = false
+            const serial = (mutation: () => void) => {
+              mutations.push(mutation)
+              if (draining) return
+              draining = true
+              try {
+                while (mutations.length) mutations.shift()!()
+              } finally {
+                draining = false
+              }
+            }
             let flushTimer: ReturnType<typeof setTimeout> | undefined
             /** Output tokens already reported in earlier steps' finish parts. */
             let reportedOutput = 0
@@ -2832,7 +2912,7 @@ export class ClaudeBridgeManager {
               const run = () => lm.doStream({ ...latestOptions, prompt })
               let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
               let cancelled = false
-              activeCancel = () => {
+              cancelFollowUp = () => {
                 cancelled = true
                 void reader?.cancel()
               }
@@ -2872,14 +2952,17 @@ export class ClaudeBridgeManager {
             const safeEnqueue = (part: LanguageModelV3StreamPart) => {
               if (closed) return
               if (!ctrl) {
+                bufferSize += "delta" in part && typeof part.delta === "string" ? part.delta.length : 0
+                if (buffered.length >= 8_192 || bufferSize > 2_000_000) {
+                  relayHandle.abandon("OpenCode did not attach before the Claude output buffer filled.")
+                  return
+                }
                 buffered.push(part)
                 return
               }
               try {
                 ctrl.enqueue(part)
-              } catch {
-                closed = true
-              }
+              } catch {}
             }
 
             const activityKey = relayKey(activeProfile.id, sessionID)
@@ -2905,6 +2988,7 @@ export class ClaudeBridgeManager {
             }
 
             const unregisterRelay = () => {
+              clearTimeout(detachTimer)
               const key = relayKey(activeProfile.id, sessionID)
               if (bridge.relayTurns.get(key) === relayHandle) bridge.relayTurns.delete(key)
             }
@@ -2947,7 +3031,7 @@ export class ClaudeBridgeManager {
               } catch {}
               failPendingRelays("The Claude turn ended before OpenCode returned this tool's result.")
               // Between steps the next step still has to collect what was buffered.
-              if (ctrl || dispatched.size === 0) unregisterRelay()
+              if (ctrl || (!detachedForSteer && dispatched.size === 0)) unregisterRelay()
             }
 
             const safeClose = () => {
@@ -2991,10 +3075,10 @@ export class ClaudeBridgeManager {
               safeClose()
             }
 
-            bridge.procTeardown.set(child, teardownTurn)
+            bridge.procTeardown.set(child, (reason) => serial(() => teardownTurn(reason)))
 
             const onAbort = () => {
-              teardownTurn("interrupted")
+              serial(() => teardownTurn("interrupted"))
             }
 
             const failCompaction = (text: string) => {
@@ -3005,13 +3089,55 @@ export class ClaudeBridgeManager {
               bridge.killProc(child)
             }
 
-            activeCancel = () => {
+            cancelStep = (owner) => serial(() => {
+              if (owner !== cancelOwner) return
+              cancelOwner = undefined
+              if (cancelFollowUp) {
+                cancelFollowUp()
+                return
+              }
               terminatedExternally = true
               closed = true
               ctrl = undefined
               dispatched.clear()
+              detachedForSteer = false
               cleanupProc()
               bridge.killProc(child)
+            })
+
+            const detachStep = (forSteer: boolean) => {
+              stepsEnded++
+              stepSignal?.removeEventListener("abort", onAbort)
+              stepSignal = undefined
+              cancelOwner = undefined
+              const current = ctrl
+              ctrl = undefined
+              detachedForSteer = forSteer
+              steerDeadline = 0
+              clearTimeout(detachTimer)
+              detachTimer = setTimeout(() => relayHandle.abandon("OpenCode did not continue the Claude turn in time."),
+                forSteer ? bridge.steerAttachMs : RELAY_TOOL_TIMEOUT_MS)
+              detachTimer.unref?.()
+              try {
+                current?.close()
+              } catch {}
+            }
+
+            const handOver = () => {
+              if (closed || !ctrl || recovering || pendingResult || !steerDeadline) return
+              if (Date.now() >= steerDeadline) {
+                steerDeadline = 0
+                return
+              }
+              if (relayPending.size || translator.hasOpenToolCalls) return
+              translator.closeOpenBlocks()
+              safeEnqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: "steer" },
+                usage: stepUsage(undefined),
+                providerMetadata: profileMeta,
+              })
+              detachStep(true)
             }
 
             /**
@@ -3022,18 +3148,24 @@ export class ClaudeBridgeManager {
              */
             const flushRelay = () => {
               flushTimer = undefined
-              if (closed || !ctrl) return
+              if (closed || !ctrl || recovering) return
               const unsent = [...relayPending.values()].filter((p) => !p.emitted && !p.resolved)
               if (unsent.length === 0) return
               const oldest = Math.min(...unsent.map((p) => p.since))
               if (translator.hasOpenToolCalls) {
-                if (Date.now() - oldest < RELAY_NATIVE_WAIT_MS) {
-                  flushTimer = setTimeout(flushRelay, 500)
+                if (Date.now() - oldest < bridge.relayNativeWaitMs) {
+                  flushTimer = setTimeout(() => serial(flushRelay), 500)
                   return
                 }
-                // A call to a tool OpenCode never saw can't carry a result into the next step:
-                // close Claude's still-running calls here; their results then reach Claude only.
-                translator.settleOpenToolCalls("Still running when Claude called an OpenCode tool; its result went to Claude directly.")
+                // This deadline belongs to the relay, not to the native tool. Leave its card in
+                // this step until the actual result arrives. OpenCode never saw the relay call.
+                for (const pending of unsent) {
+                  relayPending.delete(pending.id)
+                  pending.resolved = true
+                  pending.cleanup?.()
+                  pending.resolve(relayError("OpenCode did not run this tool because Claude's own tools were still running. Wait for them to finish before retrying."))
+                }
+                return
               }
               translator.closeOpenBlocks()
               for (const pending of unsent) {
@@ -3062,19 +3194,12 @@ export class ClaudeBridgeManager {
                 usage: stepUsage(undefined),
                 providerMetadata: profileMeta,
               })
-              stepsEnded++
-              stepSignal?.removeEventListener("abort", onAbort)
-              stepSignal = undefined
-              const current = ctrl
-              ctrl = undefined
-              try {
-                current?.close()
-              } catch {}
+              detachStep(false)
             }
 
             const scheduleFlush = () => {
               if (flushTimer) clearTimeout(flushTimer)
-              flushTimer = setTimeout(flushRelay, 60)
+              flushTimer = setTimeout(() => serial(flushRelay), 60)
             }
 
             const relayHandle: RelayTurnHandle = {
@@ -3082,7 +3207,13 @@ export class ClaudeBridgeManager {
               agent,
               dispatched,
               capturedResults,
-              isContinuation(prompt) {
+              isContinuation(nextOptions) {
+                const prompt = nextOptions.prompt
+                const latest = latestUserId(nextOptions)
+                if ((latest && awaitingDelivery.has(latest)) ||
+                    prompt.some((message) => awaitingDelivery.has(taggedUserId(message) ?? ""))) return true
+                if (!dispatched.size) return false
+                if (latest && latest === latestUserId(latestOptions)) return true
                 return prompt.some((message) =>
                   Array.isArray(message.content) && message.content.some((part: any) =>
                     part.type === "tool-call" && dispatched.has(part.toolCallId),
@@ -3094,7 +3225,7 @@ export class ClaudeBridgeManager {
                 )
               },
               get detached() {
-                return !ctrl && dispatched.size > 0
+                return !ctrl && (detachedForSteer || dispatched.size > 0)
               },
               get ended() {
                 return closed
@@ -3102,6 +3233,37 @@ export class ClaudeBridgeManager {
 
               get toolsAllowed() {
                 return toolsAllowed
+              },
+
+              steer(id, text) {
+                if (closed || finished || terminatedExternally || inputClosed || awaitingCompactResult || pendingResult) return false
+                const seen = session.steeredMessages ??= new Set()
+                if (seen.has(id)) return true
+                let accepted = false
+                serial(() => {
+                  if (closed || finished || inputClosed || awaitingCompactResult || pendingResult ||
+                      !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return
+                  try {
+                    child.stdin.write(userInputLine(text), "utf8")
+                  } catch {
+                    return
+                  }
+                  accepted = true
+                  seen.add(id)
+                  awaitingDelivery.add(id)
+                  if (seen.size > MAX_STEER_IDS) seen.delete(seen.values().next().value!)
+                  if (awaitingDelivery.size > MAX_STEER_IDS) awaitingDelivery.delete(awaitingDelivery.values().next().value!)
+                  const now = Date.now()
+                  if (steerDeadline <= now) steerDeadline = now + bridge.steerWaitMs
+                  handOver()
+                })
+                return accepted
+              },
+              cancelSteerBoundary(id) {
+                serial(() => {
+                  awaitingDelivery.delete(id)
+                  if (!awaitingDelivery.size) steerDeadline = 0
+                })
               },
 
               call(toolName, args, signal) {
@@ -3156,6 +3318,7 @@ export class ClaudeBridgeManager {
                 })
               },
               continueWith(results, abortSignal, steers, stepOptions, allowed) {
+                let owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>
                 const delivered = new Set(dispatched)
                 const recovered = new Map(capturedResults)
                 for (const [id, result] of results) recovered.set(id, result)
@@ -3164,6 +3327,7 @@ export class ClaudeBridgeManager {
                 const readContext = bridge.readSessionContext
                 const settleRelays = () => {
                   if (closed) return
+                  recovering = false
                   for (const id of delivered) {
                     const pending = relayPending.get(id)
                     if (!pending) continue
@@ -3179,13 +3343,33 @@ export class ClaudeBridgeManager {
                   }
                   if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
                   if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
+                  handOver()
                 }
                 return new ReadableStream<LanguageModelV3StreamPart>({
-                  start(next) {
+                  start(next) { serial(() => {
+                    owner = next
+                    cancelOwner = next
                     ctrl = next
+                    clearTimeout(detachTimer)
+                    detachedForSteer = false
                     toolsAllowed = allowed
+                    const seen = latestUserId(stepOptions)
+                    const tagged = stepOptions.prompt.flatMap((message) => {
+                      const id = taggedUserId(message)
+                      return id ? [{ id, message }] : []
+                    })
+                    const previous = latestUserId(latestOptions) ?? latestUserId(options)
+                    const priorIndex = tagged.findIndex(({ id }) => id === previous)
+                    for (const { id } of tagged) awaitingDelivery.delete(id)
+                    if (seen) awaitingDelivery.delete(seen)
+                    if (awaitingDelivery.size === 0) steerDeadline = 0
+                    for (const { id, message } of tagged.slice(priorIndex + 1)) {
+                      if (isCheckpointMessage(message) || session.steeredMessages?.has(id) || queuedUsers.has(id)) continue
+                      queuedUsers.add(id)
+                      steerMessages.push(message)
+                    }
                     latestOptions = stepOptions
-                    steerMessages.push(...steers)
+                    steerMessages.push(...steers.filter((message) => !taggedUserId(message)))
                     // Claude finished normally while the tools ran, and the user sent messages
                     // meanwhile: its remaining output, then one follow-up turn with the late
                     // results and those messages (a failed or killed turn just shows its end).
@@ -3194,8 +3378,7 @@ export class ClaudeBridgeManager {
                     let sawEnd = false
                     /** Output tokens of the skipped finish: carried into the follow-up's finish. */
                     let skippedOutput = 0
-                    while (buffered.length > 0) {
-                      const part = buffered.shift()!
+                    for (const part of buffered) {
                       if (followUpNow && part.type === "finish") {
                         skippedOutput += part.usage.outputTokens.total ?? 0
                         continue
@@ -3203,6 +3386,8 @@ export class ClaudeBridgeManager {
                       if (part.type === "finish" || part.type === "error") sawEnd = true
                       next.enqueue(part)
                     }
+                    buffered.length = 0
+                    bufferSize = 0
                     dispatched.clear()
                     if (followUpNow) {
                       const late = { role: "user", content: [{ type: "text", text: formatLateRelayResults(stepOptions.prompt, recovered) }] }
@@ -3236,27 +3421,30 @@ export class ClaudeBridgeManager {
                     }
                     abortSignal?.addEventListener("abort", onAbort, { once: true })
                     if (missing.size && readContext) {
-                      void readWithin(() => readContext(sessionID), bridge.historyReadMs, stopped.signal).then((history) => {
+                      recovering = true
+                      void readWithin(() => readContext(sessionID), bridge.historyReadMs, stopped.signal).then((history) => serial(() => {
                         for (const [id, result] of extractToolResultsFromPrompt(history ?? [], missing)) recovered.set(id, result)
                         settleRelays()
-                      })
+                      }))
                     } else {
                       settleRelays()
                     }
-                  },
+                  }) },
                   cancel() {
-                    activeCancel?.()
+                    cancelStep?.(owner)
                   },
                 })
               },
-              abandon(reason) {
+              abandon(reason, disposition = "interrupted") { serial(() => {
                 dispatched.clear()
+                detachedForSteer = false
+                awaitingDelivery.clear()
                 failPendingRelays(reason)
                 unregisterRelay()
-                teardownTurn("interrupted")
-              },
+                teardownTurn(disposition)
+              }) },
             }
-            if (relayActive) bridge.relayTurns.set(relayKey(activeProfile.id, sessionID), relayHandle)
+            if (!ephemeral) bridge.relayTurns.set(relayKey(activeProfile.id, sessionID), relayHandle)
 
             safeEnqueue({ type: "stream-start", warnings: [] })
 
@@ -3268,7 +3456,7 @@ export class ClaudeBridgeManager {
               options.abortSignal.addEventListener("abort", onAbort, { once: true })
             }
             if (awaitingCompactResult) {
-              compactTimer = setTimeout(() => failCompaction("Claude Code did not confirm compaction in time. Your message has not been sent."), bridge.compactWaitMs)
+              compactTimer = setTimeout(() => serial(() => failCompaction("Claude Code did not confirm compaction in time. Your message has not been sent.")), bridge.compactWaitMs)
               compactTimer.unref?.()
             }
 
@@ -3282,7 +3470,7 @@ export class ClaudeBridgeManager {
               // Armed once the turn's handlers below are defined.
               queueMicrotask(() => armSilence())
               rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-              rl.on("line", (line) => {
+              rl.on("line", (line) => serial(() => {
                 if (closed || terminatedExternally) return
                 const trimmed = line.trim()
                 if (!trimmed) return
@@ -3357,6 +3545,7 @@ export class ClaudeBridgeManager {
                   if (pendingResult && !inputClosed) settleAfterResult()
                   // A relayed call may have been waiting for Claude's own tools to finish.
                   if (relayPending.size > 0 && !flushTimer) scheduleFlush()
+                  handOver()
                   return
                 }
 
@@ -3395,7 +3584,7 @@ export class ClaudeBridgeManager {
                 pendingResult = msg
                 armSilence()
                 settleAfterResult()
-              })
+              }))
             }
 
             /** Closes Claude Code's input; it then exits by itself (the grace timer is the fallback). */
@@ -3411,12 +3600,12 @@ export class ClaudeBridgeManager {
             /** After a result with input closed: Claude Code should exit; if it doesn't, it is stopped. */
             const startGrace = () => {
               if (resultGraceTimer) clearTimeout(resultGraceTimer)
-              resultGraceTimer = setTimeout(() => {
+              resultGraceTimer = setTimeout(() => serial(() => {
                 resultGraceTimer = undefined
                 if (closed || finished) return
                 finishFromResult("result_timeout")
                 bridge.killProc(child)
-              }, bridge.resultGraceMs)
+              }), bridge.resultGraceMs)
             }
 
             /**
@@ -3435,10 +3624,10 @@ export class ClaudeBridgeManager {
                 return
               }
               if (closeTimer) return
-              closeTimer = setTimeout(() => {
+              closeTimer = setTimeout(() => serial(() => {
                 closeTimer = undefined
                 if (pendingResult && translator.backgroundIdle && !closed && !finished) closeInput()
-              }, bridge.idleCloseMs)
+              }), bridge.idleCloseMs)
             }
 
             /**
@@ -3447,7 +3636,7 @@ export class ClaudeBridgeManager {
              */
             const armSilence = () => {
               if (silenceTimer) clearTimeout(silenceTimer)
-              silenceTimer = setTimeout(() => {
+              silenceTimer = setTimeout(() => serial(() => {
                 silenceTimer = undefined
                 if (closed || finished) return
                 // Waiting on OpenCode (a relayed tool) or on the user (an approval prompt) isn't silence.
@@ -3464,7 +3653,7 @@ export class ClaudeBridgeManager {
                   safeClose()
                 }
                 bridge.killProc(child)
-              }, bridge.backgroundSilenceMs)
+              }), bridge.backgroundSilenceMs)
               silenceTimer.unref?.()
             }
 
@@ -3499,7 +3688,7 @@ export class ClaudeBridgeManager {
               safeClose()
             }
 
-            child.on("error", (err) => {
+            child.on("error", (err) => serial(() => {
               if (closed || terminatedExternally) {
                 cleanupProc()
                 return
@@ -3508,9 +3697,9 @@ export class ClaudeBridgeManager {
               translator.finalize("failed")
               safeEnqueue({ type: "error", error: err })
               safeClose()
-            })
+            }))
 
-            child.on("close", (code) => {
+            child.on("close", (code) => serial(() => {
               debugLog?.exit(code)
               if (finished || closed || terminatedExternally) {
                 cleanupProc()
@@ -3542,10 +3731,10 @@ export class ClaudeBridgeManager {
                 })
               }
               safeClose()
-            })
+            }))
           },
           cancel() {
-            activeCancel?.()
+            cancelStep?.(firstStep)
           },
         })
 

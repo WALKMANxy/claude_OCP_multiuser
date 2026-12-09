@@ -168,6 +168,46 @@ afterEach(() => {
 })
 
 describe("plugin hot-reload & RPC lifecycle", () => {
+  test("routes only text steers from this location and tags delivered user messages", async () => {
+    const proc = makeFakeProc()
+    const harness = createHarness({ homeDir: tempRoot, extraOptions: { spawnFn: () => proc } })
+    let inbox!: ReadableStreamDefaultController<any>
+    const events = new ReadableStream({ start(controller) { inbox = controller } })
+    harness.mockCtx.event.subscribe = ({ types }: { types: string[] }) => {
+      expect(types).toContain("session.inbox.enqueued")
+      return events
+    }
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+      const model = harness.providers.get("claude1").models[0]
+      const input = { sessionID: "steer-events", model, kind: "primary", headers: {}, tools: {}, messages: [
+        { id: "original", role: "user", content: [{ type: "text", text: "go" }] },
+      ] }
+      hook("context")(input)
+      hook("model.request")(input)
+      expect(input.messages[0]).toMatchObject({ providerMetadata: { claudeMultiuser: { messageId: "original" } } })
+      const sdk = { model, package: model.package, sdk: undefined as any }
+      hook("sdk")(sdk)
+      const lm = sdk.sdk.languageModel(model.id)
+      const { stream } = await lm.doStream({ headers: input.headers, prompt: input.messages })
+      const event = (id: string, payload: any, directory = tempRoot) => ({
+        type: "session.inbox.enqueued", location: { directory },
+        data: { sessionID: input.sessionID, inboxID: id, item: { type: "user", delivery: "steer", payload } },
+      })
+      inbox.enqueue(event("other", { text: "other location" }, join(tempRoot, "elsewhere")))
+      inbox.enqueue(event("attachment", { text: "attached", files: [{}] }))
+      inbox.enqueue(event("steer", { text: "send now" }))
+      inbox.close()
+      const parts: any[] = []
+      for await (const part of stream) parts.push(part)
+      expect(parts.at(-1)?.finishReason.raw).toBe("steer")
+      expect(proc.stdinChunks.slice(1).map((chunk: string) => JSON.parse(chunk).message.content)).toEqual(["send now"])
+    } finally {
+      await cleanup?.()
+    }
+  })
+
   test("addProfile and removeProfile register/dispose 4 hooks before reload(), preserve untouched sessions, bump generation, and emit profilesChanged", async () => {
     mkdirSync(join(tempRoot, ".claude1"))
 

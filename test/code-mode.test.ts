@@ -81,7 +81,170 @@ function makeBridge(options?: Partial<ClaudeBridgeManagerOptions>) {
 }
 
 const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }] })
+const taggedUser = (id: string, text: string) => ({ ...user(text), providerOptions: { claudeMultiuser: { messageId: id } } })
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms))
+
+function captureNextInputs(proc: any): string[] {
+  const writes: string[] = []
+  proc.stdin.write = (data: string) => writes.push(JSON.parse(data).message.content)
+  return writes
+}
+
+describe("Send now", () => {
+  test("cuts the step only after a native result, then attaches to the same turn for several steers", async () => {
+    const { bridge, procs } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "steer-native" }
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+      const proc = procs[0]
+      const writes = captureNextInputs(proc)
+      const firstParts = readAll(first.stream)
+      line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_native", name: "Bash", input: {} }] } })
+      expect(bridge.steerSession("steer-native", "msg-1", "one")).toBe(true)
+      expect(bridge.steerSession("steer-native", "msg-2", "two")).toBe(true)
+      expect(bridge.steerSession("steer-native", "msg-2", "two")).toBe(true)
+      expect(writes).toEqual(["one", "two"])
+      line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_native", content: "native answer" }] } })
+      const parts = await firstParts
+      expect(parts.filter((p) => p.type === "tool-call" || p.type === "tool-result").map((p) => p.type)).toEqual(["tool-call", "tool-result"])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      // The Claude process can finish before OpenCode's request gets back.
+      text(proc, "both received")
+      line(proc, { type: "result", result: "both received" })
+      exit(proc)
+      const next = await lm.doStream({ headers, prompt: [taggedUser("original", "go"), taggedUser("msg-1", "one"), taggedUser("msg-2", "two")] } as any)
+      expect((await readAll(next.stream)).find((p) => p.type === "text-delta")?.delta).toBe("both received")
+      expect(procs).toHaveLength(1)
+      expect(writes).toEqual(["one", "two"])
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("writes during the relay wait and returns the tool result without replaying the steer", async () => {
+    const { bridge, procs } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "steer-relay" }
+      const original = taggedUser("original", "go")
+      bridge.updateToolSnapshot("claude1", "steer-relay", TOOLS)
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [original] } as any)
+      const writes = captureNextInputs(procs[0])
+      const pending = (bridge as any).handleRelayCall("claude1|steer-relay", "subagent", {}, new AbortController().signal)
+      const call = (await readAll(first.stream)).find((p) => p.type === "tool-call")
+      expect(bridge.steerSession("steer-relay", "msg", "in flight")).toBe(true)
+      const next = await lm.doStream({ headers, prompt: [
+        original, { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, output: { type: "text", value: "answer" } }] },
+        taggedUser("msg", "in flight"),
+      ] } as any)
+      expect(await pending).toMatchObject({ isError: false, content: [{ text: "answer" }] })
+      expect(writes).toEqual(["in flight"])
+      exit(procs[0])
+      await readAll(next.stream)
+      expect(procs).toHaveLength(1)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  for (const end of ["interrupt", "timeout", "attaches"] as const) {
+    test(`a steer handover ${end} without leaking or replaying the turn`, async () => {
+      const { bridge, procs } = makeBridge({ steerAttachMs: 30 })
+      try {
+        const headers = { "x-opencode-session-id": "steer-handoff" }
+        const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+        const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+        const writes = captureNextInputs(procs[0])
+        expect(bridge.steerSession("steer-handoff", "msg", "now")).toBe(true)
+        expect((await readAll(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
+        if (end === "interrupt") bridge.interruptSession("steer-handoff")
+        if (end === "timeout") await tick(50)
+        if (end === "attaches") {
+          const next = await lm.doStream({ headers, prompt: [taggedUser("msg", "now")] } as any)
+          expect(procs[0].signalCode).toBeNull()
+          await next.stream.cancel()
+        }
+        expect(procs[0].signalCode).toBe("SIGTERM")
+        expect(writes).toEqual(["now"])
+        expect(procs).toHaveLength(1)
+        expect((bridge as any).relayTurns.size).toBe(0)
+      } finally {
+        bridge.disposeAll()
+      }
+    })
+  }
+
+  test("a steer arriving after Claude's result becomes a regular resumed follow-up", async () => {
+    const { bridge, procs, spawns } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "steer-finished" }
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+      line(procs[0], { type: "result", session_id: "cs-follow-up", result: "finished" })
+      const writes = captureNextInputs(procs[0])
+      expect(bridge.steerSession("steer-finished", "msg", "follow-up")).toBe(false)
+      expect(writes).toEqual([])
+      exit(procs[0])
+      await readAll(first.stream)
+      const next = await lm.doStream({ headers, prompt: [taggedUser("msg", "follow-up")] } as any)
+      expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-follow-up")
+      expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("follow-up")
+      exit(procs[1])
+      await readAll(next.stream)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("an expired relay deadline leaves the real native tool result in the current step", async () => {
+    const { bridge, procs } = makeBridge({ relayNativeWaitMs: 1 })
+    try {
+      const headers = { "x-opencode-session-id": "native-deadline" }
+      bridge.updateToolSnapshot("claude1", "native-deadline", TOOLS)
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [user("go")] } as any)
+      const proc = procs[0]
+      line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_pending", name: "Bash", input: {} }] } })
+      const pending = (bridge as any).handleRelayCall("claude1|native-deadline", "subagent", {}, new AbortController().signal)
+      // On old code OpenCode would get the relay instead, along with a fabricated native result.
+      const parts = readAll(first.stream)
+      const completed = await Promise.race([pending, parts, tick(250).then(() => "still waiting")])
+      expect(completed).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("did not run") }] })
+      line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_pending", content: "real native result" }] } })
+      exit(proc)
+      expect((await parts).filter((p) => p.type === "tool-result")).toMatchObject([{ toolCallId: "toolu_pending", result: "real native result" }])
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a native tool outlasting the steer deadline keeps its result and the delivered steer is not replayed", async () => {
+    const { bridge, procs } = makeBridge({ steerWaitMs: 1 })
+    try {
+      const headers = { "x-opencode-session-id": "steer-native-timeout" }
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+      const proc = procs[0]
+      const writes = captureNextInputs(proc)
+      line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_native", name: "Bash", input: {} }] } })
+      expect(bridge.steerSession("steer-native-timeout", "msg", "in flight")).toBe(true)
+      await tick()
+      line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_native", content: "real native result" }] } })
+      line(proc, { type: "result", result: "done" })
+      exit(proc)
+      const parts = await readAll(first.stream)
+      expect(parts.filter((p) => p.type === "tool-result")).toMatchObject([{ result: "real native result" }])
+      expect(parts.at(-1)?.finishReason.raw).toBe("success")
+      const next = await lm.doStream({ headers, prompt: [taggedUser("msg", "in flight")] } as any)
+      expect((await readAll(next.stream)).at(-1)?.finishReason.raw).toBe("already_steered")
+      expect(writes).toEqual(["in flight"])
+      expect(procs).toHaveLength(1)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+})
 
 describe("Code Mode relay snapshot", () => {
   test("relays OpenCode-only tools, sorted, with enriched descriptions", () => {

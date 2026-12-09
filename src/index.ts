@@ -2,7 +2,7 @@ import * as childProcess from "node:child_process"
 import { CLAUDE_APPROVAL_ACTIONS, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
-import { basename, dirname } from "node:path"
+import { basename, dirname, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import {
   AuthLoginManager,
@@ -535,6 +535,10 @@ export default Plugin.define({
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )
           bridge.annotateOwnedCheckpoint(profileId, input.sessionID, input.messages as any[])
+          input.messages = input.messages.map((message) => message.role === "user" && message.id ? {
+            ...message,
+            providerMetadata: { ...message.providerMetadata, claudeMultiuser: { messageId: message.id } },
+          } : message)
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
@@ -1154,15 +1158,33 @@ export default Plugin.define({
               "session.execution.interrupted",
               "session.execution.failed",
               "session.execution.succeeded",
+              "session.inbox.enqueued",
+              "session.inbox.cancelled",
+              "session.inbox.delivery.changed",
               "session.deleted",
             ],
             signal: eventAbort.signal,
           })) {
+            const directory = evt.location?.directory
+            const samePath = (a: string, b: string) => isCaseInsensitiveFs
+              ? resolve(a).toLowerCase() === resolve(b).toLowerCase()
+              : resolve(a) === resolve(b)
+            if (directory && !samePath(directory, cwd)) continue
             const sid = (evt as any)?.data?.sessionID
             if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
               continue
             }
-            if (evt.type === "session.deleted") {
+            if (evt.type === "session.inbox.enqueued") {
+              const { item, inboxID } = evt.data
+              if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
+                  !item.payload.skills?.length && !item.payload.agents?.length) {
+                bridge.steerSession(sid, inboxID, item.payload.text)
+              }
+            } else if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivery.changed") {
+              if (evt.type === "session.inbox.cancelled" || evt.data.delivery === "queue") {
+                bridge.cancelSteerBoundary(sid, evt.data.inboxID)
+              }
+            } else if (evt.type === "session.deleted") {
               bridge.deleteSession(sid)
             } else if (evt.type === "session.execution.succeeded") {
               // A Code Mode turn still waiting between steps will never get its next step.
