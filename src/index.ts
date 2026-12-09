@@ -1189,9 +1189,9 @@ export default Plugin.define({
                 bridge.steerSession(sid, inboxID, item.payload.text)
               }
             } else if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivery.changed") {
-              if (evt.type === "session.inbox.cancelled" || evt.data.delivery === "queue") {
-                bridge.cancelSteerBoundary(sid, evt.data.inboxID)
-              }
+              // A message Claude already took can't be taken back: switched to "queue", OpenCode
+              // delivers it after this run and that request continues the same Claude turn.
+              if (evt.type === "session.inbox.cancelled") bridge.cancelSteerBoundary(sid, evt.data.inboxID)
             } else if (!bridge.hasSession(sid)) {
               continue
             } else if (evt.type === "session.deleted") {

@@ -175,6 +175,39 @@ describe("Send now", () => {
     })
   }
 
+  for (const change of ["queued", "cancelled"] as const) {
+    test(`a steer ${change} after the hand-over ${change === "queued" ? "keeps the Claude turn for its later delivery" : "lets the run's end stop the turn"}`, async () => {
+      const { bridge, procs } = makeBridge()
+      try {
+        const headers = { "x-opencode-session-id": `steer-${change}` }
+        const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+        const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+        const writes = captureNextInputs(procs[0])
+        expect(bridge.steerSession(`steer-${change}`, "msg", "now")).toBe(true)
+        expect((await readAll(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
+        // "queue" is not forwarded to the bridge (Claude already has the message); a cancel is.
+        if (change === "cancelled") bridge.cancelSteerBoundary(`steer-${change}`, "msg")
+        // OpenCode's run ends: the step had no tool call and the item is no longer a steer.
+        bridge.endWaitingRelayTurns(`steer-${change}`)
+        if (change === "cancelled") {
+          expect(procs[0].signalCode).toBe("SIGTERM")
+          return
+        }
+        expect(procs[0].signalCode).toBeNull()
+        text(procs[0], "answered now")
+        line(procs[0], { type: "result", result: "answered now" })
+        exit(procs[0])
+        // OpenCode delivers the queued item in a new run; it continues the same turn.
+        const next = await lm.doStream({ headers, prompt: [taggedUser("original", "go"), taggedUser("msg", "now")] } as any)
+        expect((await readAll(next.stream)).find((p) => p.type === "text-delta")?.delta).toBe("answered now")
+        expect(writes).toEqual(["now"])
+        expect(procs).toHaveLength(1)
+      } finally {
+        bridge.disposeAll()
+      }
+    })
+  }
+
   test("steers arriving after Claude's result become one regular resumed follow-up", async () => {
     const { bridge, procs, spawns } = makeBridge()
     try {
