@@ -175,7 +175,7 @@ describe("Send now", () => {
     })
   }
 
-  test("a steer arriving after Claude's result becomes a regular resumed follow-up", async () => {
+  test("steers arriving after Claude's result become one regular resumed follow-up", async () => {
     const { bridge, procs, spawns } = makeBridge()
     try {
       const headers = { "x-opencode-session-id": "steer-finished" }
@@ -184,12 +184,13 @@ describe("Send now", () => {
       line(procs[0], { type: "result", session_id: "cs-follow-up", result: "finished" })
       const writes = captureNextInputs(procs[0])
       expect(bridge.steerSession("steer-finished", "msg", "follow-up")).toBe(false)
+      expect(bridge.steerSession("steer-finished", "msg-two", "also this")).toBe(false)
       expect(writes).toEqual([])
       exit(procs[0])
       await readAll(first.stream)
-      const next = await lm.doStream({ headers, prompt: [taggedUser("msg", "follow-up")] } as any)
+      const next = await lm.doStream({ headers, prompt: [taggedUser("msg", "follow-up"), taggedUser("msg-two", "also this")] } as any)
       expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-follow-up")
-      expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("follow-up")
+      expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("follow-up\nalso this")
       exit(procs[1])
       await readAll(next.stream)
     } finally {

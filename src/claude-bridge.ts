@@ -2575,6 +2575,7 @@ export class ClaudeBridgeManager {
         if (requestKind === "primary") bridge.lockChatDefaults(session)
         const startGeneration = session.generation
         const promptMessages = options.prompt ?? []
+        let turnPrompt = promptMessages
 
         if (requestKind === "compaction") {
           // Claude Code keeps the full context in its own resumable session and compacts it
@@ -2623,7 +2624,18 @@ export class ClaudeBridgeManager {
           // Anything else supersedes a running or waiting turn.
           if (relayTurn || session.activeProc) bridge.interruptSession(sessionID, activeProfile.id)
           const userId = latestUserId(options)
-          if (userId && session.steeredMessages?.has(userId)) {
+          // More than one inbox item can arrive after Claude emitted its result. OpenCode may
+          // deliver them together, and a resumed Claude request takes just its last user message.
+          const lastBoundary = promptMessages.findLastIndex((message) =>
+            message.role === "assistant" || message.role === "tool" || isCheckpointMessage(message),
+          )
+          const tailUsers = promptMessages.slice(lastBoundary + 1).filter((message) => message.role === "user")
+          const newUsers = tailUsers.filter((message) => !session.steeredMessages?.has(taggedUserId(message) ?? ""))
+          if (tailUsers.length > 1 && tailUsers.every(taggedUserId) && newUsers.length) {
+            turnPrompt = [...promptMessages.slice(0, lastBoundary + 1), {
+              role: "user", content: newUsers.flatMap((message) => message.content),
+            }]
+          } else if (userId && session.steeredMessages?.has(userId)) {
             return {
               stream: new ReadableStream<LanguageModelV3StreamPart>({
                 start(controller) {
@@ -2741,7 +2753,7 @@ export class ClaudeBridgeManager {
 
         const attachmentDir = attachmentDirFor(activeProfile.configDir, sessionID)
         let savedAttachments = false
-        const promptText = buildClaudePrompt(promptMessages, {
+        const promptText = buildClaudePrompt(turnPrompt, {
           isResuming: Boolean(resumeSessionId),
           maxHandoffChars: bridge.maxHandoffChars,
           profileId: activeProfile.id,
