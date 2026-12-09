@@ -208,6 +208,25 @@ describe("Send now", () => {
     })
   }
 
+  test("a turn waiting on relayed results is still stopped at the run's end, even with a steer pending", async () => {
+    const { bridge, procs } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "steer-relay-end" }
+      bridge.updateToolSnapshot("claude1", "steer-relay-end", TOOLS)
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+      void (bridge as any).handleRelayCall("claude1|steer-relay-end", "subagent", {}, new AbortController().signal)
+      expect((await readAll(first.stream)).at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+      // Detached for the relayed call (bounded only by the long tool timeout), then a steer.
+      expect(bridge.steerSession("steer-relay-end", "msg", "meanwhile")).toBe(true)
+      bridge.endWaitingRelayTurns("steer-relay-end")
+      expect(procs[0].signalCode).toBe("SIGTERM")
+      expect((bridge as any).relayTurns.size).toBe(0)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
   test("steers arriving after Claude's result become one regular resumed follow-up", async () => {
     const { bridge, procs, spawns } = makeBridge()
     try {

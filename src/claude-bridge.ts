@@ -217,7 +217,7 @@ interface RelayTurnHandle {
   call(toolName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult>
   /** True between steps: the turn is waiting for OpenCode to run its relayed calls. */
   readonly detached: boolean
-  /** Claude took a steered message that OpenCode hasn't delivered back yet. */
+  /** The step was handed over for a steered message Claude took that OpenCode hasn't delivered yet. */
   readonly awaitingSteer: boolean
   /** The Claude process has finished (it may have, while OpenCode ran the tools). */
   readonly ended: boolean
@@ -3368,7 +3368,9 @@ export class ClaudeBridgeManager {
                 return !ctrl && (detachedForSteer || dispatched.size > 0)
               },
               get awaitingSteer() {
-                return awaitingDelivery.size > 0
+                // Only a step handed over for a steer: its attach bound (steerAttachMs) is armed.
+                // A turn waiting on relayed results OpenCode won't continue is still abandoned.
+                return detachedForSteer && awaitingDelivery.size > 0
               },
               get ended() {
                 return closed
