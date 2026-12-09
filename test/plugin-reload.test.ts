@@ -194,6 +194,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
 
     // Initial state: claude1 registered with 4 scoped hooks + 1 unscoped context hook
     expect([...harness.providers.keys()]).toEqual(["claude1"])
+    expect(harness.providers.get("claude1").models[0].limit.context).toBe(400_000)
     const gen1Before =
       harness.providers.get("claude1").models[0].settings.claudeMultiuserBridgeGeneration
     expect(typeof gen1Before).toBe("string")
@@ -207,6 +208,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     expect(addOut.profile.id).toBe("claude-work")
     expect(addOut.profile.name).toBe("Work")
     expect(addOut.profile.autoCompactWindow).toBe(300_000)
+    expect(harness.providers.get("claude-work").models[0].limit.context).toBe(300_000)
     expect(addOut.profile.source).toBe("custom")
     expect(addOut.profile.removable).toBe(true)
     expect(addOut.auth.status).toBe("unauthenticated")

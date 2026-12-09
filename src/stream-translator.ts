@@ -176,6 +176,7 @@ export class ClaudeStreamTranslator {
   private lastCall: MainCallUsage | null = null
   private outputTokensTotal = 0
   private callOutputCounted = 0
+  private compacting = false
 
   constructor(
     private readonly emit: (part: LanguageModelV3StreamPart) => void,
@@ -722,6 +723,20 @@ export class ClaudeStreamTranslator {
   }
 
   private handleSystem(msg: any): void {
+    if (msg.subtype === "status") {
+      if (msg.status === "compacting" && !this.compacting) this.queueProgress("Compacting context…")
+      this.compacting = msg.status === "compacting"
+      return
+    }
+    if (msg.subtype === "compact_boundary") {
+      this.compacting = false
+      const tokens = msg.compact_metadata?.post_tokens
+      if (typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0) {
+        this.lastCall = { inputTokens: tokens, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+      }
+      this.queueProgress("Context compacted")
+      return
+    }
     if (msg.subtype === "background_tasks_changed") {
       this.reconcileTasks(msg.tasks)
       return

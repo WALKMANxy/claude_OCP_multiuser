@@ -25,6 +25,7 @@ import {
   CLAUDE_COMPACTION_METADATA_KEY,
   annotateForeignCheckpoint,
   buildCompactionSummary,
+  claudeContextWindow,
   findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   hasUnseenForeignAssistantHistory,
@@ -71,8 +72,8 @@ const PACKAGE_ID = "aisdk:claude-multiuser"
 const DEFAULT_WATCH_DEBOUNCE_MS = 150
 
 const MODELS = [
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1_000_000, output: 64_000 },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1_000_000, output: 64_000 },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", output: 64_000 },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", output: 64_000 },
 ] as const
 
 const VARIANTS = [
@@ -87,7 +88,7 @@ interface HookRegistrationLike {
   readonly dispose?: () => Promise<void> | void
 }
 
-function buildModelEntries(providerID: string, bridgeGeneration: string): any[] {
+function buildModelEntries(providerID: string, bridgeGeneration: string, autoCompactWindow: number): any[] {
   return MODELS.map((m) => ({
     id: m.id,
     modelID: m.id,
@@ -111,7 +112,7 @@ function buildModelEntries(providerID: string, bridgeGeneration: string): any[] 
     status: "active",
     enabled: true,
     limit: {
-      context: m.context,
+      context: claudeContextWindow(autoCompactWindow),
       output: m.output,
     },
   }))
@@ -430,7 +431,7 @@ export default Plugin.define({
             activation: "enabled",
             package: PACKAGE_ID,
           } as any,
-          models: buildModelEntries(profile.id, getProfileGeneration(profile.id)) as any,
+          models: buildModelEntries(profile.id, getProfileGeneration(profile.id), profile.autoCompactWindow) as any,
         })
       }
     })
@@ -533,6 +534,7 @@ export default Plugin.define({
           annotateForeignCheckpoint(input.messages as any[], profileId, (checkpointId) =>
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )
+          bridge.annotateOwnedCheckpoint(profileId, input.sessionID, input.messages as any[])
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
@@ -574,9 +576,10 @@ export default Plugin.define({
           (!foreignCheckpoint ||
             bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_"))) &&
           lastTurnIsOwnReply(messages, profileId)
+        const claudeSessionId = seenByClaude ? bridge.getStoredClaudeSessionId(profileId, input.sessionID) : null
         input.result = {
           summary: buildCompactionSummary(messages),
-          ...(seenByClaude ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId } } } : {}),
+          ...(claudeSessionId ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId, claudeSessionId } } } : {}),
         }
       }),
     )

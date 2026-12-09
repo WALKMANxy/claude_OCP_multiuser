@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import {
   COMPACTION_NOTE,
+  CLAUDE_COMPACTION_METADATA_KEY,
   annotateForeignCheckpoint,
   buildHandoffHistory,
   PLUGIN_RELOAD_NOTICE,
@@ -18,6 +19,7 @@ import {
   attachmentBytes,
   attachmentDirFor,
   buildTurnUsage,
+  buildClaudeSpawnEnv,
   hasUnseenForeignAssistantHistory,
   sanitizeForClaudeModel,
 } from "../src/claude-bridge.js"
@@ -84,6 +86,24 @@ function makeBridge(script: (proc: any, args: string[]) => void, extra: Record<s
 }
 
 describe("turn usage", () => {
+  test("keeps the configured meter with Claude's trigger above the OpenCode ceiling", () => {
+    const env = buildClaudeSpawnEnv({ configDir: root, autoCompactWindow: 100_000 }, {})
+    expect(Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) - 33_000).toBeGreaterThan(84_000)
+  })
+
+  test("shows automatic compaction and uses the post-boundary context even with a zero-usage result", async () => {
+    const { bridge } = makeBridge((proc) => {
+      line(proc, se({ type: "message_start", message: { usage: { input_tokens: 300_000, output_tokens: 5 } } }))
+      line(proc, { type: "system", subtype: "status", status: "compacting" })
+      line(proc, { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", post_tokens: 13_037 } })
+      line(proc, { type: "result", usage: { input_tokens: 0, output_tokens: 0 } })
+      exit(proc)
+    })
+    const result = await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({ prompt: userPrompt("go") } as any)
+    const parts = await readAll(result.stream)
+    expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta.trim())).toEqual(["Compacting context…", "Context compacted"])
+    expect(parts.at(-1).usage.inputTokens.total).toBe(13_037)
+  })
   test("reports the last main-thread call's context, not the sum of all calls", async () => {
     const { bridge } = makeBridge((proc) => {
       line(proc, { type: "system", subtype: "init", session_id: "cs1" })
@@ -639,6 +659,52 @@ const own = (text: string) => ({
 const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 
 describe("compaction checkpoints", () => {
+  for (const outcome of ["success", "timeout", "stop", "reset"] as const) {
+    test(`compacts on the resumed process before sending the new request (${outcome})`, async () => {
+      const { bridge, procs, spawns } = makeBridge(() => {}, { compactWaitMs: 30, platform: "linux" })
+      const sessionID = "s-applied"
+      const headers = { "x-opencode-session-id": sessionID }
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: userPrompt("go") } as any)
+      line(procs[0], { type: "system", subtype: "init", session_id: "cs-applied" })
+      exit(procs[0])
+      await readAll(first.stream)
+
+      const prompt = [...userPrompt("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>"), ...userPrompt("next")]
+      Object.assign(prompt[0], { id: "cp1", metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-applied" } } })
+      bridge.annotateOwnedCheckpoint("claude1", sessionID, prompt)
+      const abort = new AbortController()
+      const response = await lm.doStream({ headers, prompt, abortSignal: abort.signal } as any)
+      const proc = procs[1]
+      const writes: string[] = []
+      proc.stdin.write = (data: string) => writes.push(JSON.parse(data).message.content)
+      expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("/compact")
+      expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-applied")
+      if (outcome === "success") {
+        line(proc, { type: "system", subtype: "status", status: "compacting" })
+        line(proc, { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 1200 } })
+        expect(writes).toEqual([])
+        line(proc, { type: "result", usage: { input_tokens: 0 } })
+        expect(writes).toEqual(["next"])
+        line(proc, { type: "result", result: "answer" })
+        exit(proc)
+        const parts = await readAll(response.stream)
+        expect(parts.at(-1).usage.inputTokens.total).toBe(1200)
+        const third = await lm.doStream({ headers, prompt } as any)
+        expect(spawns[2][spawns[2].indexOf("-p") + 1]).toBe("next")
+        exit(procs[2])
+        await readAll(third.stream)
+      } else {
+        if (outcome === "stop") abort.abort()
+        if (outcome === "reset") bridge.resetSession(sessionID, "claude1")
+        const parts = await readAll(response.stream)
+        if (outcome === "timeout") expect(parts.at(-1).error.message).toContain("did not confirm")
+        expect(writes).toEqual([])
+        expect(proc.signalCode).toBe("SIGTERM")
+      }
+      bridge.disposeAll()
+    })
+  }
   test("a foreign checkpoint is reported whatever follows it; own checkpoints and pasted text are not", () => {
     expect(findForeignCheckpoint([checkpoint("cp1"), userMsg("next")], "claude1")).toBe("cp1")
     expect(findForeignCheckpoint([checkpoint("cp1", "claude2"), userMsg("next")], "claude1")).toBe("cp1")

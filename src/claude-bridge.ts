@@ -160,6 +160,7 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly onActivity?: (profileId: string, sessionID: string, items: readonly SubagentActivity[]) => void
   readonly readSessionContext?: (sessionID: string) => Promise<readonly unknown[]>
   readonly historyReadMs?: number
+  readonly compactWaitMs?: number
 }
 
 export type ProfileAuthLookup =
@@ -187,6 +188,7 @@ interface ManagedSession {
   defaultsPending?: boolean
   lastError: string | null
   activeProc?: ChildProcess
+  compactedCheckpoint?: string
   /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
   generation: number
 }
@@ -357,10 +359,19 @@ export function buildClaudeSpawnEnv(
   deleteEnvCaseInsensitive(env, "DISABLE_TELEMETRY")
   deleteEnvCaseInsensitive(env, "DISABLE_ERROR_REPORTING")
   env.CLAUDE_CONFIG_DIR = profile.configDir
-  env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(profile.autoCompactWindow)
+  const window = claudeContextWindow(profile.autoCompactWindow)
+  // Claude Code 2.1.332 reserves up to 20k output + 13k for its summary. Give
+  // smaller profiles enough headroom to compact just after OpenCode's ceiling.
+  const openCodeReserve = Math.max(16_000, Math.round(window * 0.15))
+  env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.min(1_000_000, window + Math.max(0, 34_000 - openCodeReserve)))
   env.DISABLE_TELEMETRY = "1"
   env.DISABLE_ERROR_REPORTING = "1"
   return env
+}
+
+export function claudeContextWindow(configured: number): number {
+  // Claude Code clamps the configured window to at least 100k and the model's limit.
+  return Math.min(1_000_000, Math.max(100_000, configured))
 }
 
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
@@ -440,11 +451,11 @@ const CHECKPOINT_PREFIX = "<conversation-checkpoint>"
 const CHECKPOINT_SUFFIX = "</conversation-checkpoint>"
 const CHECKPOINT_PREAMBLE = "The following is a summary and serialized record of earlier conversation."
 /** The plugin's per-request checkpoint annotation, always its own text part with exactly this shape. */
-const ANNOTATION_PART_RE = /^\n<!-- claude-foreign-checkpoint:([A-Za-z0-9_-]+) -->$/
+const ANNOTATION_PART_RE = /^\n<!-- claude-(foreign|own)-checkpoint:([A-Za-z0-9_-]+) -->$/
 
 function annotationId(part: any): string | undefined {
   if (part?.type !== "text" || typeof part.text !== "string") return undefined
-  return ANNOTATION_PART_RE.exec(part.text)?.[1]
+  return ANNOTATION_PART_RE.exec(part.text)?.[2]
 }
 
 /**
@@ -572,11 +583,16 @@ export function annotateForeignCheckpoint(
 }
 /** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
 export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): string | undefined {
+  return checkpointAnnotation(prompt, "foreign")
+}
+
+function checkpointAnnotation(prompt: LanguageModelV3Prompt, owner: "foreign" | "own"): string | undefined {
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i] as any
     if (msg.role !== "user" || !isCheckpointText(plainMessageText(msg))) continue
     const parts = Array.isArray(msg.content) ? msg.content : []
-    return annotationId(parts[parts.length - 1])
+    const match = ANNOTATION_PART_RE.exec(parts.at(-1)?.text ?? "")
+    return match?.[1] === owner ? match[2] : undefined
   }
   return undefined
 }
@@ -736,6 +752,7 @@ interface StoredSessionSettings {
   modeExplicit?: boolean
   /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
   handledCheckpoints?: string[]
+  compactedCheckpoint?: string
 }
 
 const MAX_HANDLED_CHECKPOINTS = 50
@@ -747,6 +764,7 @@ function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   if (typeof (v as any).codeMode === "boolean") entry.codeMode = (v as any).codeMode
   if (["auto", "accept-edits", "default", "plan"].includes((v as any).mode)) entry.mode = (v as any).mode
   if ((v as any).modeExplicit === true) entry.modeExplicit = true
+  if (typeof (v as any).compactedCheckpoint === "string") entry.compactedCheckpoint = (v as any).compactedCheckpoint
   const handled = (v as any).handledCheckpoints
   if (Array.isArray(handled)) {
     entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
@@ -762,7 +780,7 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     const out: Record<string, StoredSessionSettings> = {}
     for (const [k, v] of Object.entries(parsed)) {
       const entry = normalizeSessionSettings(v)
-      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.mode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
+      if (Object.keys(entry).length) out[k] = entry
     }
     return out
   } catch {
@@ -982,6 +1000,10 @@ function latestUserMessageText(prompt: LanguageModelV3Prompt): string | null {
   const last = nonSystem[nonSystem.length - 1]
   if (!last || last.role !== "user") return null
   return extractTextOnly(last.content)
+}
+
+function userInputLine(text: string): string {
+  return `${JSON.stringify({ type: "user", message: { role: "user", content: text } })}\n`
 }
 
 /** Saves an attachment and returns a file path or URL Claude can open, or null to skip it. */
@@ -1345,6 +1367,7 @@ export class ClaudeBridgeManager {
   private readonly idleCloseMs: number
   private readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
   private readonly historyReadMs: number
+  private readonly compactWaitMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1413,6 +1436,7 @@ export class ClaudeBridgeManager {
     this.idleCloseMs = options?.idleCloseMs ?? IDLE_CLOSE_MS
     this.readSessionContext = options?.readSessionContext
     this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
+    this.compactWaitMs = options?.compactWaitMs ?? 120_000
     this.onRateLimit = options?.onRateLimit
     this.onActivity = options?.onActivity
     this.assertPermission = options?.assertPermission
@@ -1638,7 +1662,7 @@ export class ClaudeBridgeManager {
    * The thread's Claude session, read from the profile's file: another plugin instance (another
    * OpenCode location) may have handed the thread off or reset it since this one last looked.
    */
-  private getStoredClaudeSessionId(profileId: string, sessionID: string): string | null {
+  getStoredClaudeSessionId(profileId: string, sessionID: string): string | null {
     const profile = this.profiles.get(profileId)
     const map = profile ? loadSessionMap(profile.configDir) : this.sessionMaps.get(profileId)
     if (profile && map) this.sessionMaps.set(profileId, map)
@@ -1677,9 +1701,7 @@ export class ClaudeBridgeManager {
     const apply = (current: unknown): StoredSessionSettings | undefined => {
       const entry: StoredSessionSettings = { ...normalizeSessionSettings(current) }
       change(entry)
-      return entry.chrome === undefined && entry.codeMode === undefined && entry.mode === undefined && !entry.handledCheckpoints?.length
-        ? undefined
-        : entry
+      return Object.keys(entry).length ? entry : undefined
     }
     let next = apply(settings[sessionID])
     const written = updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
@@ -1805,6 +1827,18 @@ export class ClaudeBridgeManager {
     })
   }
 
+  annotateOwnedCheckpoint(profileId: string, sessionID: string, messages: any[]): void {
+    const index = messages.findLastIndex(isCheckpointMessage)
+    if (index < 0) return
+    const message = messages[index]
+    const owner = message.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
+    const claudeSessionId = this.getStoredClaudeSessionId(profileId, sessionID)
+    if (!claudeSessionId || owner?.profileId !== profileId || owner.claudeSessionId !== claudeSessionId || !message.id) return
+    const id = createHash("sha256").update(JSON.stringify([claudeSessionId, message.id])).digest("hex")
+    const content = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }]
+    messages[index] = { ...message, content: [...content, { type: "text", text: `\n<!-- claude-own-checkpoint:${id} -->` }] }
+  }
+
   /** Removes all of a thread's stored settings. */
   private clearSettings(profile: ClaudeProfileInfo, sessionID: string): void {
     this.updateSettings(profile, sessionID, (entry) => {
@@ -1813,6 +1847,7 @@ export class ClaudeBridgeManager {
       delete entry.mode
       delete entry.modeExplicit
       delete entry.handledCheckpoints
+      delete entry.compactedCheckpoint
     })
   }
   /**
@@ -2594,6 +2629,13 @@ export class ClaudeBridgeManager {
                 savedAttachments = true
               }),
         })
+        const checkpoint = resumeSessionId ? checkpointAnnotation(promptMessages, "own") : undefined
+        const toCompact = checkpoint &&
+          session.compactedCheckpoint !== checkpoint &&
+          loadSessionSettings(activeProfile.configDir)[sessionID]?.compactedCheckpoint !== checkpoint
+          ? checkpoint
+          : undefined
+        const compactFirst = Boolean(toCompact && !/^\/compact(?:\s|$)/i.test(promptText))
 
         // The prompt goes over stdin (see spawnClaude), never on the command line.
         const cliArgs = [
@@ -2657,7 +2699,7 @@ export class ClaudeBridgeManager {
               child = bridge.spawnClaude(
                 cliArgs,
                 env,
-                `${JSON.stringify({ type: "user", message: { role: "user", content: promptText } })}\n`,
+                userInputLine(compactFirst ? "/compact" : promptText),
                 true,
               )
               if (!ephemeral) bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
@@ -2684,6 +2726,9 @@ export class ClaudeBridgeManager {
             let rl: ReturnType<typeof createInterface> | undefined
             /** Last successful `result` line; the turn ends when the process exits. */
             let pendingResult: any = null
+            let awaitingCompactResult = compactFirst
+            let sawCompactBoundary = false
+            let compactTimer: ReturnType<typeof setTimeout> | undefined
             /** The rate-limit snapshot this turn's own process reported last. */
             let turnRateLimit: ClaudeRateLimitSnapshot | null = null
             let resultGraceTimer: ReturnType<typeof setTimeout> | undefined
@@ -2866,6 +2911,7 @@ export class ClaudeBridgeManager {
 
             const cleanupProc = () => {
               stopped.abort()
+              clearTimeout(compactTimer)
               if (resultGraceTimer) {
                 clearTimeout(resultGraceTimer)
                 resultGraceTimer = undefined
@@ -2949,6 +2995,14 @@ export class ClaudeBridgeManager {
 
             const onAbort = () => {
               teardownTurn("interrupted")
+            }
+
+            const failCompaction = (text: string) => {
+              session.lastError = text
+              translator.finalize("failed")
+              safeEnqueue({ type: "error", error: new Error(text) })
+              safeClose()
+              bridge.killProc(child)
             }
 
             activeCancel = () => {
@@ -3213,6 +3267,10 @@ export class ClaudeBridgeManager {
               }
               options.abortSignal.addEventListener("abort", onAbort, { once: true })
             }
+            if (awaitingCompactResult) {
+              compactTimer = setTimeout(() => failCompaction("Claude Code did not confirm compaction in time. Your message has not been sent."), bridge.compactWaitMs)
+              compactTimer.unref?.()
+            }
 
             child.stderr?.on("data", (chunk: Buffer | string) => {
               stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8")
@@ -3248,6 +3306,30 @@ export class ClaudeBridgeManager {
                 if (msg?.type === "rate_limit_event") {
                   turnRateLimit = parseRateLimitInfo(msg.rate_limit_info) ?? turnRateLimit
                   bridge.recordRateLimit(activeProfile.id, msg.rate_limit_info)
+                  return
+                }
+
+                if (msg?.type === "system" && msg.subtype === "compact_boundary" && msg.compact_metadata?.trigger === "manual") {
+                  sawCompactBoundary = true
+                  if (toCompact) {
+                    session.compactedCheckpoint = toCompact
+                    bridge.updateSettings(activeProfile, sessionID, (entry) => { entry.compactedCheckpoint = toCompact })
+                  }
+                }
+                if (awaitingCompactResult && msg?.type === "result") {
+                  if (msg.is_error || !sawCompactBoundary) {
+                    failCompaction("Claude Code did not complete compaction. Your message has not been sent.")
+                    return
+                  }
+                  clearTimeout(compactTimer)
+                  awaitingCompactResult = false
+                  try {
+                    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
+                    child.stdin.write(userInputLine(promptText), "utf8")
+                  } catch {
+                    failCompaction("Claude Code closed its input before your message could be sent.")
+                  }
+                  armSilence()
                   return
                 }
 
@@ -3432,6 +3514,10 @@ export class ClaudeBridgeManager {
               debugLog?.exit(code)
               if (finished || closed || terminatedExternally) {
                 cleanupProc()
+                return
+              }
+              if (awaitingCompactResult) {
+                failCompaction("Claude Code exited during compaction. Your message has not been sent.")
                 return
               }
               if (pendingResult) {
