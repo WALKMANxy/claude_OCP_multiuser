@@ -525,12 +525,14 @@ export default Plugin.define({
       }),
     )
     hookRegs.push(
-      await ctx.session.hook("context", (input) => {
+      await ctx.session.hook("context", async (input) => {
         if (bridge.hasProfile(input.model.providerID)) {
           sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
           // Marks an unanswered foreign compaction checkpoint inside this request's own
           // prompt, so doStream decides the handoff for exactly this request.
           const profileId = input.model.providerID
+          const restoreCheckpoint = bridge.restoreCheckpointMetadata(input.sessionID, input.messages as any[])
+          if (restoreCheckpoint) await restoreCheckpoint
           annotateForeignCheckpoint(input.messages as any[], profileId, (checkpointId) =>
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )

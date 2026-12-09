@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { ClaudeBridgeManager } from "../src/claude-bridge.js"
+import { CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager } from "../src/claude-bridge.js"
 import plugin from "../src/index.js"
 import { resolveRegistryPath, writeRegistryAtomic } from "../src/registry.js"
 import { ClaudeMultiuserRpc } from "../src/rpc.js"
@@ -168,6 +168,35 @@ afterEach(() => {
 })
 
 describe("plugin hot-reload & RPC lifecycle", () => {
+  test("recovers a matching applied checkpoint's ownership when the context wrapper omits it", async () => {
+    const harness = createHarness({ homeDir: tempRoot })
+    let storedSummary = "speculative digest"
+    harness.mockCtx.session.context = async () => [{
+      type: "compaction", id: "stored-checkpoint", status: "completed", summary: storedSummary,
+      metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-1" } },
+    }]
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const hook = [...harness.activeHooks.values()].find((item) => item.name === "context")!.fn
+      const prompt = () => ({
+        sessionID: "test-checkpoint", model: harness.providers.get("claude1").models[0], tools: {}, messages: [{
+          id: "request-wrapper", role: "user", content: [{
+            type: "text", text: "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>applied digest</summary>\n</conversation-checkpoint>",
+          }],
+        }],
+      })
+      const mismatch = prompt()
+      await hook(mismatch)
+      expect(mismatch.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      storedSummary = "applied digest"
+      const match = prompt()
+      await hook(match)
+      expect(match.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+    } finally {
+      await cleanup?.()
+    }
+  })
+
   test("routes only text steers from this location and tags delivered user messages", async () => {
     const proc = makeFakeProc()
     const harness = createHarness({ homeDir: tempRoot, extraOptions: { spawnFn: () => proc } })
@@ -184,7 +213,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       const input = { sessionID: "steer-events", model, kind: "primary", headers: {}, tools: {}, messages: [
         { id: "original", role: "user", content: [{ type: "text", text: "go" }] },
       ] }
-      hook("context")(input)
+      await hook("context")(input)
       hook("model.request")(input)
       expect(input.messages[0]).toMatchObject({ providerMetadata: { claudeMultiuser: { messageId: "original" } } })
       const sdk = { model, package: model.package, sdk: undefined as any }

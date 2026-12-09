@@ -260,17 +260,17 @@ function latestUserId(options: LanguageModelV3CallOptions): string | undefined {
   return (message && taggedUserId(message)) ?? options.headers?.["x-opencode-user-message-id"]
 }
 
-function readWithin<T>(read: () => Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
-  if (signal.aborted) return Promise.resolve(undefined)
+function readWithin<T>(read: () => Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+  if (signal?.aborted) return Promise.resolve(undefined)
   return new Promise((resolve) => {
     const finish = (value?: T) => {
       clearTimeout(timer)
-      signal.removeEventListener("abort", onAbort)
+      signal?.removeEventListener("abort", onAbort)
       resolve(value)
     }
     const onAbort = () => finish()
     const timer = setTimeout(onAbort, ms)
-    signal.addEventListener("abort", onAbort, { once: true })
+    signal?.addEventListener("abort", onAbort, { once: true })
     void Promise.resolve().then(read).then(finish, onAbort)
   })
 }
@@ -1881,13 +1881,37 @@ export class ClaudeBridgeManager {
     return claudeSessionId ? { profileId, claudeSessionId } : undefined
   }
 
+  /** Some hosts replay only the checkpoint text into model context; ownership is on the stored event. */
+  restoreCheckpointMetadata(sessionID: string, messages: any[]): Promise<void> | undefined {
+    const readContext = this.readSessionContext
+    const index = messages.findLastIndex(isCheckpointMessage)
+    if (!readContext || index < 0) return
+    const checkpoint = messages[index]
+    if (checkpoint.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]) return
+    const text = plainMessageText(checkpoint)
+    const summary = text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
+    return readWithin(() => readContext(sessionID), this.historyReadMs).then((stored) => {
+      const applied = (stored as readonly any[] | undefined)?.findLast((message) =>
+        message?.type === "compaction" && message.status === "completed",
+      )
+      const owner = applied?.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
+      if (owner && applied.id && typeof applied.summary === "string" && applied.summary.trim() === summary) {
+        messages[index] = {
+          ...checkpoint,
+          metadata: { ...checkpoint.metadata, [CLAUDE_COMPACTION_METADATA_KEY]: { ...owner, checkpointId: applied.id } },
+        }
+      }
+    })
+  }
+
   annotateOwnedCheckpoint(profileId: string, sessionID: string, messages: any[]): void {
     const index = messages.findLastIndex(isCheckpointMessage)
     if (index < 0) return
     const message = messages[index]
     const owner = message.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
-    if (owner?.profileId !== profileId || typeof owner.claudeSessionId !== "string" || !message.id) return
-    const id = `${checkpointSessionKey(sessionID, owner.claudeSessionId)}.${createHash("sha256").update(String(message.id)).digest("hex")}`
+    const checkpointId = owner?.checkpointId ?? message.id
+    if (owner?.profileId !== profileId || typeof owner.claudeSessionId !== "string" || !checkpointId) return
+    const id = `${checkpointSessionKey(sessionID, owner.claudeSessionId)}.${createHash("sha256").update(String(checkpointId)).digest("hex")}`
     const content = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }]
     messages[index] = { ...message, content: [...content, { type: "text", text: `\n<!-- claude-own-checkpoint:${id} -->` }] }
   }
