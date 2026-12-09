@@ -580,10 +580,10 @@ export default Plugin.define({
           (!foreignCheckpoint ||
             bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_"))) &&
           lastTurnIsOwnReply(messages, profileId)
-        const claudeSessionId = seenByClaude ? bridge.getStoredClaudeSessionId(profileId, input.sessionID) : null
+        const owner = seenByClaude ? bridge.checkpointOwner(profileId, input.sessionID) : undefined
         input.result = {
           summary: buildCompactionSummary(messages),
-          ...(claudeSessionId ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId, claudeSessionId } } } : {}),
+          ...(owner ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
         }
       }),
     )

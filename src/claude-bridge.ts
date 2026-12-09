@@ -11,6 +11,7 @@ import type {
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, extname, join, resolve } from "node:path"
@@ -192,7 +193,9 @@ interface ManagedSession {
   defaultsPending?: boolean
   lastError: string | null
   activeProc?: ChildProcess
+  starting?: AbortController
   compactedCheckpoint?: string
+  compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
   steeredMessages?: Set<string>
   /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
@@ -472,7 +475,7 @@ const CHECKPOINT_PREFIX = "<conversation-checkpoint>"
 const CHECKPOINT_SUFFIX = "</conversation-checkpoint>"
 const CHECKPOINT_PREAMBLE = "The following is a summary and serialized record of earlier conversation."
 /** The plugin's per-request checkpoint annotation, always its own text part with exactly this shape. */
-const ANNOTATION_PART_RE = /^\n<!-- claude-(foreign|own)-checkpoint:([A-Za-z0-9_-]+) -->$/
+const ANNOTATION_PART_RE = /^\n<!-- claude-(foreign|own)-checkpoint:([A-Za-z0-9_.-]+) -->$/
 
 function annotationId(part: any): string | undefined {
   if (part?.type !== "text" || typeof part.text !== "string") return undefined
@@ -616,6 +619,24 @@ function checkpointAnnotation(prompt: LanguageModelV3Prompt, owner: "foreign" | 
     return match?.[1] === owner ? match[2] : undefined
   }
   return undefined
+}
+
+function checkpointSessionKey(sessionID: string, claudeSessionId: string): string {
+  return createHash("sha256").update(JSON.stringify([sessionID, claudeSessionId])).digest("hex")
+}
+
+function checkpointPath(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): string {
+  return join(profile.configDir, `opencode-compacted-${checkpointSessionKey(sessionID, claudeSessionId)}`)
+}
+
+async function saveCompactedCheckpoint(path: string, checkpoint: string): Promise<void> {
+  const temp = `${path}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temp, checkpoint, { mode: 0o600, flag: "wx" })
+    await rename(temp, path)
+  } catch {
+    await rm(temp, { force: true }).catch(() => {})
+  }
 }
 
 /** True when the most recent conversation message (ignoring local status) is this profile's reply. */
@@ -773,7 +794,6 @@ interface StoredSessionSettings {
   modeExplicit?: boolean
   /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
   handledCheckpoints?: string[]
-  compactedCheckpoint?: string
 }
 
 const MAX_HANDLED_CHECKPOINTS = 50
@@ -785,7 +805,6 @@ function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   if (typeof (v as any).codeMode === "boolean") entry.codeMode = (v as any).codeMode
   if (["auto", "accept-edits", "default", "plan"].includes((v as any).mode)) entry.mode = (v as any).mode
   if ((v as any).modeExplicit === true) entry.modeExplicit = true
-  if (typeof (v as any).compactedCheckpoint === "string") entry.compactedCheckpoint = (v as any).compactedCheckpoint
   const handled = (v as any).handledCheckpoints
   if (Array.isArray(handled)) {
     entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
@@ -801,7 +820,7 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     const out: Record<string, StoredSessionSettings> = {}
     for (const [k, v] of Object.entries(parsed)) {
       const entry = normalizeSessionSettings(v)
-      if (Object.keys(entry).length) out[k] = entry
+      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.mode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
     }
     return out
   } catch {
@@ -1608,6 +1627,7 @@ export class ClaudeBridgeManager {
     const prefix = `${profileId}\0`
     for (const [key, session] of [...this.sessions.entries()]) {
       if (!key.startsWith(prefix)) continue
+      session.starting?.abort()
       if (session.activeProc) {
         const proc = session.activeProc
         session.activeProc = undefined
@@ -1689,7 +1709,7 @@ export class ClaudeBridgeManager {
    * The thread's Claude session, read from the profile's file: another plugin instance (another
    * OpenCode location) may have handed the thread off or reset it since this one last looked.
    */
-  getStoredClaudeSessionId(profileId: string, sessionID: string): string | null {
+  private getStoredClaudeSessionId(profileId: string, sessionID: string): string | null {
     const profile = this.profiles.get(profileId)
     const map = profile ? loadSessionMap(profile.configDir) : this.sessionMaps.get(profileId)
     if (profile && map) this.sessionMaps.set(profileId, map)
@@ -1728,7 +1748,9 @@ export class ClaudeBridgeManager {
     const apply = (current: unknown): StoredSessionSettings | undefined => {
       const entry: StoredSessionSettings = { ...normalizeSessionSettings(current) }
       change(entry)
-      return Object.keys(entry).length ? entry : undefined
+      return entry.chrome === undefined && entry.codeMode === undefined && entry.mode === undefined && !entry.handledCheckpoints?.length
+        ? undefined
+        : entry
     }
     let next = apply(settings[sessionID])
     const written = updateJsonFile(profile.configDir, SESSION_SETTINGS_FILENAME, (onDisk) => {
@@ -1854,14 +1876,18 @@ export class ClaudeBridgeManager {
     })
   }
 
+  checkpointOwner(profileId: string, sessionID: string): { profileId: string; claudeSessionId: string } | undefined {
+    const claudeSessionId = this.sessionMaps.get(profileId)?.[sessionID]
+    return claudeSessionId ? { profileId, claudeSessionId } : undefined
+  }
+
   annotateOwnedCheckpoint(profileId: string, sessionID: string, messages: any[]): void {
     const index = messages.findLastIndex(isCheckpointMessage)
     if (index < 0) return
     const message = messages[index]
     const owner = message.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
-    const claudeSessionId = this.getStoredClaudeSessionId(profileId, sessionID)
-    if (!claudeSessionId || owner?.profileId !== profileId || owner.claudeSessionId !== claudeSessionId || !message.id) return
-    const id = createHash("sha256").update(JSON.stringify([claudeSessionId, message.id])).digest("hex")
+    if (owner?.profileId !== profileId || typeof owner.claudeSessionId !== "string" || !message.id) return
+    const id = `${checkpointSessionKey(sessionID, owner.claudeSessionId)}.${createHash("sha256").update(String(message.id)).digest("hex")}`
     const content = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }]
     messages[index] = { ...message, content: [...content, { type: "text", text: `\n<!-- claude-own-checkpoint:${id} -->` }] }
   }
@@ -1874,7 +1900,6 @@ export class ClaudeBridgeManager {
       delete entry.mode
       delete entry.modeExplicit
       delete entry.handledCheckpoints
-      delete entry.compactedCheckpoint
     })
   }
   /**
@@ -2310,6 +2335,7 @@ export class ClaudeBridgeManager {
     for (const profile of targets) {
       this.abandonRelayTurn(relayKey(profile.id, sessionID), "Interrupted.")
       const session = this.sessions.get(this.sessionKey(profile.id, sessionID))
+      session?.starting?.abort()
       if (!session?.activeProc) continue
       const proc = session.activeProc
       session.activeProc = undefined
@@ -2327,6 +2353,7 @@ export class ClaudeBridgeManager {
     const profile = this.requireProfile(profileId)
     this.interruptSession(sessionID, profile.id)
     const session = this.getOrCreateSession(sessionID, profile)
+    const previousClaudeId = this.getStoredClaudeSessionId(profileId, sessionID)
     session.lastError = null
     session.generation += 1
     this.clearActivity(relayKey(profile.id, sessionID))
@@ -2334,6 +2361,12 @@ export class ClaudeBridgeManager {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
     session.steeredMessages?.clear()
+    session.compactedCheckpoint = undefined
+    if (previousClaudeId) {
+      void (session.compactWrite ?? Promise.resolve()).then(() =>
+        rm(checkpointPath(profile, sessionID, previousClaudeId), { force: true }).catch(() => {}),
+      )
+    }
     // A new Claude session gets a new relay token.
     this.relay.revokeSession(relayKey(profile.id, sessionID))
     return this.getState(sessionID, profile.id)
@@ -2436,6 +2469,13 @@ export class ClaudeBridgeManager {
   deleteSession(sessionID: string): void {
     for (const profile of this.profileList) {
       this.interruptSession(sessionID, profile.id)
+      const session = this.sessions.get(this.sessionKey(profile.id, sessionID))
+      const claudeSessionId = this.getStoredClaudeSessionId(profile.id, sessionID)
+      if (claudeSessionId) {
+        void (session?.compactWrite ?? Promise.resolve()).then(() =>
+          rm(checkpointPath(profile, sessionID, claudeSessionId), { force: true }).catch(() => {}),
+        )
+      }
       this.clearStoredClaudeSessionId(profile, sessionID)
       this.clearSettings(profile, sessionID)
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
@@ -2456,6 +2496,7 @@ export class ClaudeBridgeManager {
     const procs = [...this.activeProcs]
     this.activeProcs.clear()
     for (const session of this.sessions.values()) {
+      session.starting?.abort()
       session.activeProc = undefined
     }
     // Turns first (each says why it stopped), then whatever relayed turns remain.
@@ -2609,6 +2650,41 @@ export class ClaudeBridgeManager {
         // arrives (it replaces it), so a handoff that fails early loses nothing.
         if (resumeSessionId && needsHandoff) resumeSessionId = null
 
+        const startup = new AbortController()
+        if (!ephemeral) {
+          session.starting?.abort()
+          session.starting = startup
+        }
+        const startupStatus = () => {
+          options.abortSignal?.throwIfAborted()
+          if (bridge.disposed) return localStatusReply("Claude multiuser plugin was disabled or reloaded. Send a new message to continue.", "plugin_disposed")
+          if (bridge.sessions.get(bridge.sessionKey(activeProfile.id, sessionID)) !== session ||
+              bridge.profiles.get(activeProfile.id)?.configDir !== activeProfile.configDir) {
+            return localStatusReply("This session was closed.", "session_closed")
+          }
+          if (session.generation !== startGeneration) {
+            return localStatusReply("This session was reset. Send your message again to start fresh.", "session_reset")
+          }
+          if (startup.signal.aborted) {
+            return localStatusReply("This Claude request was interrupted before it started.", "startup_interrupted")
+          }
+        }
+        const checkpoint = resumeSessionId ? checkpointAnnotation(promptMessages, "own") : undefined
+        let toCompact: string | undefined
+        let compactPath: string | undefined
+        if (checkpoint && resumeSessionId && checkpoint.startsWith(`${checkpointSessionKey(sessionID, resumeSessionId)}.`) &&
+            session.compactedCheckpoint !== checkpoint) {
+          const path = checkpointPath(activeProfile, sessionID, resumeSessionId)
+          const signal = options.abortSignal ? AbortSignal.any([startup.signal, options.abortSignal]) : startup.signal
+          const compacted = await readWithin(() => readFile(path, { encoding: "utf8", signal }), bridge.historyReadMs, signal)
+          const stopped = startupStatus()
+          if (stopped) return stopped
+          if (compacted !== checkpoint) {
+            toCompact = checkpoint
+            compactPath = path
+          }
+        }
+
         const effectiveMode: ClaudeApprovalMode = session.modeExplicit
           ? session.mode
           : agent === "plan"
@@ -2641,18 +2717,11 @@ export class ClaudeBridgeManager {
           }
           // The plugin may have been reloaded, or the thread or profile removed, while the relay
           // started: check before minting a token or writing its config file.
-          if (bridge.disposed) {
-            return localStatusReply("Claude multiuser plugin was disabled or reloaded. Send a new message to continue.", "plugin_disposed")
-          }
-          if (bridge.sessions.get(bridge.sessionKey(activeProfile.id, sessionID)) !== session || bridge.profiles.get(activeProfile.id)?.configDir !== activeProfile.configDir) {
-            return localStatusReply("This session was closed.", "session_closed")
-          }
+          const stopped = startupStatus()
+          if (stopped) return stopped
           // Reset while the relay started (here, or by another plugin instance): this turn
           // chose its --resume before the reset.
-          if (
-            session.generation !== startGeneration ||
-            (resumeSessionId !== null && bridge.getStoredClaudeSessionId(activeProfile.id, sessionID) !== resumeSessionId)
-          ) {
+          if (resumeSessionId !== null && bridge.getStoredClaudeSessionId(activeProfile.id, sessionID) !== resumeSessionId) {
             return localStatusReply("This session was reset. Send your message again to start fresh.", "session_reset")
           }
           try {
@@ -2684,12 +2753,6 @@ export class ClaudeBridgeManager {
                 savedAttachments = true
               }),
         })
-        const checkpoint = resumeSessionId ? checkpointAnnotation(promptMessages, "own") : undefined
-        const toCompact = checkpoint &&
-          session.compactedCheckpoint !== checkpoint &&
-          loadSessionSettings(activeProfile.configDir)[sessionID]?.compactedCheckpoint !== checkpoint
-          ? checkpoint
-          : undefined
         const compactFirst = Boolean(toCompact && !/^\/compact(?:\s|$)/i.test(promptText))
 
         // The prompt goes over stdin (see spawnClaude), never on the command line.
@@ -2747,6 +2810,7 @@ export class ClaudeBridgeManager {
         let cancelStep: ((owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void) | undefined
         let firstStep: ReadableStreamDefaultController<LanguageModelV3StreamPart>
         const relayActive = relayConfigPath !== null
+        if (session.starting === startup) session.starting = undefined
 
         const stream = new ReadableStream<LanguageModelV3StreamPart>({
           start(controller) {
@@ -3499,9 +3563,11 @@ export class ClaudeBridgeManager {
 
                 if (msg?.type === "system" && msg.subtype === "compact_boundary" && msg.compact_metadata?.trigger === "manual") {
                   sawCompactBoundary = true
-                  if (toCompact) {
+                  if (toCompact && compactPath && session.compactedCheckpoint !== toCompact) {
                     session.compactedCheckpoint = toCompact
-                    bridge.updateSettings(activeProfile, sessionID, (entry) => { entry.compactedCheckpoint = toCompact })
+                    const path = compactPath
+                    const checkpoint = toCompact
+                    session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(path, checkpoint))
                   }
                 }
                 if (awaitingCompactResult && msg?.type === "result") {

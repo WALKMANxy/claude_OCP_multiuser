@@ -659,6 +659,28 @@ const own = (text: string) => ({
 const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 
 describe("compaction checkpoints", () => {
+  test("a reset cancels the startup checkpoint read before it can spawn Claude", async () => {
+    const { bridge, procs } = makeBridge(() => {}, { platform: "linux" })
+    const sessionID = "s-reset-during-checkpoint-read"
+    const headers = { "x-opencode-session-id": sessionID }
+    const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    try {
+      const current = await lm.doStream({ headers, prompt: userPrompt("go") } as any)
+      line(procs[0], { type: "system", subtype: "init", session_id: "cs-reset" })
+      exit(procs[0])
+      await readAll(current.stream)
+      const prompt = [...userPrompt("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>"), ...userPrompt("next")]
+      Object.assign(prompt[0], { id: "cp1", metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-reset" } } })
+      bridge.annotateOwnedCheckpoint("claude1", sessionID, prompt)
+      const starting = lm.doStream({ headers, prompt } as any)
+      bridge.resetSession(sessionID, "claude1")
+      expect(procs).toHaveLength(1)
+      expect((await readAll((await starting).stream)).at(-1)?.finishReason.raw).toBe("session_reset")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
   for (const outcome of ["success", "timeout", "stop", "reset"] as const) {
     test(`compacts on the resumed process before sending the new request (${outcome})`, async () => {
       const { bridge, procs, spawns } = makeBridge(() => {}, { compactWaitMs: 30, platform: "linux" })
