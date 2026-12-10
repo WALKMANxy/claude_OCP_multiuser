@@ -167,7 +167,11 @@ Each OpenCode thread maps to one Claude Code session per profile in `<configDir>
 
 Each turn reports the last API call's input as the context size. Claude Code's own `result` usage sums every call in a turn, which inflated tool-heavy turns and could trigger unnecessary OpenCode compactions.
 
-Claude Code keeps the full context in its resumable session and compacts it itself (`autoCompactWindow`). OpenCode compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch to another model) and never spend quota or touch the Claude session.
+Each profile reports its `autoCompactWindow` to OpenCode as the model's context window (kept between 100k and 1M, as Claude Code does), so OpenCode's meter and its compaction trigger follow the point where Claude Code compacts.
+
+Claude Code keeps the full context in its resumable session and compacts it itself (`autoCompactWindow`). OpenCode's compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch to another model), without a model call. Once OpenCode applies that checkpoint, the next turn first has Claude Code compact its session (`/compact`, shown as "Compacting context…"), once per checkpoint, then sends your message. If Claude Code can't confirm the compaction, your message goes ahead anyway. A turn waiting for OpenCode tool results keeps them when a compaction hides them from the chat.
+
+Send now: a text message you send while Claude is working goes to Claude Code at once, and Claude answers it in the same turn. This works with or without OpenCode tools. The reply step ends at the next point where no tool call is open, so your message shows where Claude read it, and Claude's answer continues after it. Messages with files, skills or agents wait for OpenCode's usual delivery.
 
 Titles and one-off generations run in a separate, non-persisted `claude -p` process (titles on Haiku) with a 5-minute prompt-cache TTL, so they never enter or interrupt the resumable session and never pay the 1-hour cache-write rate.
 

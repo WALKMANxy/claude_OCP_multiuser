@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Send now: a text message sent while Claude is working goes to Claude Code at once and is answered in the same turn, with or without OpenCode tools. The message shows in the chat where Claude read it, even when it arrives during a long command. Switching it to queue after Claude took it continues the same turn.
+- Claude Code compacts its own session where OpenCode compacted: once OpenCode applies its checkpoint, the next turn first runs `/compact` (shown as "Compacting context…"), once per checkpoint. If that fails or times out, your message still goes ahead.
+
+### Changed
+- Each profile reports its `autoCompactWindow` as the model's context window, so OpenCode's meter and compaction trigger follow Claude Code's own compaction point, and the meter uses the size after a compaction.
+
+### Fixed
+- OpenCode tool results are no longer lost when a compaction hides them while Claude waits for them. They are recovered from the chat's history, failures stay failures, and Claude is warned before any lost result is retried.
+- An OpenCode tool call made while Claude's own tool is still running goes to OpenCode at once. Before, it waited and failed after two minutes, so a subagent started next to a long command never ran.
+- After a plugin reload, the plugin recovers from storage which chat a compaction checkpoint belongs to, and Stop still works while that is being read.
+
 ## 0.4.3 (2026-12-06)
 
 ### Fixed
