@@ -207,6 +207,11 @@ interface ManagedSession {
   lastError: string | null
   activeProc?: ChildProcess
   starting?: AbortController
+  /**
+   * The parked process the user chose to keep when a settings change would have restarted it:
+   * later requests go to it with the settings it has, until it ends.
+   */
+  keptProcess?: object
   attemptedCheckpoint?: string
   compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
@@ -246,6 +251,8 @@ interface RelayTurnHandle {
    * the chat is idle, and the next request can talk to the same process.
    */
   readonly parked: boolean
+  /** Claude Code lists background tasks still running (commands, subagents). */
+  readonly backgroundRunning: boolean
   /** The spawn arguments (minus the session to resume) the parked process was started with. */
   readonly spawnKey: string
   /** The user stopped the request: interrupts Claude's run and keeps the process (and its background work) when background work is running. */
@@ -266,7 +273,7 @@ interface RelayTurnHandle {
     userText: string | undefined,
     abortSignal: AbortSignal | undefined,
     options: LanguageModelV3CallOptions,
-    settings?: { readonly model: string; readonly mode: string },
+    settings?: { readonly model: string; readonly mode?: string },
   ): ReadableStream<LanguageModelV3StreamPart>
 
   /**
@@ -489,6 +496,12 @@ export function canonicalJson(value: unknown): string {
 
 /** An unanswered "use your browser?" prompt counts as "not now" after this long. */
 export const BROWSER_REQUEST_TIMEOUT_MS = 5 * 60_000
+/** How long the "restart and stop background work?" question waits; no answer keeps the work. */
+export const RESTART_QUESTION_MS = 5 * 60_000
+/** Shown in a reply the kept process answered instead of a new one. */
+export const KEPT_PROCESS_NOTICE =
+  "Answered by the Claude Code that is running your background work, with its current settings. " +
+  "Your new effort, approval mode or tools apply once that work has finished (or after Reset session)."
 
 /** Live subagent status goes to the GUI at most this often per chat. */
 export const ACTIVITY_EMIT_INTERVAL_MS = 1_000
@@ -608,6 +621,27 @@ export function silenceNotice(activity: readonly SubagentActivity[], silentMs: n
     "send /btw with your question; to end this answer, press Stop."
   )
 }
+/** `stream` with a local notice right after its start. */
+function withLeadingNotice(
+  stream: ReadableStream<LanguageModelV3StreamPart>,
+  id: string,
+  notice: string,
+  meta: Record<string, Record<string, unknown>>,
+): ReadableStream<LanguageModelV3StreamPart> {
+  let noticed = false
+  return stream.pipeThrough(
+    new TransformStream<LanguageModelV3StreamPart, LanguageModelV3StreamPart>({
+      transform(part, out) {
+        out.enqueue(part)
+        if (noticed || part.type !== "stream-start") return
+        noticed = true
+        out.enqueue({ type: "text-start", id, providerMetadata: meta as any })
+        out.enqueue({ type: "text-delta", id, delta: notice, providerMetadata: meta as any })
+        out.enqueue({ type: "text-end", id, providerMetadata: meta as any })
+      },
+    }),
+  )
+}
 const SILENCE_NOTICE_RE =
   /^(?:No output from Claude Code for [^\n]{1,20}\.[\s\S]{0,600}press Stop\.|Claude Code produced no output for [^\n]{1,20}, so this answer was stopped\.)$/
 /** Notices the bridge appends to a reply; recognised by text when a model switch stripped their metadata. */
@@ -637,7 +671,8 @@ function isLocalNoticePart(part: any, profileId?: string): boolean {
   if (part?.type !== "text" || typeof part.text !== "string") return false
   const text = part.text.trim()
   return text === PLUGIN_RELOAD_NOTICE || text === COMPACTION_FAILED_NOTICE ||
-    text === COMPACTION_TIMEOUT_NOTICE || LIMIT_NOTICE_RE.test(text) || SILENCE_NOTICE_RE.test(text)
+    text === COMPACTION_TIMEOUT_NOTICE || LIMIT_NOTICE_RE.test(text) || SILENCE_NOTICE_RE.test(text) ||
+    text === KEPT_PROCESS_NOTICE
 }
 
 /**
@@ -2363,6 +2398,50 @@ export class ClaudeBridgeManager {
    * Chrome from the user's next message (Claude Code loads browser tools only at start). An
    * unanswered prompt counts as "not now" after a while, so unattended runs don't hang.
    */
+  /**
+   * Asks whether a message that needs a new Claude Code process may stop the background work
+   * running now. "keep" when declined, unanswered or the request was stopped.
+   */
+  async askRestart(sessionID: string, running: readonly SubagentActivity[], signal?: AbortSignal): Promise<"restart" | "keep"> {
+    if (!this.assertPermission) return "restart"
+    const requestId = randomUUID()
+    const now = Date.now()
+    const listed = running
+      .slice(0, 5)
+      .map((item) => `${oneLine(item.description || item.label, 80)} (running ${formatDuration(now - item.startedAt)})`)
+    const resources = listed.length > 0 ? listed : ["Claude Code's background work"]
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      this.assertPermission({
+        sessionID,
+        action: "claude.restart",
+        resources,
+        // Nothing to save: each restart stops different work.
+        metadata: {
+          claudeApprovalId: requestId,
+          reason:
+            "This message needs a new Claude Code process (its effort, approval mode, tools or attachments changed), which stops the background work listed. Reject to keep it running: the message is then answered with the current settings.",
+        },
+        source: { type: "tool", messageID: `claude-restart-${requestId}`, id: requestId },
+      }).then(
+        () => "restart" as const,
+        () => "keep" as const,
+      ),
+      new Promise<"keep">((resolve) => {
+        timer = setTimeout(() => resolve("keep"), RESTART_QUESTION_MS)
+        timer.unref?.()
+      }),
+      new Promise<"keep">((resolve) => {
+        if (!signal) return
+        if (signal.aborted) resolve("keep")
+        signal.addEventListener("abort", () => resolve("keep"), { once: true })
+      }),
+    ])
+    if (timer) clearTimeout(timer)
+    if (outcome === "keep") void this.cancelPermission?.(sessionID, requestId)?.catch(() => {})
+    return outcome
+  }
+
   private async handleBrowserRequest(key: string, args: unknown, signal: AbortSignal, turn: RelayTurnHandle): Promise<McpCallToolResult> {
     const text = (t: string): McpCallToolResult => ({ content: [{ type: "text", text: t }] })
     const profileId = key.slice(0, key.indexOf("|"))
@@ -3254,7 +3333,30 @@ export class ClaudeBridgeManager {
             if (session.starting === startup) session.starting = undefined
             return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings) }
           }
-          restartNotice = Boolean(parkedTurn?.parked)
+          // A change that needs a new process would stop the background work running now: the
+          // user decides (once per process). Kept, the request goes to it with its own settings.
+          if (parkedTurn?.parked && !needsHandoff && !toCompact) {
+            const key = relayKey(activeProfile.id, sessionID)
+            const running = bridge.getActivity(sessionID, activeProfile.id)
+            const keep =
+              session.keptProcess === parkedTurn ||
+              (parkedTurn.backgroundRunning && (await bridge.askRestart(sessionID, running, AbortSignal.any([startup.signal, ...(options.abortSignal ? [options.abortSignal] : [])]))) === "keep")
+            const status = startupStatus()
+            if (status) return status
+            if (keep && bridge.relayTurns.get(key) === parkedTurn && parkedTurn.parked) {
+              session.keptProcess = parkedTurn
+              if (session.starting === startup) session.starting = undefined
+              return {
+                stream: withLeadingNotice(
+                  parkedTurn.resumeParked(promptText, options.abortSignal, options, { model: liveSettings.model }),
+                  `kept-${randomUUID()}`,
+                  KEPT_PROCESS_NOTICE,
+                  localStatusMeta,
+                ),
+              }
+            }
+          }
+          restartNotice = Boolean(parkedTurn?.parked && parkedTurn.backgroundRunning)
           // This request's own startup must not be aborted by the interrupt.
           const own = session.starting
           session.starting = undefined
@@ -3829,6 +3931,9 @@ export class ClaudeBridgeManager {
               get ended() {
                 return closed
               },
+              get backgroundRunning() {
+                return !closed && !translator.backgroundIdle
+              },
               get parked() {
                 return parked && !closed && !inputClosed
               },
@@ -3916,7 +4021,7 @@ export class ClaudeBridgeManager {
                           child.stdin.write(controlLine({ subtype: "set_model", model: settings.model }, id), "utf8")
                           liveSettings.model = settings.model
                         }
-                        if (settings && settings.mode !== liveSettings.mode) {
+                        if (settings?.mode !== undefined && settings.mode !== liveSettings.mode) {
                           const id = `oc-${randomUUID()}`
                           const previous = liveSettings.mode
                           const wanted = settings.mode

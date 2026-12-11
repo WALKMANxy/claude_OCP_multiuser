@@ -332,6 +332,67 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
+  test("a settings change asks before stopping background work; declined, the running process answers", async () => {
+    const asked: any[] = []
+    const { bridge, procs, killed, model, request } = setup({
+      assertPermission: async (input: any) => {
+        asked.push(input)
+        throw new Error("rejected")
+      },
+    })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "task_started", task_id: "B", tool_use_id: "tu-srv", task_type: "local_bash", is_backgrounded: true, description: "npm run dev" })
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model().doStream(request("again", "high"))).stream)
+    await tick()
+    expect(asked).toHaveLength(1)
+    expect(asked[0].action).toBe("claude.restart")
+    expect(asked[0].resources.join(" ")).toContain("npm run dev")
+    // No new process, nothing killed: the message went to the running one.
+    expect(procs).toHaveLength(1)
+    expect(killed).toHaveLength(0)
+    expect(procs[0].written.join("")).toContain("again")
+    line(procs[0], result("ok"))
+    const parts = await second
+    expect(textOf(parts)).toContain("Answered by the Claude Code that is running your background work")
+    expect(textOf(parts)).not.toContain("background work was stopped")
+    // Asked once per process: the next message with the same change goes there too.
+    const third = drain((await model().doStream(request("and again", "high"))).stream)
+    await tick()
+    expect(asked).toHaveLength(1)
+    expect(procs).toHaveLength(1)
+    line(procs[0], result("ok2"))
+    await third
+    bridge.disposeAll()
+  })
+
+  test("a settings change the user allows restarts Claude Code and says what was stopped", async () => {
+    const asked: any[] = []
+    const { bridge, procs, killed, model, request } = setup({
+      assertPermission: async (input: any) => {
+        asked.push(input)
+      },
+    })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model().doStream(request("again", "high"))).stream)
+    await tick()
+    expect(asked).toHaveLength(1)
+    expect(procs).toHaveLength(2)
+    expect(killed.length).toBeGreaterThan(0)
+    line(procs[1], result("ok"))
+    procs[1].stdout.end()
+    procs[1].emit("close", 0)
+    expect(textOf(await second)).toContain("background work was stopped")
+    bridge.disposeAll()
+  })
+
   test("the first request's abort signal firing after the park doesn't stop the process", async () => {
     const { bridge, procs, killed, model } = setup()
     const abort = new AbortController()
