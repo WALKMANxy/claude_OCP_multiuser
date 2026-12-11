@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { BACKGROUND_WAKE_TEXT, ClaudeBridgeManager, parseSideQuestion } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, ClaudeBridgeManager, RELAY_WAKE_TEXT, parseSideQuestion } from "../src/claude-bridge.js"
 
 function makeProc() {
   const proc = new EventEmitter() as any
@@ -750,8 +750,51 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
-  test("a parked process answers an OpenCode tool call from background work at once, instead of hanging", async () => {
-    const { bridge, procs, killed, model, request } = setup()
+  test("an OpenCode tool call from background work wakes the idle chat, runs there, and the chat goes idle again", async () => {
+    const { bridge, procs, killed, wakes, model, request } = setup()
+    bridge.updateToolSnapshot("claude1", "s-park", { subagent: { description: "Run an OpenCode subagent.", input: { type: "object", properties: { prompt: { type: "string" } } } } })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(procs[0], result("Launched."))
+    await first
+    let answered: any
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    pending.then((value: any) => (answered = value))
+    await tick()
+    expect(answered).toBeUndefined()
+    expect(wakes).toEqual([["s-park", RELAY_WAKE_TEXT]])
+    // The woken turn carries the call as a regular OpenCode tool call.
+    const woken = await drain((await model().doStream(request(RELAY_WAKE_TEXT))).stream)
+    const call = woken.find((p) => p.type === "tool-call")
+    expect(call).toMatchObject({ toolName: "subagent" })
+    expect(woken.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
+    expect(procs[0].written.join("")).not.toContain(RELAY_WAKE_TEXT)
+    // OpenCode ran it: the result goes back to the background subagent, and the turn ends.
+    const next = await drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: [
+        ...userPrompt(RELAY_WAKE_TEXT),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "subagent", input: { prompt: "x" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "subagent", output: { type: "text", value: "subagent answer" } }] },
+      ],
+    } as any)).stream)
+    expect(await pending).toMatchObject({ isError: false, content: [{ text: "subagent answer" }] })
+    expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" } })
+    // Idle again, same process: the next message goes to it.
+    expect(procs).toHaveLength(1)
+    expect(killed).toHaveLength(0)
+    const later = drain((await model().doStream(request("status?"))).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("status?")
+    line(procs[0], result("all good"))
+    await later
+    bridge.disposeAll()
+  })
+
+  test("without a way to wake the chat, background work's OpenCode tool call is answered at once", async () => {
+    const { bridge, procs, killed, model, request } = setup({ wakeSession: undefined })
     bridge.updateToolSnapshot("claude1", "s-park", { subagent: { description: "Run an OpenCode subagent.", input: { type: "object", properties: { prompt: { type: "string" } } } } })
     const first = drain((await model().doStream(request("go"))).stream)
     await tick()

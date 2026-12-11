@@ -478,6 +478,8 @@ function controlLine(request: Record<string, unknown>, id = `oc-${randomUUID()}`
 /** The message that wakes an idle chat when background work finishes and Claude Code reacts. */
 export const BACKGROUND_WAKE_TEXT = "Background work Claude Code started has finished. Its follow-up is below."
 /** The wake-up text of 0.4.5, still in older chats' history. */
+/** The message that wakes an idle chat when Claude Code's background work calls an OpenCode tool. */
+export const RELAY_WAKE_TEXT = "Claude Code's background work is using an OpenCode tool. It runs below."
 const LEGACY_WAKE_TEXTS: ReadonlySet<string> = new Set([
   "A background command Claude Code started has finished. Its follow-up is below.",
 ])
@@ -3063,7 +3065,7 @@ export class ClaudeBridgeManager {
         const isWakeMessage = (message: any) => {
           if (message?.role !== "user") return false
           const text = plainMessageText(message)
-          return text === BACKGROUND_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
+          return text === BACKGROUND_WAKE_TEXT || text === RELAY_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
         }
         const rawTail = rawPrompt
           .slice(rawPrompt.findLastIndex((m: any) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m)) + 1)
@@ -3446,6 +3448,11 @@ export class ClaudeBridgeManager {
             let parked = false
             let parkedTimer: ReturnType<typeof setTimeout> | undefined
             let wakeRequested = false
+            /**
+             * The chat was woken only to run OpenCode tools a background subagent called: no main
+             * run is going on, so once those calls are answered the chat goes idle again.
+             */
+            let relayWake = false
             let parkedIdleTimer: ReturnType<typeof setTimeout> | undefined
             /** Switch requests sent to the running process, by id, so a refusal can be shown. */
             const controlNotes = new Map<string, { readonly what: string; readonly undo: () => void }>()
@@ -4008,6 +4015,9 @@ export class ClaudeBridgeManager {
                       return
                     }
                     abortSignal?.addEventListener("abort", onAbort, { once: true })
+                    // Calls background work made while the chat was idle run in this turn.
+                    if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
+                    if (userText !== undefined) relayWake = false
                     if (userText !== undefined) {
                       try {
                         if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
@@ -4192,14 +4202,23 @@ export class ClaudeBridgeManager {
                     waiting: true,
                     resolve,
                   }
-                  if (parked && !ctrl) {
-                    // Background work calling while the chat is idle: no OpenCode turn can run it.
-                    // TODO(session host): route it through a woken turn once runs are tracked.
-                    resolve(relayError("OpenCode tools can't be used by background work while the chat is idle. Use Claude Code's own tools, or report back so the user can ask in the chat."))
-                    return
-                  }
                   watch(pending)
                   relayPending.set(id, pending)
+                  if (parked && !ctrl) {
+                    // Background work calling while the chat is idle: the chat is woken, and the
+                    // woken turn runs the call like any other relayed one.
+                    if (!bridge.wakeSession) {
+                      pending.resolved = true
+                      pending.cleanup?.()
+                      relayPending.delete(id)
+                      resolve(relayError("OpenCode tools can't be used by background work while the chat is idle. Use Claude Code's own tools, or report back so the user can ask in the chat."))
+                      return
+                    }
+                    relayWake = true
+                    requestWake(RELAY_WAKE_TEXT)
+                    armParkedTimer()
+                    return
+                  }
                   scheduleFlush()
                 })
               },
@@ -4230,6 +4249,14 @@ export class ClaudeBridgeManager {
                   if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
                   if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
                   handOver()
+                  if (relayWake && ctrl && !pendingResult && relayPending.size === 0 && dispatched.size === 0) {
+                    // Woken only for background work's OpenCode tools, now answered: idle again.
+                    relayWake = false
+                    const current = ctrl
+                    translator.closeOpenBlocks()
+                    safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" }, usage: stepUsage(undefined), providerMetadata: profileMeta })
+                    enterParked(current)
+                  }
                 }
                 return new ReadableStream<LanguageModelV3StreamPart>({
                   start(next) { serial(() => {
@@ -4444,6 +4471,8 @@ export class ClaudeBridgeManager {
                   // Claude Code reacts on its own (background work finished) while the chat
                   // is idle: the chat runs a turn to show it.
                   if (parked && !ctrl && rerun) requestWake()
+                  // The main agent runs again: the turn ends with its result, as usual.
+                  if (rerun) relayWake = false
                   if (pendingResult && rerun) {
                     // More output after a result (e.g. the main agent re-running after a
                     // background subagent finished): keep streaming until the process exits.
@@ -4649,23 +4678,26 @@ export class ClaudeBridgeManager {
             const armParkedTimer = () => {
               clearTimeout(parkedTimer)
               parkedTimer = setTimeout(() => serial(() => {
-                // Waiting on the user (an approval prompt) isn't quiet.
+                // Waiting on the user (an approval prompt) or on OpenCode (a relayed tool) isn't quiet.
                 if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armParkedTimer()
+                if ([...relayPending.values()].some((p) => !p.resolved)) return armParkedTimer()
                 relayHandle.abandon("Claude Code was stopped: its background work went quiet for too long.")
               }), bridge.parkedIdleMs)
               parkedTimer.unref?.()
             }
 
             /** Wakes the idle chat once to show what Claude Code produced on its own. */
-            const requestWake = () => {
+            const requestWake = (text = BACKGROUND_WAKE_TEXT) => {
               if (wakeRequested) return
               // Without a way to wake the chat, the output waits for its next message.
               wakeRequested = Boolean(bridge.wakeSession)
               // A wake that failed is tried again on Claude Code's next output, not in a loop.
-              void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {
+              void bridge.wakeSession?.(sessionID, text)?.catch(() => {
                 const retry = setTimeout(() => serial(() => {
                   if (!parked || ctrl) return
                   wakeRequested = false
+                  // A relayed call is still waiting: it needs the chat, so ask again.
+                  if (relayWake && [...relayPending.values()].some((p) => !p.resolved)) return requestWake(RELAY_WAKE_TEXT)
                   watchParked()
                 }), 30_000)
                 retry.unref?.()
