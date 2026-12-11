@@ -1104,6 +1104,11 @@ export function isCliSlashCommand(text: string): boolean {
 /** Blank line between paragraphs of plugin text. */
 const PARA = String.fromCharCode(10, 10)
 
+/** sideQuestion() errors meaning the process couldn't take the question at all. */
+const NOT_RUNNING_SIDE_ERRORS: ReadonlySet<string> = new Set(["Claude Code is not running.", "Claude Code closed its input."])
+/** How long a reply's end waits for side answers spliced into it before saying they're late. */
+const SIDE_SPLICE_WAIT_MS = 20_000
+
 /** How long a side question (/btw) may take before the chat stops waiting for it. */
 export const SIDE_QUESTION_MS = 180_000
 
@@ -2812,7 +2817,9 @@ export class ClaudeBridgeManager {
         const live = bridge.relayTurns.get(key)
         const fork = () => bridge.forkSideQuestion(activeProfile, sessionID, modelID, question, options.abortSignal)
         // A process that has just closed its input can't answer: a one-off copy does.
-        return live && !live.ended ? live.sideQuestion(question).catch(fork) : fork()
+        if (!live || live.ended) return fork()
+        return live.sideQuestion(question).catch((err) =>
+          err instanceof Error && NOT_RUNNING_SIDE_ERRORS.has(err.message) ? fork() : Promise.reject(err))
       }
       const usage = "Ask with /btw followed by your question. It's answered beside the conversation, without interrupting Claude."
       const answers: Array<{ readonly question: string; readonly answer: Promise<string> }> = []
@@ -2877,15 +2884,30 @@ export class ClaudeBridgeManager {
         controller.enqueue({ type: "text-delta", id, delta: text, providerMetadata: localStatusMeta })
         controller.enqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
       }
+      /** Every answer not shown yet; one still out after SIDE_SPLICE_WAIT_MS says so instead of holding the reply. */
+      const flushAll = async (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => {
+        for (; next < answers.length; next++) {
+          let late: ReturnType<typeof setTimeout> | undefined
+          const text = await Promise.race([
+            answers[next].answer.then((answer) => sideAnswerText(answers[next].question, answer, true)),
+            new Promise<string>((resolve) => {
+              late = setTimeout(() => resolve(sideAnswerText(answers[next].question, "Claude hasn't answered this side question yet. Ask again in a moment.", true)), SIDE_SPLICE_WAIT_MS)
+            }),
+          ])
+          clearTimeout(late)
+          emit(controller, text)
+        }
+      }
       return new ReadableStream<LanguageModelV3StreamPart>({
         async pull(controller) {
           const { done, value } = await reader.read()
           if (done) {
+            if (open === 0) await flushAll(controller)
             controller.close()
             return
           }
           if (value.type === "finish") {
-            for (; next < answers.length; next++) emit(controller, sideAnswerText(answers[next].question, await answers[next].answer, true))
+            await flushAll(controller)
           } else if (open === 0 && value.type !== "stream-start") {
             while (next < answers.length && ready[next] !== undefined) emit(controller, ready[next++]!)
           }
@@ -3953,9 +3975,9 @@ export class ClaudeBridgeManager {
                   if (answers.size > MAX_STEER_IDS) answers.delete(answers.keys().next().value!)
                   // Shown in the reply now if it's still streaming; otherwise when OpenCode delivers the message.
                   void entry.answer.then((reply) => serial(() => {
-                    // Attached: shown now. Between Code Mode steps: buffered for the next one. Parked
-                    // (the reply is over): OpenCode's delivery of the message shows it.
-                    if (entry.shown || closed || (!ctrl && (parked || !dispatched.size))) return
+                    // Attached: shown now. Between steps (a Code Mode round, a send-now handover):
+                    // buffered for the next one. Parked (the reply is over): OpenCode's delivery shows it.
+                    if (entry.shown || closed || (!ctrl && parked)) return
                     entry.shown = true
                     translator.closeOpenBlocks()
                     const blockId = `text-btw-${++blockCounter}`
