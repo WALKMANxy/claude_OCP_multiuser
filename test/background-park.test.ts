@@ -793,6 +793,157 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
+  const SUBAGENT_TOOL = { subagent: { description: "Run an OpenCode subagent.", input: { type: "object", properties: { prompt: { type: "string" } } } } }
+  /** A parked chat with a background subagent; Code Mode tools available. */
+  const parkedWithAgent = async () => {
+    const ctx = setup()
+    ctx.bridge.updateToolSnapshot("claude1", "s-park", SUBAGENT_TOOL)
+    const first = drain((await ctx.model().doStream(ctx.request("go"))).stream)
+    await tick()
+    line(ctx.procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(ctx.procs[0], result("Launched."))
+    await first
+    return ctx
+  }
+  const continuation = (callId: string, extra: any[] = []) => ({
+    headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+    prompt: [
+      ...userPrompt(RELAY_WAKE_TEXT),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "subagent", input: { prompt: "x" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: callId, toolName: "subagent", output: { type: "text", value: "subagent answer" } }] },
+      ...extra,
+    ],
+  }) as any
+
+  test("an OpenCode tool call during Claude's own run after a wake doesn't cut that run short", async () => {
+    const { bridge, procs, wakes, model, request } = await parkedWithAgent()
+    // The subagent finished: Claude Code reacts on its own, and that run calls an OpenCode tool.
+    line(procs[0], { type: "system", subtype: "init" })
+    await tick()
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    await tick()
+    expect(wakes).toEqual([["s-park", BACKGROUND_WAKE_TEXT]])
+    const woken = await drain((await model().doStream(request(BACKGROUND_WAKE_TEXT))).stream)
+    const call = woken.find((p) => p.type === "tool-call")
+    expect(call).toBeDefined()
+    const next = drain((await model().doStream(continuation(call.toolCallId))).stream)
+    expect(await pending).toMatchObject({ isError: false })
+    await tick()
+    for (const part of text("Report: all done.")) line(procs[0], part)
+    line(procs[0], result("Report: all done."))
+    const parts = await next
+    expect(parts.at(-1)?.finishReason?.raw).not.toBe("background_relay")
+    expect(textOf(parts)).toContain("Report: all done.")
+    expect(wakes).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
+  test("a call withdrawn before the chat woke leaves a woken turn that ends at once", async () => {
+    const { bridge, procs, killed, model, request } = await parkedWithAgent()
+    const cancel = new AbortController()
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, cancel.signal)
+    await tick()
+    cancel.abort()
+    expect((await pending).isError).toBe(true)
+    const started = Date.now()
+    const woken = await drain((await model().doStream(request(RELAY_WAKE_TEXT))).stream)
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(woken.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "background_relay" } })
+    expect(woken.some((p) => p.type === "tool-call")).toBe(false)
+    expect(killed).toHaveLength(0)
+    expect(procs).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
+  test("Stop on a turn woken for background work's tool call keeps the process and its work", async () => {
+    const { bridge, procs, killed, model } = await parkedWithAgent()
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    await tick()
+    const stop = new AbortController()
+    const woken = drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt(RELAY_WAKE_TEXT),
+      abortSignal: stop.signal,
+    } as any)).stream)
+    stop.abort()
+    const parts = await woken
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "interrupted" } })
+    const answer = await pending
+    expect(answer.isError).toBe(true)
+    expect(answer.content[0].text).toContain("stopped")
+    expect(killed).toHaveLength(0)
+    expect(procs[0].written.join("")).not.toContain('"subtype":"interrupt"')
+    // Still parked: the next message goes to the same process.
+    const later = drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: userPrompt("status?") } as any)).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("status?")
+    line(procs[0], result("fine"))
+    await later
+    bridge.disposeAll()
+  })
+
+  test("a user message that comes with the woken tool's result reaches Claude", async () => {
+    const { bridge, procs, model, request } = await parkedWithAgent()
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    await tick()
+    const woken = await drain((await model().doStream(request(RELAY_WAKE_TEXT))).stream)
+    const call = woken.find((p) => p.type === "tool-call")
+    const next = drain((await model().doStream(continuation(call.toolCallId, userPrompt("also check the logs")))).stream)
+    expect(await pending).toMatchObject({ isError: false })
+    await tick()
+    expect(procs[0].written.join("")).toContain("also check the logs")
+    line(procs[0], result("Logs are clean."))
+    const parts = await next
+    expect(parts.at(-1)?.finishReason?.raw).not.toBe("background_relay")
+    expect(textOf(parts)).toContain("Logs are clean.")
+    bridge.disposeAll()
+  })
+
+  test("a new message while OpenCode runs background work's tool call releases it instead of killing Claude Code", async () => {
+    const { bridge, procs, killed, model } = await parkedWithAgent()
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    await tick()
+    const woken = await drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: userPrompt(RELAY_WAKE_TEXT) } as any)).stream)
+    expect(woken.some((p) => p.type === "tool-call")).toBe(true)
+    // The user stopped the tool and writes something else (no tool result in this prompt).
+    const later = drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: userPrompt("never mind, status?") } as any)).stream)
+    await tick()
+    expect((await pending).isError).toBe(true)
+    expect(killed).toHaveLength(0)
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("never mind, status?")
+    line(procs[0], result("fine"))
+    await later
+    bridge.disposeAll()
+  })
+
+  test("a change to Ask mode is never kept on a process that can't show approval prompts", async () => {
+    const asked: any[] = []
+    const { bridge, procs, killed, model, request } = setup({
+      assertPermission: async (input: any) => {
+        asked.push(input)
+        throw new Error("rejected")
+      },
+    })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    bridge.setMode("s-park", "claude1", "default")
+    const second = drain((await model().doStream(request("careful now"))).stream)
+    await tick()
+    expect(asked.filter((a) => a.action === "claude.restart")).toHaveLength(0)
+    expect(procs).toHaveLength(2)
+    expect(killed.length).toBeGreaterThan(0)
+    line(procs[1], result("ok"))
+    procs[1].stdout.end()
+    procs[1].emit("close", 0)
+    await second
+    bridge.disposeAll()
+  })
+
   test("without a way to wake the chat, background work's OpenCode tool call is answered at once", async () => {
     const { bridge, procs, killed, model, request } = setup({ wakeSession: undefined })
     bridge.updateToolSnapshot("claude1", "s-park", { subagent: { description: "Run an OpenCode subagent.", input: { type: "object", properties: { prompt: { type: "string" } } } } })

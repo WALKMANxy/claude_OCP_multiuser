@@ -294,6 +294,11 @@ interface RelayTurnHandle {
   ): ReadableStream<LanguageModelV3StreamPart>
   /** Another request superseded this turn: cancel pending calls and stop it. */
   abandon(reason: string, disposition?: "interrupted" | "disposed"): void
+  /**
+   * A turn woken only to run background work's OpenCode tools, waiting on OpenCode: its calls
+   * fail and the process parks again (keeping its background work). False when this isn't one.
+   */
+  releaseRelayWake(): boolean
   /** False once OpenCode's step limit is reached (toolChoice none). */
   readonly toolsAllowed: boolean
 }
@@ -2413,6 +2418,7 @@ export class ClaudeBridgeManager {
       .map((item) => `${oneLine(item.description || item.label, 80)} (running ${formatDuration(now - item.startedAt)})`)
     const resources = listed.length > 0 ? listed : ["Claude Code's background work"]
     let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
     const outcome = await Promise.race([
       this.assertPermission({
         sessionID,
@@ -2436,10 +2442,12 @@ export class ClaudeBridgeManager {
       new Promise<"keep">((resolve) => {
         if (!signal) return
         if (signal.aborted) resolve("keep")
-        signal.addEventListener("abort", () => resolve("keep"), { once: true })
+        onAbort = () => resolve("keep")
+        signal.addEventListener("abort", onAbort, { once: true })
       }),
     ])
     if (timer) clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener("abort", onAbort)
     if (outcome === "keep") void this.cancelPermission?.(sessionID, requestId)?.catch(() => {})
     return outcome
   }
@@ -3138,6 +3146,7 @@ export class ClaudeBridgeManager {
           }
           // A parked turn (Claude Code kept alive for background work) takes the request
           // below when it can; anything else supersedes a running or waiting turn.
+          if (relayTurn?.detached) relayTurn.releaseRelayWake()
           if (!relayTurn?.parked && (relayTurn || session.activeProc)) bridge.interruptSession(sessionID, activeProfile.id)
           const userId = latestUserId(options)
           // More than one inbox item can arrive after Claude emitted its result. OpenCode may
@@ -3337,12 +3346,14 @@ export class ClaudeBridgeManager {
           }
           // A change that needs a new process would stop the background work running now: the
           // user decides (once per process). Kept, the request goes to it with its own settings.
-          if (parkedTurn?.parked && !needsHandoff && !toCompact) {
+          // Never offered when the change asks for approval prompts the running process can't show.
+          const loosensApprovals = approvalsNeeded && !parkedTurn?.spawnKey.includes(APPROVE_TOOL_FULL_NAME)
+          if (parkedTurn?.parked && parkedTurn.backgroundRunning && !needsHandoff && !toCompact && !loosensApprovals) {
             const key = relayKey(activeProfile.id, sessionID)
             const running = bridge.getActivity(sessionID, activeProfile.id)
             const keep =
               session.keptProcess === parkedTurn ||
-              (parkedTurn.backgroundRunning && (await bridge.askRestart(sessionID, running, AbortSignal.any([startup.signal, ...(options.abortSignal ? [options.abortSignal] : [])]))) === "keep")
+              ((await bridge.askRestart(sessionID, running, AbortSignal.any([startup.signal, ...(options.abortSignal ? [options.abortSignal] : [])]))) === "keep")
             const status = startupStatus()
             if (status) return status
             if (keep && bridge.relayTurns.get(key) === parkedTurn && parkedTurn.parked) {
@@ -3350,7 +3361,10 @@ export class ClaudeBridgeManager {
               if (session.starting === startup) session.starting = undefined
               return {
                 stream: withLeadingNotice(
-                  parkedTurn.resumeParked(promptText, options.abortSignal, options, { model: liveSettings.model }),
+                  parkedTurn.resumeParked(promptText, options.abortSignal, options, {
+                    model: liveSettings.model,
+                    ...(parkedTurn.acceptsMode(liveSettings.mode) ? { mode: liveSettings.mode } : {}),
+                  }),
                   `kept-${randomUUID()}`,
                   KEPT_PROCESS_NOTICE,
                   localStatusMeta,
@@ -3453,6 +3467,8 @@ export class ClaudeBridgeManager {
              * run is going on, so once those calls are answered the chat goes idle again.
              */
             let relayWake = false
+            /** The main agent started a run of its own since the process parked. */
+            let runSinceParked = false
             let parkedIdleTimer: ReturnType<typeof setTimeout> | undefined
             /** Switch requests sent to the running process, by id, so a refusal can be shown. */
             const controlNotes = new Map<string, { readonly what: string; readonly undo: () => void }>()
@@ -3818,8 +3834,10 @@ export class ClaudeBridgeManager {
               detachedForSteer = forSteer
               steerDeadline = 0
               clearTimeout(detachTimer)
-              detachTimer = setTimeout(() => relayHandle.abandon("OpenCode did not continue the Claude turn in time."),
-                forSteer ? bridge.steerAttachMs : RELAY_TOOL_TIMEOUT_MS)
+              detachTimer = setTimeout(() => serial(() => {
+                if (releaseRelayWake("OpenCode did not finish this tool call in time.")) return
+                relayHandle.abandon("OpenCode did not continue the Claude turn in time.")
+              }), forSteer ? bridge.steerAttachMs : RELAY_TOOL_TIMEOUT_MS)
               detachTimer.unref?.()
               try {
                 current?.close()
@@ -3898,6 +3916,50 @@ export class ClaudeBridgeManager {
                   providerMetadata: profileMeta,
                 })
               }
+            }
+
+            /**
+             * A turn woken only for background work's OpenCode tools whose calls are all answered:
+             * the chat goes idle again. User messages that came with the results start a run
+             * instead (the turn then ends with its result). True when the turn was parked.
+             */
+            const reparkAfterRelay = (): boolean => {
+              if (!relayWake || !ctrl || closed || pendingResult) return false
+              if ([...relayPending.values()].some((p) => !p.resolved) || dispatched.size > 0) return false
+              relayWake = false
+              if (steerMessages.length > 0) {
+                const text = steerMessages.map((message) => plainMessageText(message)).filter(Boolean).join(PARA)
+                steerMessages.length = 0
+                try {
+                  if (!text || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
+                  child.stdin.write(userInputLine(text), "utf8")
+                  armSilence()
+                  return false
+                } catch {
+                  // Fall through: nothing could be sent, so the turn just ends.
+                }
+              }
+              const current = ctrl
+              translator.closeOpenBlocks()
+              safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" }, usage: stepUsage(undefined), providerMetadata: profileMeta })
+              enterParked(current)
+              return true
+            }
+
+            /** A relay-only turn OpenCode left (stopped, moved on, timed out): its calls fail, the process parks. */
+            const releaseRelayWake = (reason: string): boolean => {
+              if (!relayWake || ctrl || closed || parked) return false
+              failPendingRelays(reason)
+              dispatched.clear()
+              detachedForSteer = false
+              clearTimeout(detachTimer)
+              relayWake = false
+              parked = true
+              runSinceParked = false
+              wakeRequested = false
+              armParkedTimer()
+              watchParked()
+              return true
             }
 
             const scheduleFlush = () => {
@@ -4015,9 +4077,11 @@ export class ClaudeBridgeManager {
                       return
                     }
                     abortSignal?.addEventListener("abort", onAbort, { once: true })
-                    // Calls background work made while the chat was idle run in this turn.
-                    if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
                     if (userText !== undefined) relayWake = false
+                    // Calls background work made while the chat was idle run in this turn. Calls
+                    // withdrawn before the chat woke (the subagent was stopped) leave nothing to do.
+                    if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
+                    else if (userText === undefined && reparkAfterRelay()) return
                     if (userText !== undefined) {
                       try {
                         if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
@@ -4214,8 +4278,10 @@ export class ClaudeBridgeManager {
                       resolve(relayError("OpenCode tools can't be used by background work while the chat is idle. Use Claude Code's own tools, or report back so the user can ask in the chat."))
                       return
                     }
-                    relayWake = true
-                    requestWake(RELAY_WAKE_TEXT)
+                    // A main run already going (Claude reacting on its own) ends with its result as
+                    // usual; only a call with no run around it makes a tool-only turn.
+                    if (!runSinceParked) relayWake = true
+                    requestWake(runSinceParked ? BACKGROUND_WAKE_TEXT : RELAY_WAKE_TEXT)
                     armParkedTimer()
                     return
                   }
@@ -4249,14 +4315,7 @@ export class ClaudeBridgeManager {
                   if (!toolsAllowed) failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
                   if ([...relayPending.values()].some((p) => !p.emitted && !p.resolved)) scheduleFlush()
                   handOver()
-                  if (relayWake && ctrl && !pendingResult && relayPending.size === 0 && dispatched.size === 0) {
-                    // Woken only for background work's OpenCode tools, now answered: idle again.
-                    relayWake = false
-                    const current = ctrl
-                    translator.closeOpenBlocks()
-                    safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" }, usage: stepUsage(undefined), providerMetadata: profileMeta })
-                    enterParked(current)
-                  }
+                  reparkAfterRelay()
                 }
                 return new ReadableStream<LanguageModelV3StreamPart>({
                   start(next) { serial(() => {
@@ -4347,6 +4406,13 @@ export class ClaudeBridgeManager {
                     cancelStep?.(owner)
                   },
                 })
+              },
+              releaseRelayWake() {
+                let done = false
+                serial(() => {
+                  done = releaseRelayWake("The user moved on before this OpenCode tool call finished. Continue without its result.")
+                })
+                return done
               },
               abandon(reason, disposition = "interrupted") { serial(() => {
                 dispatched.clear()
@@ -4470,7 +4536,10 @@ export class ClaudeBridgeManager {
                     (msg?.type === "system" && msg?.subtype === "init")
                   // Claude Code reacts on its own (background work finished) while the chat
                   // is idle: the chat runs a turn to show it.
-                  if (parked && !ctrl && rerun) requestWake()
+                  if (parked && !ctrl && rerun) {
+                    runSinceParked = true
+                    requestWake()
+                  }
                   // The main agent runs again: the turn ends with its result, as usual.
                   if (rerun) relayWake = false
                   if (pendingResult && rerun) {
@@ -4655,6 +4724,7 @@ export class ClaudeBridgeManager {
             const enterParked = (current: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => {
               pendingResult = null
               parked = true
+              runSinceParked = false
               wakeRequested = false
               clearTimeout(closeTimer)
               closeTimer = undefined
@@ -4726,6 +4796,16 @@ export class ClaudeBridgeManager {
              */
             const tryInterrupt = (): boolean => {
               const current = ctrl
+              if (relayWake && current && !closed && !finished && !parked && !pendingResult) {
+                // A turn woken only for background work's OpenCode tools: no run to interrupt.
+                failPendingRelays("The user stopped this OpenCode tool call. Continue without its result.")
+                dispatched.clear()
+                relayWake = false
+                translator.closeOpenBlocks()
+                safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "interrupted" }, usage: stepUsage(undefined), providerMetadata: profileMeta })
+                enterParked(current)
+                return true
+              }
               if (ephemeral || !current || closed || finished || inputClosed || parked || awaitingCompactResult || steerMessages.length > 0) return false
               if (translator.backgroundIdle || relayPending.size > 0 || dispatched.size > 0) return false
               if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return false
@@ -4776,11 +4856,6 @@ export class ClaudeBridgeManager {
                 // Waiting on OpenCode (a relayed tool) or on the user (an approval prompt) isn't silence.
                 if ([...relayPending.values()].some((pending) => !pending.resolved)) return armSilence()
                 if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armSilence()
-                if (pendingResult) {
-                  finishFromResult("silence_timeout")
-                  bridge.killProc(child)
-                  return
-                }
                 const silentMs = Date.now() - since
                 if (silentMs < bridge.silenceStopMs) {
                   if (!ephemeral) {
@@ -4790,6 +4865,11 @@ export class ClaudeBridgeManager {
                     safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
                   }
                   return armSilence(since)
+                }
+                if (pendingResult) {
+                  finishFromResult("silence_timeout")
+                  bridge.killProc(child)
+                  return
                 }
                 // Silent for good: end the answer the way Stop does, killing only what ignores it.
                 const text = `Claude Code produced no output for ${formatDuration(silentMs)}, so this answer was stopped.`
