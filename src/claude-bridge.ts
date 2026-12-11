@@ -443,6 +443,8 @@ export const RESULT_GRACE_MS = 15_000
 export const BACKGROUND_SILENCE_MS = 30 * 60_000
 /** How long Claude Code's background task list must stay empty after a result before input closes. */
 export const IDLE_CLOSE_MS = 1_500
+/** System prompt of title and generate runs (the request's own instructions come with the message). */
+export const EPHEMERAL_SYSTEM_PROMPT = "Follow the instructions in the message exactly. Answer with the requested text only."
 /** A Claude Code kept alive for background commands (a dev server) is stopped after this long without the chat. */
 export const PARKED_IDLE_MS = 2 * 60 * 60_000
 /** A parked Claude Code whose background commands all ended exits after this long without reacting. */
@@ -1432,16 +1434,6 @@ export function flattenClaudeToolPartsForForeignModel(messages: any[], profileId
   }
 }
 
-
-export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
-  for (const msg of messages) {
-    if (msg?.role !== "user") continue
-    const text = extractTextOnly(msg.content).replace(/\s+/g, " ").trim()
-    if (!text) continue
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text
-  }
-  return undefined
-}
 
 /**
  * Multi-profile manager for isolated Claude Code CLI subscriptions.
@@ -2884,7 +2876,12 @@ export class ClaudeBridgeManager {
 
         const attachmentDir = attachmentDirFor(activeProfile.configDir, sessionID)
         let savedAttachments = false
-        const promptText = buildClaudePrompt(turnPrompt, {
+        // A title or generate run gets OpenCode's own instructions (its system part) in place of
+        // Claude Code's coding-agent prompt, which it doesn't need.
+        const ephemeralInstructions = ephemeral
+          ? turnPrompt.filter((message) => message.role === "system").map((message) => String(message.content).trim()).filter(Boolean).join("\n\n")
+          : ""
+        const builtPrompt = buildClaudePrompt(turnPrompt, {
           isResuming: Boolean(resumeSessionId),
           maxHandoffChars: bridge.maxHandoffChars,
           profileId: activeProfile.id,
@@ -2896,6 +2893,7 @@ export class ClaudeBridgeManager {
                 savedAttachments = true
               }),
         })
+        const promptText = ephemeralInstructions ? `${ephemeralInstructions}\n\n${builtPrompt}` : builtPrompt
         const compactFirst = Boolean(toCompact && !/^\/compact(?:\s|$)/i.test(promptText))
 
         // The prompt goes over stdin (see spawnClaude), never on the command line.
@@ -2918,7 +2916,16 @@ export class ClaudeBridgeManager {
         ]
 
         if (ephemeral) {
-          cliArgs.push("--no-session-persistence")
+          // No tools, MCP servers, skills or agent prompt: a one-shot answer to OpenCode's request.
+          cliArgs.push(
+            "--no-session-persistence",
+            "--system-prompt",
+            EPHEMERAL_SYSTEM_PROMPT,
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+          )
         } else if (session.chrome) {
           cliArgs.push("--chrome")
         }
