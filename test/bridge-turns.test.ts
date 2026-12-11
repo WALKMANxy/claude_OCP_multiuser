@@ -505,7 +505,7 @@ describe("prompt transport", () => {
         await tick(100)
         order.push(`after empty list: ${ended() ? "closed" : "open"}`)
         exit(proc)
-      })
+      }, { parkedSettleMs: 30 })
       expect(order).toEqual(["after result: open", "after empty list: closed"])
       expect(parts.some((p: any) => p.type === "finish")).toBe(true)
     })
@@ -537,7 +537,7 @@ describe("prompt transport", () => {
         await tick(100)
         order.push(ended() ? "closed" : "open")
         exit(proc)
-      })
+      }, { parkedSettleMs: 30 })
       expect(order).toEqual(["open", "closed"])
     })
 

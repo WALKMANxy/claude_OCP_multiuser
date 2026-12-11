@@ -115,30 +115,67 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
-  test("a subagent still working keeps the request open", async () => {
-    const { bridge, procs, model, request } = setup()
-    let done = false
-    const first = drain((await model().doStream(request("go"))).stream).then((p) => ((done = true), p))
+  test("a background subagent still working doesn't hold the request: the chat is free to talk to", async () => {
+    const { bridge, procs, killed, wakes, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
     await tick()
     line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }, { task_id: "B", task_type: "local_bash" }] })
-    line(procs[0], result("waiting"))
-    await tick(150)
-    expect(done).toBe(false)
+    for (const part of text("Launched.")) line(procs[0], part)
+    line(procs[0], result("Launched."))
+    const parts = await first
+    expect(parts.at(-1).type).toBe("finish")
+    expect(procs[0].stdinEnded).toBe(false)
+    expect(bridge.getState("s-park", "claude1").busy).toBe(false)
+
+    // "Is everything okay?" reaches the same process while the subagent works.
+    const check = drain((await model().doStream(request("is everything okay?"))).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("is everything okay?")
+    line(procs[0], { type: "system", subtype: "init" })
+    for (const part of text("Yes, the subagent is still working.")) line(procs[0], part)
+    line(procs[0], result("Yes, the subagent is still working."))
+    expect(textOf(await check)).toBe("Yes, the subagent is still working.")
+
+    // The subagent finishes: Claude Code reports it in a run of its own, which wakes the chat.
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    line(procs[0], { type: "system", subtype: "init" })
+    for (const part of text("The subagent is done.")) line(procs[0], part)
+    line(procs[0], result("The subagent is done."))
+    await tick()
+    expect(wakes).toEqual([["s-park", BACKGROUND_WAKE_TEXT]])
+    expect(killed).toHaveLength(0)
     bridge.disposeAll()
-    await first
   })
 
-  test("a command a subagent owns doesn't count as standalone", async () => {
+  test("a command a subagent owns also leaves the chat free", async () => {
     const { bridge, procs, model, request } = setup()
-    let done = false
-    const first = drain((await model().doStream(request("go"))).stream).then((p) => ((done = true), p))
+    const first = drain((await model().doStream(request("go"))).stream)
     await tick()
     line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "S", task_type: "local_bash", parent_task_id: "A" }] })
     line(procs[0], result("waiting"))
-    await tick(150)
-    expect(done).toBe(false)
+    const parts = await first
+    expect(parts.at(-1).type).toBe("finish")
+    expect(procs[0].stdinEnded).toBe(false)
     bridge.disposeAll()
+  })
+
+  test("a subagent at work keeps a parked process past the quiet limit; quiet work doesn't", async () => {
+    const { bridge, procs, killed, model, request } = setup({ parkedIdleMs: 80 })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(procs[0], result("Launched."))
     await first
+    for (let i = 0; i < 4; i++) {
+      await tick(40)
+      line(procs[0], { type: "system", subtype: "task_progress", task_id: "A", tool_use_id: "tu-a", description: `step ${i}` })
+    }
+    await tick(20)
+    expect(killed).toHaveLength(0)
+    await tick(150)
+    expect(killed.length).toBeGreaterThan(0)
+    bridge.disposeAll()
   })
 
   test("Claude Code reacting on its own wakes the chat once, and the woken request shows that output", async () => {
@@ -336,7 +373,7 @@ describe("a Claude Code left running for a background command", () => {
     abort.abort()
     const parts = await first
     expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "interrupted" } })
-    expect(procs[0].written.join("")).toContain('"subtype":"interrupt"')
+    expect(procs[0].written.join("")).toContain('"subtype":"interrupt","spare_background_tasks":true')
     expect(killed).toHaveLength(0)
     // Claude Code's own interrupted run ends with an error result: nobody is waiting for it.
     line(procs[0], { type: "result", subtype: "error_during_execution", is_error: true, result: "" })
@@ -348,6 +385,32 @@ describe("a Claude Code left running for a background command", () => {
     expect(procs[0].written.join("")).toContain("still there?")
     line(procs[0], result("yes"))
     await next
+    bridge.disposeAll()
+  })
+
+  test("Stop while a background subagent works ends only the run: the subagent is spared", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(procs[0], result("Launched."))
+    await first
+    const abort = new AbortController()
+    const second = drain((await model().doStream({ ...request("run the slow tests"), abortSignal: abort.signal })).stream)
+    await tick()
+    for (const part of text("Running")) line(procs[0], part)
+    await tick()
+    abort.abort()
+    const parts = await second
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "interrupted" } })
+    const interrupts = procs[0].written.join("").split("\n").filter((l: string) => l.includes('"subtype":"interrupt"'))
+    // A plain interrupt would also kill the subagent.
+    expect(interrupts).toHaveLength(1)
+    expect(JSON.parse(interrupts[0]).request).toEqual({ subtype: "interrupt", spare_background_tasks: true })
+    line(procs[0], { type: "result", subtype: "error_during_execution", is_error: true, result: "" })
+    await tick()
+    expect(killed).toHaveLength(0)
+    expect(procs[0].stdinEnded).toBe(false)
     bridge.disposeAll()
   })
 

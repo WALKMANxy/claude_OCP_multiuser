@@ -454,7 +454,11 @@ function controlLine(request: Record<string, unknown>, id = `oc-${randomUUID()}`
   return `${JSON.stringify({ type: "control_request", request_id: id, request })}\n`
 }
 /** The message that wakes an idle chat when a background command finishes and Claude Code reacts. */
-export const BACKGROUND_WAKE_TEXT = "A background command Claude Code started has finished. Its follow-up is below."
+export const BACKGROUND_WAKE_TEXT = "Background work Claude Code started has finished. Its follow-up is below."
+/** The wake-up text of 0.4.5, still in older chats' history. */
+const LEGACY_WAKE_TEXTS: ReadonlySet<string> = new Set([
+  "A background command Claude Code started has finished. Its follow-up is below.",
+])
 
 /** JSON with object keys sorted, so equal inputs compare equal whatever their key order. */
 export function canonicalJson(value: unknown): string {
@@ -2681,7 +2685,11 @@ export class ClaudeBridgeManager {
         const rawPrompt = options.prompt ?? []
         // The synthetic message that wakes an idle chat is not something to say to Claude. Alone
         // it only asks to show what Claude Code already produced; next to a real message it is dropped.
-        const isWakeMessage = (message: any) => message?.role === "user" && plainMessageText(message) === BACKGROUND_WAKE_TEXT
+        const isWakeMessage = (message: any) => {
+          if (message?.role !== "user") return false
+          const text = plainMessageText(message)
+          return text === BACKGROUND_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
+        }
         const rawTail = rawPrompt
           .slice(rawPrompt.findLastIndex((m: any) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m)) + 1)
           .filter((m: any) => m.role === "user")
@@ -3952,7 +3960,10 @@ export class ClaudeBridgeManager {
                   if (approvalsNeeded && !ephemeral) bridge.noteToolUses(relayKey(activeProfile.id, sessionID), msg)
                   translator.handle(msg)
                   armSilence()
-                  if (parked && !ctrl) watchParked()
+                  if (parked && !ctrl) {
+                    armParkedTimer()
+                    watchParked()
+                  }
                   // Waiting on background work after a result: a task list update may settle it.
                   if (pendingResult && !inputClosed) settleAfterResult()
                   // A relayed call may have been waiting for Claude's own tools to finish.
@@ -4077,17 +4088,18 @@ export class ClaudeBridgeManager {
             }
 
             /**
-             * Only standalone background commands (a dev server, a test run) keep Claude Code
-             * busy, and the main agent has said its piece: nothing the reply depends on.
+             * The main agent has said its piece and only background work (commands, subagents) keeps
+             * Claude Code busy: the reply doesn't wait for it. Claude Code reports that work itself,
+             * in a run of its own, once it finishes (that run wakes the chat).
              */
             const canPark = () =>
               !ephemeral && Boolean(ctrl) && Boolean(pendingResult) && !translator.backgroundIdle &&
-              translator.onlyBackgroundCommands && steerMessages.length === 0 && relayPending.size === 0 &&
+              steerMessages.length === 0 && relayPending.size === 0 &&
               dispatched.size === 0 && !awaitingCompactResult
 
             /**
-             * Ends the OpenCode request but keeps Claude Code running, so the chat is free while a
-             * background command lives on. Claude Code wakes itself when the command finishes.
+             * Ends the OpenCode request but keeps Claude Code running, so the chat is free while its
+             * background work lives on. Claude Code wakes itself when that work finishes.
              */
             const park = () => {
               const msg = pendingResult
@@ -4129,9 +4141,15 @@ export class ClaudeBridgeManager {
               try {
                 current.close()
               } catch {}
-              parkedTimer = setTimeout(() => relayHandle.abandon("Claude Code was stopped: its background command had the chat to itself for too long."), bridge.parkedIdleMs)
-              parkedTimer.unref?.()
+              armParkedTimer()
               watchParked()
+            }
+
+            /** Bounds a parked process that stays quiet: any output from it (a subagent at work) restarts it. */
+            const armParkedTimer = () => {
+              clearTimeout(parkedTimer)
+              parkedTimer = setTimeout(() => relayHandle.abandon("Claude Code was stopped: its background work went quiet for too long."), bridge.parkedIdleMs)
+              parkedTimer.unref?.()
             }
 
             /** Wakes the idle chat once to show what Claude Code produced on its own. */
@@ -4166,18 +4184,20 @@ export class ClaudeBridgeManager {
             }
 
             /**
-             * The user stopped a request while only background commands are left running: Claude
-             * Code's current run is interrupted (the process and its commands carry on) instead of
+             * The user stopped a request while background work (commands, subagents) is running:
+             * Claude Code's current run is interrupted (the process and its work carry on) instead of
              * the process being killed. False when this doesn't apply.
              */
             const tryInterrupt = (): boolean => {
               const current = ctrl
               if (ephemeral || !current || closed || finished || inputClosed || parked || awaitingCompactResult || steerMessages.length > 0) return false
-              if (!translator.onlyBackgroundCommands || relayPending.size > 0 || dispatched.size > 0) return false
+              if (translator.backgroundIdle || relayPending.size > 0 || dispatched.size > 0) return false
               if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return false
               try {
                 if (!pendingResult) {
-                  child.stdin.write(controlLine({ subtype: "interrupt" }), "utf8")
+                  // A plain interrupt also kills every background subagent (Claude Code 2.1.332):
+                  // this one ends only the run, as Stop does in Claude Code's own terminal.
+                  child.stdin.write(controlLine({ subtype: "interrupt", spare_background_tasks: true }), "utf8")
                   // The interrupted run ends with a result of its own, which is not an answer to anything.
                   interruptPending = true
                   clearTimeout(interruptTimer)
