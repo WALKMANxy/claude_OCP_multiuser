@@ -237,6 +237,8 @@ interface RelayTurnHandle {
   readonly parked: boolean
   /** The spawn arguments (minus the session to resume) the parked process was started with. */
   readonly spawnKey: string
+  /** The user stopped the request: interrupts Claude's run and keeps the process when only background commands are left. */
+  interrupt(): boolean
   /** Stops one background command (an entry of Running now) without touching the rest. */
   stopTask(entryId: string): boolean
   /** Claude Code has reacted on its own while parked: there is output to show. */
@@ -2413,6 +2415,18 @@ export class ClaudeBridgeManager {
     }
   }
 
+  /**
+   * The user pressed Stop: a Claude Code that only has background commands left keeps running
+   * (just its current run is interrupted); anything else is stopped as interruptSession does.
+   */
+  stopSession(sessionID: string): void {
+    for (const profile of this.profileList) {
+      const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
+      if (turn?.parked || turn?.interrupt()) continue
+      this.interruptSession(sessionID, profile.id)
+    }
+  }
+
   interruptSession(sessionID: string, profileId?: string): void {
     const targets = profileId ? [this.requireProfile(profileId)] : this.profileList
     for (const profile of targets) {
@@ -3505,6 +3519,13 @@ export class ClaudeBridgeManager {
                 return parked && !closed
               },
               spawnKey,
+              interrupt() {
+                let done = false
+                serial(() => {
+                  done = tryInterrupt()
+                })
+                return done
+              },
               stopTask(entryId) {
                 const taskId = translator.rawTaskId(entryId)
                 if (!taskId || closed || finished || inputClosed || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return false

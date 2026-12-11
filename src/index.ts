@@ -1210,6 +1210,8 @@ export default Plugin.define({
             } else if (evt.type === "session.execution.succeeded") {
               // A Code Mode turn still waiting between steps will never get its next step.
               bridge.endWaitingRelayTurns(sid)
+            } else if (evt.type === "session.execution.interrupted") {
+              bridge.stopSession(sid)
             } else {
               bridge.interruptSession(sid)
             }

@@ -413,4 +413,29 @@ describe("a Claude Code left running for a background command", () => {
     expect(bridge.stopBackgroundTask("s-park", "claude1", "unknown")).toBe(false)
     expect(killed).toHaveLength(0)
     bridge.disposeAll()
+  })
+  test("OpenCode's own stop event interrupts instead of killing, and leaves a parked process alone", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    for (const part of text("Working")) line(procs[0], part)
+    await tick()
+    bridge.stopSession("s-park")
+    expect((await first).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "interrupted" } })
+    expect(procs[0].written.join("")).toContain('"subtype":"interrupt"')
+    // The stop event can arrive again once parked: nothing more to stop.
+    bridge.stopSession("s-park")
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
+  })
+
+  test("OpenCode's stop event kills a Claude Code that has no background command", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    void drain((await model().doStream(request("go"))).stream)
+    await tick()
+    bridge.stopSession("s-park")
+    expect(killed.length).toBeGreaterThan(0)
+    bridge.disposeAll()
+    void procs
   })})
