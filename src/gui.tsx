@@ -3516,8 +3516,8 @@ export default Plugin.define({
                           {formatElapsed(clock() - item.startedAt)}
                           {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}
                         </span>
-                        <Show when={item.kind === "task"}>
-                          <button type="button" class="clm-usage-refresh" onClick={() => void handleStopTask(item.id)}>
+                        <Show when={item.stoppable}>
+                          <button type="button" class="clm-usage-refresh" title={item.kind === "task" ? "Stop this command" : "Stop this subagent"} onClick={() => void handleStopTask(item.id)}>
                             Stop
                           </button>
                         </Show>

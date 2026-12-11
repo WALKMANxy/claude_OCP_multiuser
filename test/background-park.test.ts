@@ -602,4 +602,26 @@ describe("a Claude Code left running for a background command", () => {
     line(procs[0], result("ok"))
     await third
     bridge.disposeAll()
+  })
+  test("a running subagent can be stopped from Running now, foreground ones too", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const turn = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    // A foreground subagent is never in Claude Code's background task list.
+    line(procs[0], { type: "system", subtype: "task_started", task_id: "A1", tool_use_id: "tu-agent", task_type: "local_agent", subagent_type: "general-purpose", description: "research" })
+    await tick()
+    const [entry] = bridge.getActivity("s-park", "claude1")
+    expect(entry).toMatchObject({ id: "tu-agent", kind: "subagent", stoppable: true })
+    expect(bridge.stopBackgroundTask("s-park", "claude1", "tu-agent")).toBe(true)
+    expect(procs[0].written.join("")).toContain('"subtype":"stop_task","task_id":"A1"')
+    line(procs[0], { type: "system", subtype: "task_notification", task_id: "A1", tool_use_id: "tu-agent", status: "stopped" })
+    await tick()
+    // Ended: nothing to stop any more.
+    expect(bridge.stopBackgroundTask("s-park", "claude1", "tu-agent")).toBe(false)
+    expect(killed).toHaveLength(0)
+    line(procs[0], result("done"))
+    procs[0].stdout.end()
+    procs[0].emit("close", 0)
+    await turn
+    bridge.disposeAll()
   })})

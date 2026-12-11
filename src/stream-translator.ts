@@ -332,7 +332,9 @@ export class ClaudeStreamTranslator {
 
   /** Claude Code's own id of a task shown in Running now (the entry id is the tool call's). */
   rawTaskId(entryId: string): string | undefined {
-    for (const [raw, key] of this.taskIds) if (key === entryId && this.lastListed?.has(raw)) return raw
+    // Only what is still running: a foreground subagent is never in the background task list.
+    if (!this.running.has(entryId)) return undefined
+    for (const [raw, key] of this.taskIds) if (key === entryId) return raw
     return this.lastListed?.has(entryId) ? entryId : undefined
   }
 
@@ -577,7 +579,7 @@ export class ClaudeStreamTranslator {
 
   /** Subagents and background tasks running now (for the GUI's live status, not the chat). */
   get activity(): SubagentActivity[] {
-    return [...this.running.values()].map((a) => ({ ...a }))
+    return [...this.running.values()].map((a) => (this.rawTaskId(a.id) ? { ...a, stoppable: true } : { ...a }))
   }
 
   /** A main-thread Agent call: tracked until its result (or, if backgrounded, its notification). */
@@ -979,6 +981,8 @@ export interface SubagentActivity {
   tools: number
   lastAction?: string
   readonly background?: boolean
+  /** Claude Code can stop it by itself (the Stop button of Running now). */
+  readonly stoppable?: boolean
 }
 
 /** `45s`, `4m 12s`, `1h 3m`. */

@@ -326,6 +326,8 @@ export interface ClaudeSubagentActivity {
   readonly tools: number
   readonly lastAction?: string
   readonly background?: boolean
+  /** Claude Code can stop it by itself (the Stop button). */
+  readonly stoppable?: boolean
 }
 
 const subagentActivitySchema = {
@@ -339,6 +341,7 @@ const subagentActivitySchema = {
     tools: { type: "number" },
     lastAction: { type: "string" },
     background: { type: "boolean" },
+    stoppable: { type: "boolean" },
   },
   required: ["id", "kind", "label", "startedAt", "tools"],
   additionalProperties: false,
