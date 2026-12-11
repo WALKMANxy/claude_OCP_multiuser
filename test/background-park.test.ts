@@ -216,4 +216,112 @@ describe("a Claude Code left running for a background command", () => {
     await second
     bridge.disposeAll()
   })
-})
+
+  test("a wake that arrives after the user's own message already took over never touches the process", async () => {
+    const { bridge, procs, killed, wakes, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    line(procs[0], { type: "system", subtype: "init" })
+    await tick()
+    expect(wakes).toHaveLength(1)
+    // The user's message reaches the process first and is answered.
+    const second = drain((await model().doStream(request("and now?"))).stream)
+    await tick()
+    for (const part of text("Both done.")) line(procs[0], part)
+    line(procs[0], result("Both done."))
+    expect(textOf(await second)).toBe("Both done.")
+    // The stale wake: an empty reply, no kill, no new process, nothing written.
+    const stale = await drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt(BACKGROUND_WAKE_TEXT),
+    } as any)).stream)
+    expect(stale.map((p) => p.type)).toEqual(["stream-start", "finish"])
+    expect(killed).toHaveLength(0)
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).not.toContain(BACKGROUND_WAKE_TEXT)
+    bridge.disposeAll()
+  })
+
+  test("a wake delivered together with the user's message sends only the user's message", async () => {
+    const { bridge, procs, model } = setup()
+    const first = drain((await model().doStream(({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: userPrompt("go") } as any))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const merged = drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "what is the port?" }] },
+        { role: "user", content: [{ type: "text", text: BACKGROUND_WAKE_TEXT }] },
+      ],
+    } as any)).stream)
+    await tick()
+    const written = procs[0].written.join("")
+    expect(written).toContain("what is the port?")
+    expect(written).not.toContain(BACKGROUND_WAKE_TEXT)
+    line(procs[0], result("ok"))
+    await merged
+    bridge.disposeAll()
+  })
+
+  test("a wake with no process left ends empty and starts nothing", async () => {
+    const { bridge, procs, model } = setup()
+    const parts = await drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-gone", "x-opencode-variant": "medium" },
+      prompt: userPrompt(BACKGROUND_WAKE_TEXT),
+    } as any)).stream)
+    expect(parts.map((p) => p.type)).toEqual(["stream-start", "finish"])
+    expect(procs).toHaveLength(0)
+    bridge.disposeAll()
+  })
+
+  test("changing settings says that the background command was stopped", async () => {
+    const { bridge, procs, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model().doStream(request("again", "high"))).stream)
+    await tick()
+    line(procs[1], result("ok"))
+    procs[1].stdout.end()
+    procs[1].emit("close", 0)
+    expect(textOf(await second)).toContain("The background command was stopped")
+    bridge.disposeAll()
+  })
+
+  test("the first request's abort signal firing after the park doesn't stop the process", async () => {
+    const { bridge, procs, killed, model } = setup()
+    const abort = new AbortController()
+    const first = drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt("go"),
+      abortSignal: abort.signal,
+    } as any)).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    abort.abort()
+    await tick()
+    expect(killed).toHaveLength(0)
+    expect(procs[0].signalCode).toBeNull()
+    bridge.disposeAll()
+  })
+
+  test("Reset stops a parked process", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    bridge.resetSession("s-park", "claude1")
+    expect(killed.length).toBeGreaterThan(0)
+    bridge.disposeAll()
+  })})

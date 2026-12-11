@@ -235,6 +235,8 @@ interface RelayTurnHandle {
   readonly parked: boolean
   /** The spawn arguments (minus the session to resume) the parked process was started with. */
   readonly spawnKey: string
+  /** Claude Code has reacted on its own while parked: there is output to show. */
+  readonly wakePending: boolean
   /**
    * The next request of a parked chat: writes `userText` to the same process (none when the
    * request is only the wake-up for output Claude Code already produced) and streams on.
@@ -2636,7 +2638,15 @@ export class ClaudeBridgeManager {
         // A real turn uses the chat: its defaults are stored from now on.
         if (requestKind === "primary") bridge.lockChatDefaults(session)
         const startGeneration = session.generation
-        const promptMessages = options.prompt ?? []
+        const rawPrompt = options.prompt ?? []
+        // The synthetic message that wakes an idle chat is not something to say to Claude. Alone
+        // it only asks to show what Claude Code already produced; next to a real message it is dropped.
+        const isWakeMessage = (message: any) => message?.role === "user" && plainMessageText(message) === BACKGROUND_WAKE_TEXT
+        const rawTail = rawPrompt
+          .slice(rawPrompt.findLastIndex((m: any) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m)) + 1)
+          .filter((m: any) => m.role === "user")
+        const wakeOnly = rawTail.length > 0 && rawTail.every(isWakeMessage)
+        const promptMessages = wakeOnly ? rawPrompt : rawPrompt.filter((m: any) => !isWakeMessage(m))
         let turnPrompt = promptMessages
 
         if (requestKind === "compaction") {
@@ -2669,6 +2679,24 @@ export class ClaudeBridgeManager {
           )
         }
 
+
+        if (!ephemeral && wakeOnly) {
+          // Shows what a parked Claude Code produced on its own. A wake that is stale (the user's
+          // own message got there first, or the process is gone) ends at once, and never touches the process.
+          const parkedNow = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
+          if (parkedNow?.parked && parkedNow.wakePending) {
+            return { stream: parkedNow.resumeParked(undefined, options.abortSignal, options) }
+          }
+          return {
+            stream: new ReadableStream<LanguageModelV3StreamPart>({
+              start(controller) {
+                controller.enqueue({ type: "stream-start", warnings: [] })
+                controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_wake_idle" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+                controller.close()
+              },
+            }),
+          }
+        }
 
         if (!ephemeral) {
           // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
@@ -2870,15 +2898,20 @@ export class ClaudeBridgeManager {
 
         const spawnKey = canonicalJson(cliArgs)
         const parkedTurn = ephemeral ? undefined : bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
-        if (parkedTurn?.parked) {
+        let restartNotice = false
+        if (!ephemeral && (parkedTurn || session.activeProc)) {
           // The same settings, and no history to hand over: the request goes to the process that
           // is still running (and keeps the background command alive).
-          if (!needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey) {
+          if (parkedTurn?.parked && !needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey) {
             if (session.starting === startup) session.starting = undefined
-            const wake = (latestUserMessageText(promptMessages) ?? "").includes(BACKGROUND_WAKE_TEXT)
-            return { stream: parkedTurn.resumeParked(wake ? undefined : promptText, options.abortSignal, options) }
+            return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options) }
           }
+          restartNotice = Boolean(parkedTurn?.parked)
+          // This request's own startup must not be aborted by the interrupt.
+          const own = session.starting
+          session.starting = undefined
           bridge.interruptSession(sessionID, activeProfile.id)
+          session.starting = own
         }
 
         if (resumeSessionId) {
@@ -3124,6 +3157,8 @@ export class ClaudeBridgeManager {
               if (!ctrl) {
                 bufferSize += "delta" in part && typeof part.delta === "string" ? part.delta.length : 0
                 if (buffered.length >= 8_192 || bufferSize > 2_000_000) {
+                  // A parked Claude Code keeps its background command: output nobody could read is dropped instead.
+                  if (parked) return
                   relayHandle.abandon("OpenCode did not attach before the Claude output buffer filled.")
                   return
                 }
@@ -3431,6 +3466,9 @@ export class ClaudeBridgeManager {
                 return parked && !closed
               },
               spawnKey,
+              get wakePending() {
+                return wakeRequested
+              },
               resumeParked(userText, abortSignal, stepOptions) {
                 let owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>
                 return new ReadableStream<LanguageModelV3StreamPart>({
@@ -3471,8 +3509,9 @@ export class ClaudeBridgeManager {
                       pendingResult = null
                     }
                     armSilence()
-                    // The run Claude Code started on its own may be over already.
+                    // The run Claude Code started on its own may be over already, or waiting on a relayed tool.
                     if (pendingResult) settleAfterResult()
+                    if (relayPending.size > 0) scheduleFlush()
                   }) },
                   cancel() {
                     cancelStep?.(owner)
@@ -3696,6 +3735,13 @@ export class ClaudeBridgeManager {
             if (!ephemeral) bridge.relayTurns.set(relayKey(activeProfile.id, sessionID), relayHandle)
 
             safeEnqueue({ type: "stream-start", warnings: [] })
+            if (restartNotice) {
+              const id = `text-restart-${++blockCounter}`
+              const notice = "The background command was stopped: this message needs a new Claude Code process (its model, effort, mode or attachments changed)."
+              safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
+              safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
+              safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
+            }
 
             if (options.abortSignal) {
               if (options.abortSignal.aborted) {
@@ -3768,7 +3814,13 @@ export class ClaudeBridgeManager {
                     // Claude Code reacts on its own (a background command finished) while the chat
                     // is idle: the chat runs a turn to show it.
                     wakeRequested = true
-                    void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {})
+                    // A wake that failed is tried again on Claude Code's next output, not in a loop.
+                    void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {
+                      const retry = setTimeout(() => serial(() => {
+                        if (parked && !ctrl) wakeRequested = false
+                      }), 30_000)
+                      retry.unref?.()
+                    })
                   }
                   if (pendingResult && rerun) {
                     // More output after a result (e.g. the main agent re-running after a
