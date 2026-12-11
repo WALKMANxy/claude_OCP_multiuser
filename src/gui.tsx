@@ -1117,6 +1117,10 @@ interface ClaudeMultiuserRpcClient {
     input: { readonly sessionID: string; readonly profileId: string; readonly taskId: string },
     options?: RpcCallOptions,
   ): Promise<{ readonly stopped: boolean }>
+  backgroundTask(
+    input: { readonly sessionID: string; readonly profileId: string; readonly taskId: string },
+    options?: RpcCallOptions,
+  ): Promise<{ readonly moved: boolean }>
   resetSession(
     input: { readonly sessionID: string; readonly profileId: string },
     options?: RpcCallOptions,
@@ -3378,6 +3382,17 @@ export default Plugin.define({
         }
       }
 
+      const handleBackgroundTask = async (taskId: string) => {
+        const pid = profileId()
+        if (!pid) return
+        setActionError(null)
+        try {
+          await getRpc().backgroundTask({ sessionID: sessionID(), profileId: pid, taskId }, buildOpts(directory()))
+        } catch (err) {
+          setActionError(fmtErr(err))
+        }
+      }
+
       const handleRefreshUsage = () => {
         const pid = profileId()
         if (!pid || usageLoading()) return
@@ -3516,6 +3531,18 @@ export default Plugin.define({
                           {formatElapsed(clock() - item.startedAt)}
                           {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}
                         </span>
+                        <Show when={item.backgroundable}>
+                          <button
+                            type="button"
+                            class="clm-usage-refresh"
+                            title={item.kind === "task"
+                              ? "Move this command to the background: Claude is free again and the command keeps running"
+                              : "Move this subagent to the background: Claude is free again and the subagent keeps working"}
+                            onClick={() => void handleBackgroundTask(item.id)}
+                          >
+                            Background
+                          </button>
+                        </Show>
                         <Show when={item.stoppable}>
                           <button type="button" class="clm-usage-refresh" title={item.kind === "task" ? "Stop this command" : "Stop this subagent"} onClick={() => void handleStopTask(item.id)}>
                             Stop

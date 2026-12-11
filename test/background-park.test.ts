@@ -705,6 +705,36 @@ describe("a Claude Code left running for a background command", () => {
   })
 })
 
+describe("Background: moving a hung foreground command out of Claude's way", () => {
+  test("a foreground command can be moved to the background; then it's a background task with Stop only", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const turn = drain((await model().doStream(request("run the tests"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "task_started", task_id: "b1", tool_use_id: "tu-bash", task_type: "local_bash", is_backgrounded: false, description: "npm test" })
+    await tick()
+    const [entry] = bridge.getActivity("s-park", "claude1")
+    expect(entry).toMatchObject({ id: "tu-bash", kind: "task", stoppable: true, backgroundable: true })
+    expect(bridge.backgroundTask("s-park", "claude1", "tu-bash")).toBe(true)
+    const sent = procs[0].written.join("").split("\n").filter((l: string) => l.includes("background_tasks"))
+    expect(sent.map((l: string) => JSON.parse(l).request)).toEqual([{ subtype: "background_tasks", tool_use_id: "tu-bash" }])
+    // Claude Code moves it and says so.
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash" }] })
+    line(procs[0], { type: "system", subtype: "task_updated", task_id: "b1", tool_use_id: "tu-bash", patch: { is_backgrounded: true } })
+    await tick()
+    const [moved] = bridge.getActivity("s-park", "claude1")
+    expect(moved).toMatchObject({ id: "tu-bash", background: true, stoppable: true })
+    expect(moved.backgroundable).toBeUndefined()
+    expect(bridge.backgroundTask("s-park", "claude1", "tu-bash")).toBe(false)
+    expect(bridge.backgroundTask("s-park", "claude1", "nope")).toBe(false)
+    // Claude is free: it replies, and the request ends with the command still running.
+    line(procs[0], result("Moved the tests to the background."))
+    await turn
+    expect(procs[0].stdinEnded).toBe(false)
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
+  })
+})
+
 describe("/btw: a side question beside the conversation", () => {
   const sideRequests = (proc: any) => proc.written.join("").split("\n").filter(Boolean).map((l: string) => JSON.parse(l))
     .filter((m: any) => m.type === "control_request" && m.request.subtype === "side_question")

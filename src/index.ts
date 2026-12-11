@@ -942,6 +942,11 @@ export default Plugin.define({
         return { stopped: bridge.hasProfile(profileId) && bridge.stopBackgroundTask(sessionID, profileId, taskId) }
       },
 
+      backgroundTask: async (input) => {
+        const { sessionID, profileId, taskId } = input as { sessionID: string; profileId: string; taskId: string }
+        return { moved: bridge.hasProfile(profileId) && bridge.backgroundTask(sessionID, profileId, taskId) }
+      },
+
       getActivity: async (input) => {
         const { sessionID, profileId } = input as { sessionID: string; profileId: string }
         return { items: bridge.hasProfile(profileId) ? (bridge.getActivity(sessionID, profileId) as any) : [] }

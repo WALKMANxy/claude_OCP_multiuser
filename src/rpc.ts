@@ -328,6 +328,8 @@ export interface ClaudeSubagentActivity {
   readonly background?: boolean
   /** Claude Code can stop it by itself (the Stop button). */
   readonly stoppable?: boolean
+  /** A foreground command or subagent that can be moved to the background (the Background button). */
+  readonly backgroundable?: boolean
 }
 
 const subagentActivitySchema = {
@@ -342,6 +344,7 @@ const subagentActivitySchema = {
     lastAction: { type: "string" },
     background: { type: "boolean" },
     stoppable: { type: "boolean" },
+    backgroundable: { type: "boolean" },
   },
   required: ["id", "kind", "label", "startedAt", "tools"],
   additionalProperties: false,
@@ -523,6 +526,20 @@ export const ClaudeMultiuserRpc = Rpc.define({
         type: "object",
         properties: { stopped: { type: "boolean" } },
         required: ["stopped"],
+        additionalProperties: false,
+      } as const,
+    },
+    backgroundTask: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" }, profileId: { type: "string" }, taskId: { type: "string" } },
+        required: ["sessionID", "profileId", "taskId"],
+        additionalProperties: false,
+      } as const,
+      output: {
+        type: "object",
+        properties: { moved: { type: "boolean" } },
+        required: ["moved"],
         additionalProperties: false,
       } as const,
     },

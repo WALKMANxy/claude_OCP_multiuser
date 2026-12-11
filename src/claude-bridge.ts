@@ -70,6 +70,8 @@ export const ORCHESTRATOR_PREFIX = [
   "(for example broad research across many areas, or edits in several unrelated places).",
   "Each subagent starts with a fresh context and costs extra usage, so don't use them for small or sequential tasks.",
   "When you do use them, synthesize their results concisely for the user.",
+  "Run tests, builds, installs and servers that may take long or hang in the background and check their output,",
+  "so the user can keep talking to you while they run.",
 ].join("\n")
 
 /** Relayed tool results that reached OpenCode after Claude's turn had ended, as prompt text. */
@@ -248,6 +250,8 @@ interface RelayTurnHandle {
   interrupt(): boolean
   /** Stops one background task (an entry of Running now) without touching the rest. */
   stopTask(entryId: string): boolean
+  /** Moves one foreground command or subagent to the background (Claude Code's Ctrl+B for it): Claude is free again. */
+  backgroundTask(entryId: string): boolean
   /** Whether the process can switch to this permission mode while running (bypass needs a bypass start). */
   acceptsMode(mode: string): boolean
   /** Claude Code has reacted on its own while parked: there is output to show. */
@@ -2562,6 +2566,11 @@ export class ClaudeBridgeManager {
     })
   }
 
+  /** Moves a hung foreground command or subagent of a chat to the background (the Background button of Running now). */
+  backgroundTask(sessionID: string, profileId: string, entryId: string): boolean {
+    return this.relayTurns.get(relayKey(profileId, sessionID))?.backgroundTask(entryId) ?? false
+  }
+
   /** Stops one background task of a chat (the Stop button of Running now). */
   stopBackgroundTask(sessionID: string, profileId: string, entryId: string): boolean {
     return this.relayTurns.get(relayKey(profileId, sessionID))?.stopTask(entryId) ?? false
@@ -3688,6 +3697,17 @@ export class ClaudeBridgeManager {
                   done = tryInterrupt()
                 })
                 return done
+              },
+              backgroundTask(entryId) {
+                if (!translator.activity.some((entry) => entry.id === entryId && entry.backgroundable)) return false
+                if (closed || finished || inputClosed || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return false
+                try {
+                  // Only this task: without tool_use_id, Claude Code also moves subagents' own commands.
+                  child.stdin.write(controlLine({ subtype: "background_tasks", tool_use_id: entryId }), "utf8")
+                } catch {
+                  return false
+                }
+                return true
               },
               stopTask(entryId) {
                 const taskId = translator.rawTaskId(entryId)

@@ -570,7 +570,9 @@ export class ClaudeStreamTranslator {
 
   /** Subagents and background tasks running now (for the GUI's live status, not the chat). */
   get activity(): SubagentActivity[] {
-    return [...this.running.values()].map((a) => (this.rawTaskId(a.id) ? { ...a, stoppable: true } : { ...a }))
+    return [...this.running.values()].map((a) =>
+      this.rawTaskId(a.id) ? { ...a, stoppable: true, ...(a.background ? {} : { backgroundable: true }) } : { ...a },
+    )
   }
 
   /** A main-thread Agent call: tracked until its result (or, if backgrounded, its notification). */
@@ -795,6 +797,12 @@ export class ClaudeStreamTranslator {
       case "task_updated": {
         const status = msg.patch?.status
         if (toolUseId && typeof status === "string" && (!runId || this.currentRun.get(toolUseId) === runId)) this.taskStatus.set(toolUseId, status)
+        // Moved to the background (Ctrl+B, or our Background button).
+        const entry = toolUseId ? this.running.get(toolUseId) : undefined
+        if (entry && msg.patch?.is_backgrounded === true && !entry.background) {
+          this.running.set(toolUseId!, { ...entry, background: true })
+          this.activityChanged()
+        }
         return
       }
       case "task_progress": {
@@ -969,6 +977,8 @@ export interface SubagentActivity {
   readonly background?: boolean
   /** Claude Code can stop it by itself (the Stop button of Running now). */
   readonly stoppable?: boolean
+  /** A foreground command or subagent Claude Code can move to the background (its Ctrl+B). */
+  readonly backgroundable?: boolean
 }
 
 /** `45s`, `4m 12s`, `1h 3m`. */
