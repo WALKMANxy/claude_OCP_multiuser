@@ -537,4 +537,69 @@ describe("a Claude Code left running for a background command", () => {
     expect(killed).toHaveLength(0)
     expect(bridge.getState("s-park", "claude1").busy).toBe(false)
     bridge.disposeAll()
+  })
+  test("a run that fails on its own while the chat is idle keeps the process and shows the error when woken", async () => {
+    const { bridge, procs, killed, wakes, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    line(procs[0], { type: "system", subtype: "init" })
+    line(procs[0], { type: "result", subtype: "success", is_error: true, result: "API Error: overloaded" })
+    await tick()
+    expect(killed).toHaveLength(0)
+    expect(wakes).toHaveLength(1)
+    const woken = await drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt(BACKGROUND_WAKE_TEXT),
+    } as any)).stream)
+    expect(textOf(woken)).toContain("API Error: overloaded")
+    expect(woken.at(-1).type).toBe("finish")
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
+  })
+
+  test("a woken run that ends interrupted doesn't leave the woken turn waiting", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    line(procs[0], { type: "system", subtype: "init" })
+    line(procs[0], { type: "result", subtype: "error_during_execution", is_error: true, result: "" })
+    await tick()
+    const started = Date.now()
+    const woken = await drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt(BACKGROUND_WAKE_TEXT),
+    } as any)).stream)
+    expect(woken.at(-1).type).toBe("finish")
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
+  })
+
+  test("a refused switch is asked for again with the next message", async () => {
+    const { bridge, procs, model } = setup()
+    const req = (prompt: string) => ({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: userPrompt(prompt) }) as any
+    const first = drain((await model("claude-opus-5-5").doStream(req("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model("claude-sonnet-5-5").doStream(req("switch"))).stream)
+    await tick()
+    const id = JSON.parse(procs[0].written.join("").split("\n").find((l: string) => l.includes("set_model"))!).request_id
+    line(procs[0], { type: "control_response", response: { subtype: "error", request_id: id, error: "busy" } })
+    line(procs[0], server)
+    line(procs[0], result("ok"))
+    await second
+    const third = drain((await model("claude-sonnet-5-5").doStream(req("again"))).stream)
+    await tick()
+    expect(procs[0].written.join("").split("\n").filter((l: string) => l.includes("set_model"))).toHaveLength(2)
+    line(procs[0], result("ok"))
+    await third
+    bridge.disposeAll()
   })})

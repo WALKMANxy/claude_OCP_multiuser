@@ -3042,7 +3042,7 @@ export class ClaudeBridgeManager {
             let wakeRequested = false
             let parkedIdleTimer: ReturnType<typeof setTimeout> | undefined
             /** Switch requests sent to the running process, by id, so a refusal can be shown. */
-            const controlNotes = new Map<string, string>()
+            const controlNotes = new Map<string, { readonly what: string; readonly undo: () => void }>()
             /** Claude Code only switches to bypass mode when it was started in it. */
             const launchedBypass = liveSettings.mode === "bypassPermissions"
             /** An interrupt was sent: the next result is the interrupted run's own, not an answer. */
@@ -3590,13 +3590,18 @@ export class ClaudeBridgeManager {
                         // The settings this request asks for, switched on the running process.
                         if (settings && settings.model !== liveSettings.model) {
                           const id = `oc-${randomUUID()}`
-                          controlNotes.set(id, "model")
+                          const previous = liveSettings.model
+                          const wanted = settings.model
+                          // Refused: still the old model, so the next request asks again.
+                          controlNotes.set(id, { what: "model", undo: () => { if (liveSettings.model === wanted) liveSettings.model = previous } })
                           child.stdin.write(controlLine({ subtype: "set_model", model: settings.model }, id), "utf8")
                           liveSettings.model = settings.model
                         }
                         if (settings && settings.mode !== liveSettings.mode) {
                           const id = `oc-${randomUUID()}`
-                          controlNotes.set(id, "permission mode")
+                          const previous = liveSettings.mode
+                          const wanted = settings.mode
+                          controlNotes.set(id, { what: "permission mode", undo: () => { if (liveSettings.mode === wanted) liveSettings.mode = previous } })
                           child.stdin.write(controlLine({ subtype: "set_permission_mode", mode: settings.mode }, id), "utf8")
                           liveSettings.mode = settings.mode
                         }
@@ -3888,13 +3893,14 @@ export class ClaudeBridgeManager {
                 }
 
                 if (msg?.type === "control_response") {
-                  const what = controlNotes.get(msg.response?.request_id)
-                  if (what) {
+                  const note = controlNotes.get(msg.response?.request_id)
+                  if (note) {
                     controlNotes.delete(msg.response.request_id)
                     if (msg.response.subtype === "error") {
+                      note.undo()
                       translator.closeOpenBlocks()
                       const id = `text-control-${++blockCounter}`
-                      const notice = `Claude Code refused to switch the ${what}: ${String(msg.response.error ?? "no reason given")}`
+                      const notice = `Claude Code refused to switch the ${note.what}: ${String(msg.response.error ?? "no reason given")}`
                       safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
                       safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
                       safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
@@ -3929,21 +3935,9 @@ export class ClaudeBridgeManager {
                   const rerun =
                     ((msg?.type === "assistant" || msg?.type === "stream_event") && !msg?.parent_tool_use_id) ||
                     (msg?.type === "system" && msg?.subtype === "init")
-                  if (parked && !ctrl && rerun && !wakeRequested) {
-                    // Claude Code reacts on its own (a background command finished) while the chat
-                    // is idle: the chat runs a turn to show it.
-                    // Without a way to wake the chat, the output waits for its next message.
-                    wakeRequested = Boolean(bridge.wakeSession)
-                    // A wake that failed is tried again on Claude Code's next output, not in a loop.
-                    void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {
-                      const retry = setTimeout(() => serial(() => {
-                        if (!parked || ctrl) return
-                        wakeRequested = false
-                        watchParked()
-                      }), 30_000)
-                      retry.unref?.()
-                    })
-                  }
+                  // Claude Code reacts on its own (a background command finished) while the chat
+                  // is idle: the chat runs a turn to show it.
+                  if (parked && !ctrl && rerun) requestWake()
                   if (pendingResult && rerun) {
                     // More output after a result (e.g. the main agent re-running after a
                     // background subagent finished): keep streaming until the process exits.
@@ -3967,12 +3961,34 @@ export class ClaudeBridgeManager {
                   return
                 }
 
-                // Late too (after the wait for it ran out): a run that was interrupted ends this way.
-                if (interruptPending || (parked && !ctrl && msg.subtype === "error_during_execution")) {
+                if (interruptPending) {
                   // The interrupted run's own result: the request it belonged to is over.
                   interruptPending = false
                   clearTimeout(interruptTimer)
                   if (parked && !ctrl) watchParked()
+                  return
+                }
+
+                if (parked && !ctrl && msg.is_error) {
+                  // A run failed while the chat was idle. The process and its background commands
+                  // stay; the woken turn shows the error and ends. A late result of an interrupted
+                  // run (after the wait for it ran out) ends this way too, with nothing to show.
+                  const ownRun = msg.subtype !== "error_during_execution"
+                  if (ownRun || wakeRequested) {
+                    if (ownRun) {
+                      const text = bridge.rateLimitMessage(activeProfile, turnRateLimit) ??
+                        redactSecrets(String(msg.result || `${activeProfile.name} run failed`))
+                      if (!ephemeral) session.lastError = text
+                      translator.closeOpenBlocks()
+                      const id = `text-error-${++blockCounter}`
+                      safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
+                      safeEnqueue({ type: "text-delta", id, delta: text, providerMetadata: localStatusMeta })
+                      safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
+                    }
+                    pendingResult = { subtype: msg.subtype, usage: msg.usage }
+                    requestWake()
+                  }
+                  watchParked()
                   return
                 }
 
@@ -4116,6 +4132,22 @@ export class ClaudeBridgeManager {
               parkedTimer = setTimeout(() => relayHandle.abandon("Claude Code was stopped: its background command had the chat to itself for too long."), bridge.parkedIdleMs)
               parkedTimer.unref?.()
               watchParked()
+            }
+
+            /** Wakes the idle chat once to show what Claude Code produced on its own. */
+            const requestWake = () => {
+              if (wakeRequested) return
+              // Without a way to wake the chat, the output waits for its next message.
+              wakeRequested = Boolean(bridge.wakeSession)
+              // A wake that failed is tried again on Claude Code's next output, not in a loop.
+              void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {
+                const retry = setTimeout(() => serial(() => {
+                  if (!parked || ctrl) return
+                  wakeRequested = false
+                  watchParked()
+                }), 30_000)
+                retry.unref?.()
+              })
             }
 
             /**
