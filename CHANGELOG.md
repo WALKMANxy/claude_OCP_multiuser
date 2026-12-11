@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.4 (2026-12-11)
 
 ### Added
 - Send now: a text message sent while Claude is working goes to Claude Code at once and is answered in the same turn, with or without OpenCode tools. The message shows in the chat where Claude read it, even when it arrives during a long command. Switching it to queue after Claude took it continues the same turn.
