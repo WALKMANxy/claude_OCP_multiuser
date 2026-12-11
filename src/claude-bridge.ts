@@ -34,7 +34,7 @@ import type {
   ClaudeProfileInfo,
   ClaudeSessionState,
 } from "./rpc.js"
-import { ClaudeStreamTranslator, type MainCallUsage, type SubagentActivity } from "./stream-translator.js"
+import { ClaudeStreamTranslator, formatDuration, type MainCallUsage, type SubagentActivity } from "./stream-translator.js"
 import { openStreamDebugLog, redactSecrets } from "./debug-stream.js"
 import { createPrivateDir, writePrivateFileAtomic } from "./private-fs.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -134,6 +134,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly resultGraceMs?: number
   /** How long a turn waiting on Claude Code's background work may go without output (tests). */
   readonly backgroundSilenceMs?: number
+  /** How long a silent turn may go in all before it is stopped (tests). */
+  readonly silenceStopMs?: number
   /** How long the background task list must stay empty before input closes (tests). */
   readonly idleCloseMs?: number
   /** How long a Claude Code left running for background work waits for the chat before it is stopped. */
@@ -450,8 +452,10 @@ export function claudeContextWindow(configured: number): number {
 
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
 export const RESULT_GRACE_MS = 15_000
-/** A turn whose Claude Code produces nothing for this long (no OpenCode tool running) is stopped. */
+/** A turn whose Claude Code produces nothing for this long (no OpenCode tool running) gets a notice. */
 export const BACKGROUND_SILENCE_MS = 30 * 60_000
+/** A turn silent for this long in all (the notice was shown, nobody acted) is stopped. */
+export const SILENCE_STOP_MS = 2 * 60 * 60_000
 /** How long Claude Code's background task list must stay empty after a result before input closes. */
 export const IDLE_CLOSE_MS = 1_500
 /** A Claude Code kept alive for background work is stopped after this long without output or the chat. */
@@ -588,6 +592,24 @@ function isCheckpointMessage(msg: any): boolean {
 
 export const PLUGIN_RELOAD_NOTICE =
   "Interrupted: the Claude multiuser plugin was reloaded (for example after a file change or an update). Your Claude session is kept; send a message to continue."
+/**
+ * The notice a reply gets when Claude Code has been silent for long: what is running and how
+ * to get Claude back without killing it.
+ */
+export function silenceNotice(activity: readonly SubagentActivity[], silentMs: number, now = Date.now()): string {
+  const running = activity
+    .filter((item) => !item.background)
+    .slice(0, 3)
+    .map((item) => `${oneLine(item.description || item.label, 80)} (running ${formatDuration(now - item.startedAt)})`)
+  const what = running.length > 0 ? ` Still running: ${running.join(", ")}.` : ""
+  return (
+    `No output from Claude Code for ${formatDuration(silentMs)}.${what} It is not stopped. ` +
+    "To free Claude and keep the work, use Background in Running now; to ask what is happening, " +
+    "send /btw with your question; to end this answer, press Stop."
+  )
+}
+const SILENCE_NOTICE_RE =
+  /^(?:No output from Claude Code for [^\n]{1,20}\.[\s\S]{0,600}press Stop\.|Claude Code produced no output for [^\n]{1,20}, so this answer was stopped\.)$/
 /** Notices the bridge appends to a reply; recognised by text when a model switch stripped their metadata. */
 const LIMIT_NOTICE_RE =
   /^[^\n]{1,200}: (?:5-hour limit|weekly limit|usage limit) reached(?:, resets [^\n]{1,80})?\. Switch to another Claude profile to continue\.$/
@@ -615,7 +637,7 @@ function isLocalNoticePart(part: any, profileId?: string): boolean {
   if (part?.type !== "text" || typeof part.text !== "string") return false
   const text = part.text.trim()
   return text === PLUGIN_RELOAD_NOTICE || text === COMPACTION_FAILED_NOTICE ||
-    text === COMPACTION_TIMEOUT_NOTICE || LIMIT_NOTICE_RE.test(text)
+    text === COMPACTION_TIMEOUT_NOTICE || LIMIT_NOTICE_RE.test(text) || SILENCE_NOTICE_RE.test(text)
 }
 
 /**
@@ -1497,6 +1519,7 @@ export class ClaudeBridgeManager {
   private readonly maxHandoffChars: number
   private readonly resultGraceMs: number
   private readonly backgroundSilenceMs: number
+  private readonly silenceStopMs: number
   private readonly idleCloseMs: number
   private readonly parkedIdleMs: number
   private readonly parkedSettleMs: number
@@ -1572,6 +1595,7 @@ export class ClaudeBridgeManager {
     this.maxHandoffChars = options?.maxHandoffChars ?? DEFAULT_HANDOFF_MAX_CHARS
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.backgroundSilenceMs = options?.backgroundSilenceMs ?? BACKGROUND_SILENCE_MS
+    this.silenceStopMs = Math.max(this.backgroundSilenceMs, options?.silenceStopMs ?? SILENCE_STOP_MS)
     this.idleCloseMs = options?.idleCloseMs ?? IDLE_CLOSE_MS
     this.parkedIdleMs = options?.parkedIdleMs ?? PARKED_IDLE_MS
     this.parkedSettleMs = options?.parkedSettleMs ?? PARKED_SETTLE_MS
@@ -4595,14 +4619,20 @@ export class ClaudeBridgeManager {
             }
 
             /**
-             * A Claude Code that produces nothing for long (while no relayed OpenCode tool is still
-             * running for it) is stopped: no turn waits forever on an open input.
+             * A Claude Code that produces nothing for long (while no relayed OpenCode tool or approval
+             * is waiting) first gets a notice in the reply: a long test or build is not a reason to
+             * kill it, and the user can move it to the background, ask with /btw or stop the
+             * answer. Only a turn silent for `silenceStopMs` in all is stopped (spare interrupt
+             * first, so background work survives).
              */
-            const armSilence = () => {
+            const armSilence = (since = Date.now()) => {
               if (silenceTimer) clearTimeout(silenceTimer)
               silenceTimer = undefined
               // A parked Claude Code has its own bound (parkedIdleMs).
               if (parked) return
+              const elapsed = Date.now() - since
+              const noticed = elapsed >= bridge.backgroundSilenceMs
+              const wait = Math.max(1, (noticed ? bridge.silenceStopMs : bridge.backgroundSilenceMs) - elapsed)
               silenceTimer = setTimeout(() => serial(() => {
                 silenceTimer = undefined
                 if (closed || finished || parked) return
@@ -4611,16 +4641,33 @@ export class ClaudeBridgeManager {
                 if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armSilence()
                 if (pendingResult) {
                   finishFromResult("silence_timeout")
-                } else {
-                  finished = true
-                  translator.finalize("failed")
-                  const text = "Claude Code produced no output for a long time, so this turn was stopped."
-                  if (!ephemeral) session.lastError = text
-                  safeEnqueue({ type: "error", error: new Error(text) })
-                  safeClose()
+                  bridge.killProc(child)
+                  return
                 }
+                const silentMs = Date.now() - since
+                if (silentMs < bridge.silenceStopMs) {
+                  if (!ephemeral) {
+                    const id = `text-silence-${++blockCounter}`
+                    safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
+                    safeEnqueue({ type: "text-delta", id, delta: silenceNotice(translator.activity, silentMs), providerMetadata: localStatusMeta })
+                    safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
+                  }
+                  return armSilence(since)
+                }
+                // Silent for good: end the answer the way Stop does, killing only what ignores it.
+                const text = `Claude Code produced no output for ${formatDuration(silentMs)}, so this answer was stopped.`
+                if (!ephemeral) session.lastError = text
+                const noticeId = `text-silence-${++blockCounter}`
+                safeEnqueue({ type: "text-start", id: noticeId, providerMetadata: localStatusMeta })
+                safeEnqueue({ type: "text-delta", id: noticeId, delta: text, providerMetadata: localStatusMeta })
+                safeEnqueue({ type: "text-end", id: noticeId, providerMetadata: localStatusMeta })
+                if (tryInterrupt()) return
+                finished = true
+                translator.finalize("failed")
+                safeEnqueue({ type: "error", error: new Error(text) })
+                safeClose()
                 bridge.killProc(child)
-              }), bridge.backgroundSilenceMs)
+              }), wait)
               silenceTimer.unref?.()
             }
 

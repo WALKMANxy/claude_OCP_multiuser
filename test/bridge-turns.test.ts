@@ -573,9 +573,46 @@ describe("prompt transport", () => {
       expect(Date.now() - started).toBeLessThan(5_000)
     })
 
-    test("a Claude Code silent before any result is stopped with an error", async () => {
-      const { parts } = await run(async () => {}, { backgroundSilenceMs: 80, execFileFn: () => {} })
+    test("a long silence gets a notice naming what runs, and the turn goes on", async () => {
+      const { parts } = await run(async (proc) => {
+        await tick()
+        line(proc, { type: "system", subtype: "task_started", task_id: "b1", tool_use_id: "T1", task_type: "local_bash", is_backgrounded: false, description: "Run the test suite" })
+        // Far longer than the notice limit, well within the stop limit.
+        await tick(200)
+        line(proc, { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "T1", content: "ok" }] } })
+        line(proc, { type: "result", subtype: "success", is_error: false, result: "tests pass" })
+        exit(proc)
+      }, { backgroundSilenceMs: 60, silenceStopMs: 60_000, execFileFn: () => {} })
+      const notices = parts.filter((p: any) => p.type === "text-delta" && /^No output from Claude Code/.test(p.delta))
+      // Once per silent stretch, not every period.
+      expect(notices.length).toBe(1)
+      expect(notices[0].delta).toContain("Run the test suite")
+      expect(notices[0].delta).toContain("Background")
+      expect(notices[0].providerMetadata?.claude1?.localStatus).toBe(true)
+      expect(parts.some((p: any) => p.type === "error")).toBe(false)
+      expect(parts.some((p: any) => p.type === "finish")).toBe(true)
+    })
+
+    test("a Claude Code silent past the stop limit with nothing in the background ends with an error", async () => {
+      const { parts } = await run(async () => {}, { backgroundSilenceMs: 40, silenceStopMs: 120, execFileFn: () => {} })
+      expect(parts.some((p: any) => p.type === "text-delta" && /^No output from Claude Code/.test(p.delta))).toBe(true)
       expect(parts.some((p: any) => p.type === "error" && /no output/.test(String(p.error?.message)))).toBe(true)
+    })
+
+    test("a Claude Code silent past the stop limit is interrupted, sparing background work", async () => {
+      let written = ""
+      const { parts } = await run(async (proc) => {
+        proc.stdin.on("data", (chunk: Buffer) => (written += chunk.toString("utf8")))
+        await tick()
+        // A background subagent from earlier: the stop must not take it down.
+        line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A1", task_type: "local_agent" }] })
+        await tick(400)
+        exit(proc)
+      }, { backgroundSilenceMs: 40, silenceStopMs: 120, execFileFn: () => {} })
+      expect(parts.some((p: any) => p.type === "text-delta" && /so this answer was stopped/.test(p.delta))).toBe(true)
+      expect(parts.some((p: any) => p.type === "finish")).toBe(true)
+      const interrupt = written.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m: any) => m.request?.subtype === "interrupt")
+      expect(interrupt?.request?.spare_background_tasks).toBe(true)
     })
 
     test("background work that goes silent ends the turn after the silence limit", async () => {
@@ -584,7 +621,7 @@ describe("prompt transport", () => {
         await tick()
         line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "B", task_type: "local_bash" }] })
         line(proc, { type: "result", subtype: "success", is_error: false, result: "waiting" })
-      }, { backgroundSilenceMs: 80, execFileFn: () => {} })
+      }, { backgroundSilenceMs: 80, silenceStopMs: 80, execFileFn: () => {} })
       // Ended by the silence limit (the fake never exits by itself).
       expect(parts.some((p: any) => p.type === "finish")).toBe(true)
       expect(Date.now() - started).toBeLessThan(5_000)
