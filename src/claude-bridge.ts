@@ -2976,6 +2976,11 @@ export class ClaudeBridgeManager {
           // rate for it (Claude Code treats every -p run as the main conversation).
           env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m"
         }
+        if (ephemeral) {
+          // CLAUDE.md files (the profile's and the project's) would cost tokens on every title and
+          // can steer it; OpenCode's request carries what it needs.
+          env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1"
+        }
         const debugLog = openStreamDebugLog(sessionID, bridge.env ?? process.env)
         debugLog?.spawn(cliArgs)
 
