@@ -106,22 +106,41 @@ behaviour changes, a fresh reviewer before merging into `dev`.
    on the live process, from send now during a run (the answer shows in the running reply at
    once) or as a normal message while parked; a one-off `--fork-session --no-session-persistence
    --tools ""` run when no process is live (verified for real).
-1. **Extract the host** (no behaviour change): move the doStream closure state into
-   `ClaudeSessionHost` (process, translator, run state, relay steps, park/wake). All tests green.
-2b. **Native turns**: turn ends at `result` whenever the request is not ephemeral; steer never
-   refused; wake-ups for any self-started run.
-3. **Hung work**: foreground tasks in Running now with Background and Stop; last-activity;
-   watchdog notice instead of kill; restart warning for background work.
-4. **`/btw`** via `side_question` (fork fallback), and the prompt line.
+3. **Hung work.** Done:
+   - Running now lists foreground commands and subagents, with Background (`background_tasks` +
+     `tool_use_id`) and Stop.
+   - The prompt line asks Claude to run long or hang-prone work in the background.
+   - Watchdog: after 30 min without output, the reply gets a notice naming what runs and the way
+     out (Background, `/btw`, Stop). Nothing is killed. Only a run silent for 2 h in all is
+     stopped, with the spare interrupt when background work runs, so that work survives.
+   - Restart question: a message that needs a new process while background work runs shows
+     OpenCode's permission prompt (`claude.restart`, the work listed). Declined or unanswered
+     (5 min), the running process answers with its current settings and a notice, and it is
+     kept for later messages until it ends.
+2c. **Code Mode while idle.** Done: a background subagent's relayed OpenCode tool call wakes the
+   chat (`RELAY_WAKE_TEXT`). The woken turn runs the call as a regular tool step, hands the
+   result back, and parks again (`finish` raw `background_relay`) unless the main agent started
+   a run meanwhile, in which case the turn ends with that run's result as usual.
+2b. **Native turns.** Reached without a separate step. A turn ends at its run's `result`: it
+   parks when background work runs, else input closes after `IDLE_CLOSE_MS` (1.5 s) of an empty
+   task list. Steer is refused only inside that 1.5 s window, and OpenCode then delivers the
+   message as a normal request to the next run. Wake-ups cover every self-started run.
+1. **Extract the host** (no behaviour change). Deferred. Every behaviour above works on the
+   existing closure, which 280 tests cover. Moving roughly 1,500 lines of closure state into a
+   class is pure risk for the plugin in daily use. It is worth doing only when a feature needs
+   one host to outlive its request's closure, for example keeping an idle process for
+   start-up speed (see the open questions).
 5. **Codex and Antigravity**: same model on their APIs (`turn/steer`, background terminals, ACP
-   sessions), after their own probes.
+   sessions), after their own probes. Each on its own `feat/session-host` branch and worktree
+   (`D:\coding\wt\codex-session-host`, `D:\coding\wt\agy-session-host`), with its own
+   `SESSION_HOST.md`.
 
-## 4. Open questions for Phase 2
-- A background subagent calling an OpenCode tool (Code Mode) while the chat is idle gets an
-  error for now (it used to be served by the held request). Routing it needs run tracking:
-  wake the chat, run the tool in that turn, then park again with no result to wait for.
+## 4. Open questions
 - How OpenCode shows a turn whose request ended while Claude Code went on (a self-started run):
   today's wake-up text, or a quieter synthetic turn.
 - Idle cap for a host with no background work: today the process exits after the result
   (stdin closed). Keeping it alive saves start-up time (~0.5 s) but holds memory; proposal:
   close after 10 min idle with no tasks.
+- A kept process (restart declined) runs with its old approval mode. If the change was Auto to
+  Ask, its tools still run without prompts until it ends. The notice says so; a stricter
+  option is to refuse "keep" when the change tightens approvals.
