@@ -169,7 +169,6 @@ export class ClaudeStreamTranslator {
   /** Claude Code's latest background task list (raw task ids), and a recheck when a grace ends. */
   private lastListed?: Set<string>
   /** Whether every task in that list is a standalone command (no agent, nothing a subagent owns). */
-  private listedOnlyCommands = false
   private graceTimer?: ReturnType<typeof setTimeout>
   /** The turn was finalized: no more lines or rechecks. */
   private done = false
@@ -320,14 +319,6 @@ export class ClaudeStreamTranslator {
    */
   get backgroundIdle(): boolean {
     return !this.lastListed || this.lastListed.size === 0
-  }
-
-  /**
-   * Claude Code lists background work and all of it is standalone commands (a dev server, a test
-   * run): nothing the main agent or a subagent is still working on.
-   */
-  get onlyBackgroundCommands(): boolean {
-    return this.listedOnlyCommands && ![...this.running.values()].some((entry) => entry.kind === "subagent")
   }
 
   /** Claude Code's own id of a task shown in Running now (the entry id is the tool call's). */
@@ -895,8 +886,6 @@ export class ClaudeStreamTranslator {
   private reconcileTasks(tasks: unknown): void {
     if (!Array.isArray(tasks)) return
     const listed = new Set<string>()
-    let commands = 0
-    let others = 0
     for (const task of tasks) {
       const id = typeof task?.task_id === "string" ? task.task_id : ""
       if (!id) continue
@@ -905,13 +894,10 @@ export class ClaudeStreamTranslator {
         this.ownedTasks.add(id)
       }
       listed.add(id)
-      if (isAgentTask(task) || this.ownedTasks.has(id)) others++
-      else commands++
       const key = this.taskIds.get(id) ?? id
       if (typeof task.run_id === "string" && task.run_id && !this.ownedTasks.has(id)) this.advanceRun(key, task.run_id, isAgentTask(task))
     }
     this.lastListed = listed
-    this.listedOnlyCommands = commands > 0 && others === 0
     this.pruneUnlisted()
   }
 

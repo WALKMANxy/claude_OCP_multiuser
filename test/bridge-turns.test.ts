@@ -491,7 +491,7 @@ describe("prompt transport", () => {
     }
     const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
 
-    test("input stays open while a background task is listed, and closes once the list is empty", async () => {
+    test("input stays open while a background task is listed; the parked process closes it once the list stays empty", async () => {
       const order: string[] = []
       const { parts } = await run(async (proc, ended) => {
         await tick()
@@ -522,7 +522,7 @@ describe("prompt transport", () => {
       expect(closedAtResult).toBe(true)
     })
 
-    test("a momentarily empty list doesn't close input when the agent is listed again", async () => {
+    test("a parked process whose list is empty only for a moment keeps its input open", async () => {
       const order: string[] = []
       await run(async (proc, ended) => {
         await tick()
@@ -530,6 +530,8 @@ describe("prompt transport", () => {
         line(proc, { type: "result", subtype: "success", is_error: false, result: "waiting" })
         await tick()
         line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [] })
+        // Listed again within the settle time.
+        await tick(10)
         line(proc, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent", run_id: "r2" }] })
         await tick(100)
         order.push(ended() ? "closed" : "open")

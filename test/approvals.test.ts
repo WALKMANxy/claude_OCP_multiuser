@@ -208,6 +208,27 @@ describe("approval review fixes", () => {
     bridge.disposeAll()
   })
 
+  test("rejecting a background subagent's request while the chat is idle only denies it", async () => {
+    const env = makeBridge(async () => {
+      throw new Error("rejected")
+    }, { idleCloseMs: 20 })
+    env.bridge.setMode("r9", "claude1", "default")
+    const lm = env.bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const reading = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "r9" }, prompt: [user("go")] } as any)).stream)
+    await tick()
+    const proc = env.procs[0]
+    proc.stdout.write(`${JSON.stringify({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })}\n`)
+    proc.stdout.write(`${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Launched." })}\n`)
+    await reading
+    // The parked subagent asks; the user rejects.
+    await bashCall(proc, { command: "rm -rf build" })
+    const res = await (env.bridge as any).handleRelayCall("claude1|r9", "approve", { tool_name: "Bash", input: { command: "rm -rf build" } }, new AbortController().signal)
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ behavior: "deny", message: "The user rejected this action." })
+    await tick(30)
+    expect(proc.signalCode).toBeNull()
+    env.bridge.disposeAll()
+  })
+
   test("a cancelled request withdraws OpenCode's prompt", async () => {
     const withdrawn: string[] = []
     const env = makeBridge(() => new Promise(() => {}))

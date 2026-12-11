@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { BACKGROUND_WAKE_TEXT, ClaudeBridgeManager } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, ClaudeBridgeManager, parseSideQuestion } from "../src/claude-bridge.js"
 
 function makeProc() {
   const proc = new EventEmitter() as any
@@ -316,7 +316,7 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
-  test("changing settings says that the background command was stopped", async () => {
+  test("changing settings says that the background work was stopped", async () => {
     const { bridge, procs, model, request } = setup()
     const first = drain((await model().doStream(request("go"))).stream)
     await tick()
@@ -328,7 +328,7 @@ describe("a Claude Code left running for a background command", () => {
     line(procs[1], result("ok"))
     procs[1].stdout.end()
     procs[1].emit("close", 0)
-    expect(textOf(await second)).toContain("The background command was stopped")
+    expect(textOf(await second)).toContain("background work was stopped")
     bridge.disposeAll()
   })
 
@@ -540,7 +540,7 @@ describe("a Claude Code left running for a background command", () => {
     expect(killed.length).toBeGreaterThan(0)
     line(procs[1], server)
     line(procs[1], result("up2"))
-    expect(textOf(await second)).toContain("The background command was stopped")
+    expect(textOf(await second)).toContain("background work was stopped")
     const third = drain((await model().doStream(req("plan", "plan again"))).stream)
     await tick()
     expect(procs).toHaveLength(2)
@@ -687,4 +687,111 @@ describe("a Claude Code left running for a background command", () => {
     procs[0].emit("close", 0)
     await turn
     bridge.disposeAll()
-  })})
+  })
+
+  test("a parked process answers an OpenCode tool call from background work at once, instead of hanging", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    bridge.updateToolSnapshot("claude1", "s-park", { subagent: { description: "Run an OpenCode subagent.", input: { type: "object", properties: { prompt: { type: "string" } } } } })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(procs[0], result("Launched."))
+    await first
+    const answer = await (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    expect(answer.isError).toBe(true)
+    expect(answer.content[0].text).toContain("while the chat is idle")
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
+  })
+})
+
+describe("/btw: a side question beside the conversation", () => {
+  const sideRequests = (proc: any) => proc.written.join("").split("\n").filter(Boolean).map((l: string) => JSON.parse(l))
+    .filter((m: any) => m.type === "control_request" && m.request.subtype === "side_question")
+  const answerSide = (proc: any, id: string, answer: string) =>
+    line(proc, { type: "control_response", response: { subtype: "success", request_id: id, response: { response: answer, synthetic: false } } })
+  const tagged = (id: string, value: string) => ({ role: "user", content: [{ type: "text", text: value }], providerOptions: { claudeMultiuser: { messageId: id } } })
+
+  test("parseSideQuestion", () => {
+    expect(parseSideQuestion("/btw is it ok?")).toBe("is it ok?")
+    expect(parseSideQuestion("  /BTW\n multi\nline ")).toBe("multi\nline")
+    expect(parseSideQuestion("/btw")).toBe("")
+    expect(parseSideQuestion("/btwx no")).toBeNull()
+    expect(parseSideQuestion("by the way /btw")).toBeNull()
+  })
+
+  test("while background work runs, the live process answers and nothing is sent as a message", async () => {
+    const { bridge, procs, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(procs[0], result("Launched."))
+    await first
+    const btw = drain((await model().doStream(request("/btw is the subagent stuck?"))).stream)
+    await tick()
+    const [ask] = sideRequests(procs[0])
+    expect(ask.request).toEqual({ subtype: "side_question", question: "is the subagent stuck?" })
+    answerSide(procs[0], ask.request_id, "No, it's running the tests.")
+    expect(textOf(await btw)).toBe("No, it's running the tests.")
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).not.toContain('"type":"user","message":{"role":"user","content":"/btw')
+    expect(procs[0].stdinEnded).toBe(false)
+    bridge.disposeAll()
+  })
+
+  test("sent with send now during a hung command: answered in the running reply at once", async () => {
+    const { bridge, procs, model, request } = setup()
+    const turn = drain((await model().doStream({ ...request("run the tests"), prompt: [tagged("u1", "run the tests")] })).stream)
+    await tick()
+    // A foreground command that doesn't return.
+    line(procs[0], { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tu-bash", name: "Bash", input: {} } } })
+    line(procs[0], { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } })
+    await tick()
+    expect(bridge.steerSession("s-park", "u2", "/btw is everything okay?")).toBe(true)
+    const [ask] = sideRequests(procs[0])
+    expect(ask.request.question).toBe("is everything okay?")
+    answerSide(procs[0], ask.request_id, "The test run hasn't printed anything for 5 minutes.")
+    await tick()
+    line(procs[0], result("Tests done."))
+    const parts = await turn
+    expect(textOf(parts)).toContain("/btw is everything okay?")
+    expect(textOf(parts)).toContain("The test run hasn't printed anything for 5 minutes.")
+    // OpenCode delivers the message after the reply: shown already, so nothing more.
+    const delivered = await drain((await model().doStream({ ...request(""), prompt: [tagged("u1", "run the tests"), { role: "assistant", content: [{ type: "text", text: "Tests done." }] }, tagged("u2", "/btw is everything okay?")] })).stream)
+    expect(textOf(delivered)).toBe("")
+    expect(procs[0].written.join("")).not.toContain("\"content\":\"/btw")
+    // Delivered after the reply: no new process for it either.
+    expect(procs).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
+  test("with no live process, a one-off copy of the session answers, with no tools and not saved", async () => {
+    const { bridge, procs, model, request } = setup()
+    const first = drain((await model().doStream(request("hello"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "init", session_id: "claude-sess-1" })
+    line(procs[0], result("hi"))
+    await tick(80)
+    procs[0].stdout.end()
+    procs[0].emit("close", 0)
+    await first
+    const btw = drain((await model().doStream(request("/btw what did I say?"))).stream)
+    await tick()
+    expect(procs).toHaveLength(2)
+    const args = procs[1].args as string[]
+    expect(args).toEqual(expect.arrayContaining(["--resume", "claude-sess-1", "--fork-session", "--no-session-persistence"]))
+    expect(args[args.indexOf("--tools") + 1]).toBe("")
+    expect(procs[1].written.join("")).toContain("what did I say?")
+    line(procs[1], result("You said hello."))
+    expect(textOf(await btw)).toBe("You said hello.")
+    bridge.disposeAll()
+  })
+
+  test("a bare /btw explains itself and starts nothing", async () => {
+    const { bridge, procs, model, request } = setup()
+    const parts = await drain((await model().doStream(request("/btw"))).stream)
+    expect(textOf(parts)).toContain("Ask with /btw")
+    expect(procs).toHaveLength(0)
+    bridge.disposeAll()
+  })
+})

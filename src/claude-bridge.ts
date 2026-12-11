@@ -134,12 +134,12 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly backgroundSilenceMs?: number
   /** How long the background task list must stay empty before input closes (tests). */
   readonly idleCloseMs?: number
-  /** How long a Claude Code left running for background commands waits for the chat before it is stopped. */
+  /** How long a Claude Code left running for background work waits for the chat before it is stopped. */
   readonly parkedIdleMs?: number
   /** How long a parked Claude Code with nothing left running waits for a reaction before it exits (tests). */
   readonly parkedSettleMs?: number
   /**
-   * Wakes an idle chat: Claude Code reacted on its own (a background command finished) and the
+   * Wakes an idle chat: Claude Code reacted on its own (background work finished) and the
    * chat has to run a turn to show it.
    */
   readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
@@ -207,6 +207,11 @@ interface ManagedSession {
   compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
   steeredMessages?: Set<string>
+  /**
+   * Side questions (/btw) sent with "send now", by inbox ID: answered by the live process at
+   * once; shown in the running reply, or else when OpenCode delivers the message.
+   */
+  sideAnswers?: Map<string, { readonly question: string; readonly answer: Promise<string>; shown: boolean }>
   /** Bumped by resetSession: a turn that started before a reset must not resume the old session. */
   generation: number
 }
@@ -222,6 +227,8 @@ interface RelayTurnHandle {
   isContinuation(options: LanguageModelV3CallOptions): boolean
   steer(id: string, text: string): boolean
   cancelSteerBoundary(id: string): void
+  /** Asks the live process a side question (Claude Code's side_question): its run and work go on untouched. */
+  sideQuestion(question: string): Promise<string>
   /** A relayed tool call from Claude Code (through the MCP relay). */
   call(toolName: string, args: unknown, signal: AbortSignal): Promise<McpCallToolResult>
   /** True between steps: the turn is waiting for OpenCode to run its relayed calls. */
@@ -231,15 +238,15 @@ interface RelayTurnHandle {
   /** The Claude process has finished (it may have, while OpenCode ran the tools). */
   readonly ended: boolean
   /**
-   * The reply is done and the Claude process stays alive for background commands (a dev server):
+   * The reply is done and the Claude process stays alive for background work (a dev server, a subagent):
    * the chat is idle, and the next request can talk to the same process.
    */
   readonly parked: boolean
   /** The spawn arguments (minus the session to resume) the parked process was started with. */
   readonly spawnKey: string
-  /** The user stopped the request: interrupts Claude's run and keeps the process when only background commands are left. */
+  /** The user stopped the request: interrupts Claude's run and keeps the process (and its background work) when background work is running. */
   interrupt(): boolean
-  /** Stops one background command (an entry of Running now) without touching the rest. */
+  /** Stops one background task (an entry of Running now) without touching the rest. */
   stopTask(entryId: string): boolean
   /** Whether the process can switch to this permission mode while running (bypass needs a bypass start). */
   acceptsMode(mode: string): boolean
@@ -443,9 +450,9 @@ export const RESULT_GRACE_MS = 15_000
 export const BACKGROUND_SILENCE_MS = 30 * 60_000
 /** How long Claude Code's background task list must stay empty after a result before input closes. */
 export const IDLE_CLOSE_MS = 1_500
-/** A Claude Code kept alive for background commands (a dev server) is stopped after this long without the chat. */
+/** A Claude Code kept alive for background work is stopped after this long without output or the chat. */
 export const PARKED_IDLE_MS = 2 * 60 * 60_000
-/** A parked Claude Code whose background commands all ended exits after this long without reacting. */
+/** A parked Claude Code whose background work all ended exits after this long without reacting. */
 export const PARKED_SETTLE_MS = 15_000
 /** Permission modes Claude Code can switch between while running (the others change what it is started with). */
 const LIVE_PERMISSION_MODES = new Set(["bypassPermissions", "plan"])
@@ -453,7 +460,7 @@ const LIVE_PERMISSION_MODES = new Set(["bypassPermissions", "plan"])
 function controlLine(request: Record<string, unknown>, id = `oc-${randomUUID()}`): string {
   return `${JSON.stringify({ type: "control_request", request_id: id, request })}\n`
 }
-/** The message that wakes an idle chat when a background command finishes and Claude Code reacts. */
+/** The message that wakes an idle chat when background work finishes and Claude Code reacts. */
 export const BACKGROUND_WAKE_TEXT = "Background work Claude Code started has finished. Its follow-up is below."
 /** The wake-up text of 0.4.5, still in older chats' history. */
 const LEGACY_WAKE_TEXTS: ReadonlySet<string> = new Set([
@@ -1088,6 +1095,23 @@ export function parseChromeCommand(text: string): ChromeCommand | null {
  */
 export function isCliSlashCommand(text: string): boolean {
   return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
+}
+
+/** How long a side question (/btw) may take before the chat stops waiting for it. */
+export const SIDE_QUESTION_MS = 180_000
+
+/**
+ * The question of a `/btw <question>` message (empty for a bare `/btw`), else null. Like Claude
+ * Code's own /btw, it is answered beside the conversation and never becomes part of it.
+ */
+export function parseSideQuestion(text: string): string | null {
+  const match = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text.trim())
+  return match ? (match[1] ?? "").trim() : null
+}
+
+/** A side question's answer as shown in the chat (with the question when it can't sit right below it). */
+function sideAnswerText(question: string, answer: string, quote: boolean): string {
+  return quote ? `/btw ${oneLine(question, 200)}\n\n${answer}` : answer
 }
 
 /** Text of the final prompt message when it is a user message, otherwise null. */
@@ -2209,8 +2233,14 @@ export class ClaudeBridgeManager {
         const reason = (outcome as any).message ? String((outcome as any).message) : ""
         return answer(false, reason ? `Denied in OpenCode: ${reason}` : "Denied in OpenCode.")
       }
-      // A plain rejection stops the turn, as it does for OpenCode's own tools.
-      setTimeout(() => this.interruptSession(sessionID, profileId), 0)
+      // A plain rejection stops the turn, as it does for OpenCode's own tools. Asked by background
+      // work while the chat is idle, there is no turn to stop: the denial is the whole answer.
+      if (this.relayTurns.get(key)?.parked) return answer(false, "The user rejected this action.")
+      setTimeout(() => {
+        const turn = this.relayTurns.get(key)
+        if (turn?.parked || turn?.interrupt()) return
+        this.interruptSession(sessionID, profileId)
+      }, 0)
       return answer(false, "The user rejected this action and stopped the turn.")
     }
     return answer(true)
@@ -2393,7 +2423,8 @@ export class ClaudeBridgeManager {
 
   steerSession(sessionID: string, id: string, text: string): boolean {
     // Slash commands take the regular delivery path; some change the plugin or Claude session.
-    if (!id || !text?.trim() || isCliSlashCommand(text)) return false
+    // /btw is the exception: the live process answers it at once, beside the running turn.
+    if (!id || !text?.trim() || (isCliSlashCommand(text) && parseSideQuestion(text) === null)) return false
     for (const profile of this.profileList) {
       const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
       if (turn?.steer(id, text)) return true
@@ -2422,7 +2453,7 @@ export class ClaudeBridgeManager {
   }
 
   /**
-   * The user pressed Stop: a Claude Code that only has background commands left keeps running
+   * The user pressed Stop: a Claude Code with background work keeps running
    * (just its current run is interrupted); anything else is stopped as interruptSession does.
    */
   stopSession(sessionID: string): void {
@@ -2475,7 +2506,63 @@ export class ClaudeBridgeManager {
     return this.getState(sessionID, profile.id)
   }
 
-  /** Stops one background command of a chat (the Stop button of Running now). */
+  /**
+   * A side question (/btw) for a chat with no live Claude Code: a one-off copy of its Claude
+   * session (`--fork-session`, not saved, no tools) answers from the conversation so far.
+   */
+  async forkSideQuestion(
+    profile: ClaudeProfileInfo,
+    sessionID: string,
+    model: string,
+    question: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const resume = this.getStoredClaudeSessionId(profile.id, sessionID)
+    if (!resume) return "There's no Claude conversation in this chat yet to ask about."
+    const args = [
+      "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+      "--model", model, "--resume", resume, "--fork-session", "--no-session-persistence", "--tools", "",
+    ]
+    const prompt = `A side question, answered beside the conversation (it isn't part of it). Answer briefly from what you know so far, without tools:\n\n${question}`
+    const child = this.spawnClaude(args, buildClaudeSpawnEnv(profile, this.env), userInputLine(prompt))
+    this.activeProcs.add(child)
+    return await new Promise<string>((resolve, reject) => {
+      let settled = false
+      let stderr = ""
+      const finish = (err: Error | null, text?: string) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        signal?.removeEventListener("abort", onAbort)
+        this.activeProcs.delete(child)
+        if (child.exitCode === null && child.signalCode === null) this.killProc(child)
+        if (err) reject(err)
+        else resolve(text!)
+      }
+      const onAbort = () => finish(new Error("Stopped."))
+      const timer = setTimeout(() => finish(new Error("Claude didn't answer in time.")), SIDE_QUESTION_MS)
+      timer.unref?.()
+      if (signal?.aborted) return onAbort()
+      signal?.addEventListener("abort", onAbort, { once: true })
+      child.stderr?.on("data", (chunk) => { if (stderr.length < 4000) stderr += String(chunk) })
+      child.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))))
+      child.on("close", (code) => finish(new Error(redactSecrets(stderr.trim()) || `Claude Code exited with code ${code}.`)))
+      if (!child.stdout) return finish(new Error("Claude Code has no output."))
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        let msg: any
+        try {
+          msg = JSON.parse(line)
+        } catch {
+          return
+        }
+        if (msg?.type !== "result") return
+        if (msg.is_error) finish(new Error(redactSecrets(String(msg.result || "Claude Code could not answer."))))
+        else finish(null, typeof msg.result === "string" && msg.result.trim() ? msg.result : "Claude Code had no answer to that.")
+      })
+    })
+  }
+
+  /** Stops one background task of a chat (the Stop button of Running now). */
   stopBackgroundTask(sessionID: string, profileId: string, entryId: string): boolean {
     return this.relayTurns.get(relayKey(profileId, sessionID))?.stopTask(entryId) ?? false
   }
@@ -2653,6 +2740,32 @@ export class ClaudeBridgeManager {
       return { stream }
     }
 
+    /** A side question's (/btw) local reply: the stream starts at once, the answer follows when it comes. */
+    const sideReply = (answer: Promise<string>) => {
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
+        async start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] })
+          let text: string
+          try {
+            text = await answer
+          } catch (err) {
+            text = `Couldn't ask Claude: ${err instanceof Error ? err.message : String(err)}`
+          }
+          const textId = "text-local-side_question"
+          try {
+            controller.enqueue({ type: "text-start", id: textId, providerMetadata: localStatusMeta })
+            controller.enqueue({ type: "text-delta", id: textId, delta: text, providerMetadata: localStatusMeta })
+            controller.enqueue({ type: "text-end", id: textId, providerMetadata: localStatusMeta })
+            controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "side_question" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+            controller.close()
+          } catch {
+            // Cancelled while waiting: nobody reads it any more.
+          }
+        },
+      })
+      return { stream }
+    }
+
     const lm: LanguageModelV3 = {
       specificationVersion: "v3",
       provider: profileId,
@@ -2728,6 +2841,35 @@ export class ClaudeBridgeManager {
         }
 
 
+        const sideQuestion = ephemeral ? null : parseSideQuestion(latestUserMessageText(promptMessages) ?? "")
+        if (sideQuestion !== null) {
+          // /btw: answered beside the conversation, which never sees the question or the answer.
+          const userId = latestUserId(options)
+          const sent = userId ? session.sideAnswers?.get(userId) : undefined
+          if (sent) {
+            // Sent with "send now": the live process has it already. Shown here unless the reply showed it.
+            session.sideAnswers!.delete(userId!)
+            if (sent.shown) {
+              return {
+                stream: new ReadableStream<LanguageModelV3StreamPart>({
+                  start(controller) {
+                    controller.enqueue({ type: "stream-start", warnings: [] })
+                    controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "side_question_shown" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+                    controller.close()
+                  },
+                }),
+              }
+            }
+            sent.shown = true
+            return sideReply(sent.answer)
+          }
+          if (!sideQuestion) return localStatusReply("Ask with /btw followed by your question. It's answered beside the conversation, without interrupting Claude.", "side_question")
+          const live = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
+          return sideReply(live && !live.ended
+            ? live.sideQuestion(sideQuestion)
+            : bridge.forkSideQuestion(activeProfile, sessionID, modelID, sideQuestion, options.abortSignal))
+        }
+
         if (!ephemeral && wakeOnly) {
           // Shows what a parked Claude Code produced on its own. A wake that is stale (the user's
           // own message got there first, or the process is gone) ends at once, and never touches the process.
@@ -2759,7 +2901,7 @@ export class ClaudeBridgeManager {
               }
             }
           }
-          // A parked turn (Claude Code kept alive for a background command) takes the request
+          // A parked turn (Claude Code kept alive for background work) takes the request
           // below when it can; anything else supersedes a running or waiting turn.
           if (!relayTurn?.parked && (relayTurn || session.activeProc)) bridge.interruptSession(sessionID, activeProfile.id)
           const userId = latestUserId(options)
@@ -2953,7 +3095,7 @@ export class ClaudeBridgeManager {
         let restartNotice = false
         if (!ephemeral && (parkedTurn || session.activeProc)) {
           // The same settings, and no history to hand over: the request goes to the process that
-          // is still running (and keeps the background command alive).
+          // is still running (and keeps the background work alive).
           if (parkedTurn?.parked && !needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey && parkedTurn.acceptsMode(liveSettings.mode)) {
             if (session.starting === startup) session.starting = undefined
             return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings) }
@@ -3041,7 +3183,7 @@ export class ClaudeBridgeManager {
             /** Closes input once Claude Code has stayed idle briefly (an empty task list can be momentary). */
             let closeTimer: ReturnType<typeof setTimeout> | undefined
             /**
-             * The reply is done and Claude Code stays alive for background commands: the OpenCode
+             * The reply is done and Claude Code stays alive for background work: the OpenCode
              * request has ended, the chat is idle. The next request (or Claude Code's own reaction
              * to a finished command, which wakes the chat) attaches to this same process.
              */
@@ -3051,6 +3193,8 @@ export class ClaudeBridgeManager {
             let parkedIdleTimer: ReturnType<typeof setTimeout> | undefined
             /** Switch requests sent to the running process, by id, so a refusal can be shown. */
             const controlNotes = new Map<string, { readonly what: string; readonly undo: () => void }>()
+            /** Side questions (/btw) waiting for Claude Code's answer, by request id. */
+            const sideQuestions = new Map<string, { resolve: (answer: string) => void; reject: (err: Error) => void }>()
             /** Claude Code only switches to bypass mode when it was started in it. */
             const launchedBypass = liveSettings.mode === "bypassPermissions"
             /** An interrupt was sent: the next result is the interrupted run's own, not an answer. */
@@ -3217,7 +3361,7 @@ export class ClaudeBridgeManager {
               if (!ctrl) {
                 bufferSize += "delta" in part && typeof part.delta === "string" ? part.delta.length : 0
                 if (buffered.length >= 8_192 || bufferSize > 2_000_000) {
-                  // A parked Claude Code keeps its background command: output nobody could read is dropped instead.
+                  // A parked Claude Code keeps its background work: output nobody could read is dropped instead.
                   if (parked) return
                   relayHandle.abandon("OpenCode did not attach before the Claude output buffer filled.")
                   return
@@ -3260,6 +3404,8 @@ export class ClaudeBridgeManager {
 
             const cleanupProc = () => {
               stopped.abort()
+              for (const side of sideQuestions.values()) side.reject(new Error("Claude Code ended before it answered the side question."))
+              sideQuestions.clear()
               clearTimeout(compactTimer)
               if (resultGraceTimer) {
                 clearTimeout(resultGraceTimer)
@@ -3637,7 +3783,67 @@ export class ClaudeBridgeManager {
                 return toolsAllowed
               },
 
+              sideQuestion(question) {
+                return new Promise<string>((resolve, reject) => {
+                  if (closed || inputClosed || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
+                    reject(new Error("Claude Code is not running."))
+                    return
+                  }
+                  const id = `oc-${randomUUID()}`
+                  const timer = setTimeout(() => serial(() => {
+                    if (!sideQuestions.delete(id)) return
+                    reject(new Error("Claude Code did not answer the side question in time."))
+                    if (parked && !ctrl) watchParked()
+                  }), SIDE_QUESTION_MS)
+                  timer.unref?.()
+                  sideQuestions.set(id, {
+                    resolve: (answer) => { clearTimeout(timer); resolve(answer) },
+                    reject: (err) => { clearTimeout(timer); reject(err) },
+                  })
+                  // Waiting on an answer keeps a parked process from being closed as idle.
+                  clearTimeout(parkedIdleTimer)
+                  parkedIdleTimer = undefined
+                  try {
+                    child.stdin.write(controlLine({ subtype: "side_question", question }, id), "utf8")
+                  } catch {
+                    sideQuestions.delete(id)
+                    clearTimeout(timer)
+                    reject(new Error("Claude Code closed its input."))
+                  }
+                })
+              },
+
               steer(id, text) {
+                const sideQuestion = parseSideQuestion(text)
+                if (sideQuestion !== null) {
+                  // /btw: answered beside the run (which goes on untouched), never written as a message.
+                  if (!sideQuestion || closed || finished || inputClosed) return false
+                  const seen = session.steeredMessages ??= new Set()
+                  if (seen.has(id)) return true
+                  let answer: Promise<string>
+                  try {
+                    answer = relayHandle.sideQuestion(sideQuestion)
+                  } catch {
+                    return false
+                  }
+                  seen.add(id)
+                  if (seen.size > MAX_STEER_IDS) seen.delete(seen.values().next().value!)
+                  const answers = session.sideAnswers ??= new Map()
+                  const entry = { question: sideQuestion, answer: answer.catch((err) => `Couldn't ask Claude: ${err instanceof Error ? err.message : String(err)}`), shown: false }
+                  answers.set(id, entry)
+                  if (answers.size > MAX_STEER_IDS) answers.delete(answers.keys().next().value!)
+                  // Shown in the reply now if it's still streaming; otherwise when OpenCode delivers the message.
+                  void entry.answer.then((reply) => serial(() => {
+                    if (entry.shown || closed || !ctrl) return
+                    entry.shown = true
+                    translator.closeOpenBlocks()
+                    const blockId = `text-btw-${++blockCounter}`
+                    safeEnqueue({ type: "text-start", id: blockId, providerMetadata: localStatusMeta })
+                    safeEnqueue({ type: "text-delta", id: blockId, delta: sideAnswerText(sideQuestion, reply, true), providerMetadata: localStatusMeta })
+                    safeEnqueue({ type: "text-end", id: blockId, providerMetadata: localStatusMeta })
+                  }))
+                  return true
+                }
                 if (closed || finished || terminatedExternally || inputClosed || awaitingCompactResult || pendingResult || parked) return false
                 const seen = session.steeredMessages ??= new Set()
                 if (seen.has(id)) return true
@@ -3713,6 +3919,12 @@ export class ClaudeBridgeManager {
                     resolved: false,
                     waiting: true,
                     resolve,
+                  }
+                  if (parked && !ctrl) {
+                    // Background work calling while the chat is idle: no OpenCode turn can run it.
+                    // TODO(session host): route it through a woken turn once runs are tracked.
+                    resolve(relayError("OpenCode tools can't be used by background work while the chat is idle. Use Claude Code's own tools, or report back so the user can ask in the chat."))
+                    return
                   }
                   watch(pending)
                   relayPending.set(id, pending)
@@ -3851,7 +4063,7 @@ export class ClaudeBridgeManager {
             safeEnqueue({ type: "stream-start", warnings: [] })
             if (restartNotice) {
               const id = `text-restart-${++blockCounter}`
-              const notice = "The background command was stopped: this message needs a new Claude Code process (its effort, approval mode, tools or attachments changed)."
+              const notice = "Claude Code's background work was stopped: this message needs a new Claude Code process (its effort, approval mode, tools or attachments changed)."
               safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
               safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
               safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
@@ -3901,6 +4113,18 @@ export class ClaudeBridgeManager {
                 }
 
                 if (msg?.type === "control_response") {
+                  const side = sideQuestions.get(msg.response?.request_id)
+                  if (side) {
+                    sideQuestions.delete(msg.response.request_id)
+                    if (msg.response.subtype === "error") {
+                      side.reject(new Error(redactSecrets(String(msg.response.error || "Claude Code could not answer the side question."))))
+                    } else {
+                      const answer = msg.response.response?.response
+                      side.resolve(typeof answer === "string" && answer.trim() ? answer : "Claude Code had no answer to that.")
+                    }
+                    if (parked && !ctrl) watchParked()
+                    return
+                  }
                   const note = controlNotes.get(msg.response?.request_id)
                   if (note) {
                     controlNotes.delete(msg.response.request_id)
@@ -3937,13 +4161,14 @@ export class ClaudeBridgeManager {
 
                 if (msg?.type !== "result") {
                   // What an interrupted run still sends before its result is of no interest.
-                  if (interruptPending && (msg?.type === "assistant" || msg?.type === "stream_event" || msg?.type === "user")) return
+                  // Background subagents' lines are not part of that run: they still count.
+                  if (interruptPending && !msg?.parent_tool_use_id && (msg?.type === "assistant" || msg?.type === "stream_event" || msg?.type === "user")) return
                   // Only main-session model output (or a new init) is a re-run; subagent
                   // frames, replayed user messages and telemetry are not.
                   const rerun =
                     ((msg?.type === "assistant" || msg?.type === "stream_event") && !msg?.parent_tool_use_id) ||
                     (msg?.type === "system" && msg?.subtype === "init")
-                  // Claude Code reacts on its own (a background command finished) while the chat
+                  // Claude Code reacts on its own (background work finished) while the chat
                   // is idle: the chat runs a turn to show it.
                   if (parked && !ctrl && rerun) requestWake()
                   if (pendingResult && rerun) {
@@ -3981,7 +4206,7 @@ export class ClaudeBridgeManager {
                 }
 
                 if (parked && !ctrl && msg.is_error) {
-                  // A run failed while the chat was idle. The process and its background commands
+                  // A run failed while the chat was idle. The process and its background work
                   // stay; the woken turn shows the error and ends. A late result of an interrupted
                   // run (after the wait for it ran out) ends this way too, with nothing to show.
                   const ownRun = msg.subtype !== "error_during_execution"
@@ -4148,7 +4373,11 @@ export class ClaudeBridgeManager {
             /** Bounds a parked process that stays quiet: any output from it (a subagent at work) restarts it. */
             const armParkedTimer = () => {
               clearTimeout(parkedTimer)
-              parkedTimer = setTimeout(() => relayHandle.abandon("Claude Code was stopped: its background work went quiet for too long."), bridge.parkedIdleMs)
+              parkedTimer = setTimeout(() => serial(() => {
+                // Waiting on the user (an approval prompt) isn't quiet.
+                if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armParkedTimer()
+                relayHandle.abandon("Claude Code was stopped: its background work went quiet for too long.")
+              }), bridge.parkedIdleMs)
               parkedTimer.unref?.()
             }
 
@@ -4175,10 +4404,10 @@ export class ClaudeBridgeManager {
             const watchParked = () => {
               clearTimeout(parkedIdleTimer)
               parkedIdleTimer = undefined
-              if (!parked || ctrl || closed || inputClosed || wakeRequested || !translator.backgroundIdle) return
+              if (!parked || ctrl || closed || inputClosed || wakeRequested || !translator.backgroundIdle || sideQuestions.size > 0) return
               parkedIdleTimer = setTimeout(() => serial(() => {
                 parkedIdleTimer = undefined
-                if (parked && !ctrl && !closed && !wakeRequested && translator.backgroundIdle) closeInput()
+                if (parked && !ctrl && !closed && !wakeRequested && translator.backgroundIdle && sideQuestions.size === 0) closeInput()
               }), bridge.parkedSettleMs)
               parkedIdleTimer.unref?.()
             }

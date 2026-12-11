@@ -100,6 +100,12 @@ behaviour changes, a fresh reviewer before merging into `dev`.
 2a. **Subagents park too** (done first: small, targeted, on 0.4.5's parking, which already lets
    a process outlive its request): after the reply, background subagents no longer hold the
    turn; Stop sends the spare interrupt; the parked cap counts quiet time, not total time.
+   Done, with review fixes: rejecting a background approval while idle only denies it; output
+   of background subagents still counts during an interrupt.
+4a. **`/btw`** (done early: it is the direct answer to "is everything okay?"): `side_question`
+   on the live process, from send now during a run (the answer shows in the running reply at
+   once) or as a normal message while parked; a one-off `--fork-session --no-session-persistence
+   --tools ""` run when no process is live (verified for real).
 1. **Extract the host** (no behaviour change): move the doStream closure state into
    `ClaudeSessionHost` (process, translator, run state, relay steps, park/wake). All tests green.
 2b. **Native turns**: turn ends at `result` whenever the request is not ephemeral; steer never
@@ -111,6 +117,9 @@ behaviour changes, a fresh reviewer before merging into `dev`.
    sessions), after their own probes.
 
 ## 4. Open questions for Phase 2
+- A background subagent calling an OpenCode tool (Code Mode) while the chat is idle gets an
+  error for now (it used to be served by the held request). Routing it needs run tracking:
+  wake the chat, run the tool in that turn, then park again with no result to wait for.
 - How OpenCode shows a turn whose request ended while Claude Code went on (a self-started run):
   today's wake-up text, or a quieter synthetic turn.
 - Idle cap for a host with no background work: today the process exits after the result
