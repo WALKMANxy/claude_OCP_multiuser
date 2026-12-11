@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.5 (2026-12-11)
 
 ### Changed
 - A command Claude leaves running in the background (a dev server, a test run) no longer holds the chat busy. When Claude has finished its reply and only standalone background commands are still running, the request ends and the chat is free; Claude Code stays alive for the command, and your next message goes to the same process. When the command finishes and Claude reacts on its own, the chat wakes and shows it. A subagent Claude is still waiting on keeps the turn open as before.
