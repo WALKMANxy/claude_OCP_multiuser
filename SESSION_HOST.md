@@ -116,7 +116,8 @@ behaviour changes, a fresh reviewer before merging into `dev`.
    - Restart question: a message that needs a new process while background work runs shows
      OpenCode's permission prompt (`claude.restart`, the work listed). Declined or unanswered
      (5 min), the running process answers with its current settings and a notice, and it is
-     kept for later messages until it ends.
+     kept for later messages while that work runs. Not offered when the change asks for approval
+     prompts the running process cannot show (e.g. Auto to Ask): then it restarts, with a notice.
 2c. **Code Mode while idle.** Done: a background subagent's relayed OpenCode tool call wakes the
    chat (`RELAY_WAKE_TEXT`). The woken turn runs the call as a regular tool step, hands the
    result back, and parks again (`finish` raw `background_relay`) unless the main agent started
@@ -141,6 +142,3 @@ behaviour changes, a fresh reviewer before merging into `dev`.
 - Idle cap for a host with no background work: today the process exits after the result
   (stdin closed). Keeping it alive saves start-up time (~0.5 s) but holds memory; proposal:
   close after 10 min idle with no tasks.
-- A kept process (restart declined) runs with its old approval mode. If the change was Auto to
-  Ask, its tools still run without prompts until it ends. The notice says so; a stricter
-  option is to refuse "keep" when the change tightens approvals.
