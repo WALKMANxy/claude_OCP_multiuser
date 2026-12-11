@@ -438,4 +438,103 @@ describe("a Claude Code left running for a background command", () => {
     expect(killed.length).toBeGreaterThan(0)
     bridge.disposeAll()
     void procs
+  })
+  test("a request that reaches the process after its input was closed starts a clean new one", async () => {
+    const { bridge, procs, model, request } = setup({ parkedSettleMs: 30 })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    await tick(100)
+    expect(procs[0].stdinEnded).toBe(true)
+    const second = drain((await model().doStream(request("next"))).stream)
+    await tick()
+    expect(procs).toHaveLength(2)
+    line(procs[1], result("ok"))
+    procs[1].stdout.end()
+    procs[1].emit("close", 0)
+    const parts = await second
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    bridge.disposeAll()
+  })
+
+  test("Plan to Auto restarts (Claude Code only switches to bypass when started in it), Auto to Plan switches live", async () => {
+    const { bridge, procs, killed, model } = setup()
+    const req = (agent: string, prompt: string) => ({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium", "x-opencode-agent": agent },
+      prompt: userPrompt(prompt),
+    }) as any
+    const first = drain((await model().doStream(req("plan", "plan it"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model().doStream(req("build", "now build"))).stream)
+    await tick()
+    expect(procs).toHaveLength(2)
+    expect(killed.length).toBeGreaterThan(0)
+    line(procs[1], server)
+    line(procs[1], result("up2"))
+    expect(textOf(await second)).toContain("The background command was stopped")
+    const third = drain((await model().doStream(req("plan", "plan again"))).stream)
+    await tick()
+    expect(procs).toHaveLength(2)
+    expect(procs[1].written.join("")).toContain('"subtype":"set_permission_mode","mode":"plan"')
+    line(procs[1], result("ok"))
+    await third
+    bridge.disposeAll()
+  })
+
+  test("a late error result of an interrupted run doesn't take the process down", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    line(procs[0], { type: "result", subtype: "error_during_execution", is_error: true, result: "" })
+    await tick()
+    expect(killed).toHaveLength(0)
+    const next = drain((await model().doStream(request("still there?"))).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    line(procs[0], result("yes"))
+    await next
+    bridge.disposeAll()
+  })
+
+  test("Claude Code refusing a switch is shown in the chat", async () => {
+    const { bridge, procs, model } = setup()
+    const req = (prompt: string) => ({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: userPrompt(prompt) }) as any
+    const first = drain((await model("claude-opus-5-5").doStream(req("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model("claude-sonnet-5-5").doStream(req("switch"))).stream)
+    await tick()
+    const id = JSON.parse(procs[0].written.join("").split("\n").find((l: string) => l.includes("set_model"))!).request_id
+    line(procs[0], { type: "control_response", response: { subtype: "error", request_id: id, error: "model not available" } })
+    line(procs[0], result("ok"))
+    expect(textOf(await second)).toContain("Claude Code refused to switch the model: model not available")
+    bridge.disposeAll()
+  })
+
+  test("a request already stopped before it reaches the parked process changes nothing", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const abort = new AbortController()
+    abort.abort()
+    await expect(model().doStream({ ...request("hello"), abortSignal: abort.signal })).rejects.toBeDefined()
+    expect(procs[0].written.join("")).not.toContain("hello")
+    expect(procs[0].written.join("")).not.toContain('"subtype":"interrupt"')
+    expect(killed).toHaveLength(0)
+    expect(bridge.getState("s-park", "claude1").busy).toBe(false)
+    bridge.disposeAll()
   })})

@@ -332,7 +332,7 @@ export class ClaudeStreamTranslator {
 
   /** Claude Code's own id of a task shown in Running now (the entry id is the tool call's). */
   rawTaskId(entryId: string): string | undefined {
-    for (const [raw, key] of this.taskIds) if (key === entryId) return raw
+    for (const [raw, key] of this.taskIds) if (key === entryId && this.lastListed?.has(raw)) return raw
     return this.lastListed?.has(entryId) ? entryId : undefined
   }
 

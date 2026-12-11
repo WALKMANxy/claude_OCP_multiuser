@@ -241,6 +241,8 @@ interface RelayTurnHandle {
   interrupt(): boolean
   /** Stops one background command (an entry of Running now) without touching the rest. */
   stopTask(entryId: string): boolean
+  /** Whether the process can switch to this permission mode while running (bypass needs a bypass start). */
+  acceptsMode(mode: string): boolean
   /** Claude Code has reacted on its own while parked: there is output to show. */
   readonly wakePending: boolean
   /**
@@ -444,12 +446,12 @@ export const IDLE_CLOSE_MS = 1_500
 /** A Claude Code kept alive for background commands (a dev server) is stopped after this long without the chat. */
 export const PARKED_IDLE_MS = 2 * 60 * 60_000
 /** A parked Claude Code whose background commands all ended exits after this long without reacting. */
-export const PARKED_SETTLE_MS = 5_000
+export const PARKED_SETTLE_MS = 15_000
 /** Permission modes Claude Code can switch between while running (the others change what it is started with). */
 const LIVE_PERMISSION_MODES = new Set(["bypassPermissions", "plan"])
 /** A control request line for Claude Code (interrupt, stop a task, switch model or mode). */
-function controlLine(request: Record<string, unknown>): string {
-  return `${JSON.stringify({ type: "control_request", request_id: `oc-${randomUUID()}`, request })}\n`
+function controlLine(request: Record<string, unknown>, id = `oc-${randomUUID()}`): string {
+  return `${JSON.stringify({ type: "control_request", request_id: id, request })}\n`
 }
 /** The message that wakes an idle chat when a background command finishes and Claude Code reacts. */
 export const BACKGROUND_WAKE_TEXT = "A background command Claude Code started has finished. Its follow-up is below."
@@ -2944,7 +2946,7 @@ export class ClaudeBridgeManager {
         if (!ephemeral && (parkedTurn || session.activeProc)) {
           // The same settings, and no history to hand over: the request goes to the process that
           // is still running (and keeps the background command alive).
-          if (parkedTurn?.parked && !needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey) {
+          if (parkedTurn?.parked && !needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey && parkedTurn.acceptsMode(liveSettings.mode)) {
             if (session.starting === startup) session.starting = undefined
             return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings) }
           }
@@ -3039,6 +3041,10 @@ export class ClaudeBridgeManager {
             let parkedTimer: ReturnType<typeof setTimeout> | undefined
             let wakeRequested = false
             let parkedIdleTimer: ReturnType<typeof setTimeout> | undefined
+            /** Switch requests sent to the running process, by id, so a refusal can be shown. */
+            const controlNotes = new Map<string, string>()
+            /** Claude Code only switches to bypass mode when it was started in it. */
+            const launchedBypass = liveSettings.mode === "bypassPermissions"
             /** An interrupt was sent: the next result is the interrupted run's own, not an answer. */
             let interruptPending = false
             let interruptTimer: ReturnType<typeof setTimeout> | undefined
@@ -3516,7 +3522,10 @@ export class ClaudeBridgeManager {
                 return closed
               },
               get parked() {
-                return parked && !closed
+                return parked && !closed && !inputClosed
+              },
+              acceptsMode(mode) {
+                return mode === liveSettings.mode || (LIVE_PERMISSION_MODES.has(mode) && (mode !== "bypassPermissions" || launchedBypass))
               },
               spawnKey,
               interrupt() {
@@ -3545,6 +3554,12 @@ export class ClaudeBridgeManager {
                   start(next) { serial(() => {
                     owner = next
                     next.enqueue({ type: "stream-start", warnings: [] })
+                    if (abortSignal?.aborted && !closed && parked) {
+                      // Stopped before it started: the parked process stays as it is.
+                      next.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "interrupted" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+                      next.close()
+                      return
+                    }
                     if (closed || !parked) {
                       next.enqueue({ type: "error", error: new Error("The Claude process ended before this request could reach it.") })
                       next.close()
@@ -3574,11 +3589,15 @@ export class ClaudeBridgeManager {
                         if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
                         // The settings this request asks for, switched on the running process.
                         if (settings && settings.model !== liveSettings.model) {
-                          child.stdin.write(controlLine({ subtype: "set_model", model: settings.model }), "utf8")
+                          const id = `oc-${randomUUID()}`
+                          controlNotes.set(id, "model")
+                          child.stdin.write(controlLine({ subtype: "set_model", model: settings.model }, id), "utf8")
                           liveSettings.model = settings.model
                         }
                         if (settings && settings.mode !== liveSettings.mode) {
-                          child.stdin.write(controlLine({ subtype: "set_permission_mode", mode: settings.mode }), "utf8")
+                          const id = `oc-${randomUUID()}`
+                          controlNotes.set(id, "permission mode")
+                          child.stdin.write(controlLine({ subtype: "set_permission_mode", mode: settings.mode }, id), "utf8")
                           liveSettings.mode = settings.mode
                         }
                         if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
@@ -3819,7 +3838,7 @@ export class ClaudeBridgeManager {
             safeEnqueue({ type: "stream-start", warnings: [] })
             if (restartNotice) {
               const id = `text-restart-${++blockCounter}`
-              const notice = "The background command was stopped: this message needs a new Claude Code process (its effort, tools or attachments changed)."
+              const notice = "The background command was stopped: this message needs a new Claude Code process (its effort, approval mode, tools or attachments changed)."
               safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
               safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
               safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
@@ -3868,6 +3887,22 @@ export class ClaudeBridgeManager {
                   session.chromeByDefault = msg.tools.some((t: unknown) => String(t).startsWith("mcp__claude-in-chrome__"))
                 }
 
+                if (msg?.type === "control_response") {
+                  const what = controlNotes.get(msg.response?.request_id)
+                  if (what) {
+                    controlNotes.delete(msg.response.request_id)
+                    if (msg.response.subtype === "error") {
+                      translator.closeOpenBlocks()
+                      const id = `text-control-${++blockCounter}`
+                      const notice = `Claude Code refused to switch the ${what}: ${String(msg.response.error ?? "no reason given")}`
+                      safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
+                      safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
+                      safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
+                    }
+                  }
+                  return
+                }
+
                 if (msg?.type === "rate_limit_event") {
                   turnRateLimit = parseRateLimitInfo(msg.rate_limit_info) ?? turnRateLimit
                   bridge.recordRateLimit(activeProfile.id, msg.rate_limit_info)
@@ -3897,11 +3932,14 @@ export class ClaudeBridgeManager {
                   if (parked && !ctrl && rerun && !wakeRequested) {
                     // Claude Code reacts on its own (a background command finished) while the chat
                     // is idle: the chat runs a turn to show it.
-                    wakeRequested = true
+                    // Without a way to wake the chat, the output waits for its next message.
+                    wakeRequested = Boolean(bridge.wakeSession)
                     // A wake that failed is tried again on Claude Code's next output, not in a loop.
                     void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {
                       const retry = setTimeout(() => serial(() => {
-                        if (parked && !ctrl) wakeRequested = false
+                        if (!parked || ctrl) return
+                        wakeRequested = false
+                        watchParked()
                       }), 30_000)
                       retry.unref?.()
                     })
@@ -3929,7 +3967,8 @@ export class ClaudeBridgeManager {
                   return
                 }
 
-                if (interruptPending) {
+                // Late too (after the wait for it ran out): a run that was interrupted ends this way.
+                if (interruptPending || (parked && !ctrl && msg.subtype === "error_during_execution")) {
                   // The interrupted run's own result: the request it belonged to is over.
                   interruptPending = false
                   clearTimeout(interruptTimer)
@@ -4101,7 +4140,7 @@ export class ClaudeBridgeManager {
              */
             const tryInterrupt = (): boolean => {
               const current = ctrl
-              if (ephemeral || !current || closed || finished || inputClosed || parked || awaitingCompactResult) return false
+              if (ephemeral || !current || closed || finished || inputClosed || parked || awaitingCompactResult || steerMessages.length > 0) return false
               if (!translator.onlyBackgroundCommands || relayPending.size > 0 || dispatched.size > 0) return false
               if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return false
               try {
@@ -4117,6 +4156,7 @@ export class ClaudeBridgeManager {
                 return false
               }
               translator.settleOpenToolCalls("Interrupted.")
+              if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
               safeEnqueue({
                 type: "finish",
                 finishReason: { unified: "stop", raw: "interrupted" },
