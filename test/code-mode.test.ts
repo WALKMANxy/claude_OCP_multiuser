@@ -148,6 +148,48 @@ describe("Send now", () => {
     }
   })
 
+  test("a /btw sent during the relay wait is answered beside the turn, and its delivery continues the turn", async () => {
+    const { bridge, procs } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "btw-relay" }
+      const original = taggedUser("original", "go")
+      bridge.updateToolSnapshot("claude1", "btw-relay", TOOLS)
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [original] } as any)
+      const raw: string[] = []
+      const write = procs[0].stdin.write.bind(procs[0].stdin)
+      procs[0].stdin.write = (data: string, ...rest: any[]) => {
+        raw.push(String(data))
+        return write(data, ...rest)
+      }
+      const pending = (bridge as any).handleRelayCall("claude1|btw-relay", "subagent", {}, new AbortController().signal)
+      const call = (await readAll(first.stream)).find((p) => p.type === "tool-call")
+      // Between steps: OpenCode is running the relayed tool.
+      expect(bridge.steerSession("btw-relay", "btw-1", "/btw how far along are you?")).toBe(true)
+      const ask = raw.map((l) => JSON.parse(l)).find((m) => m.request?.subtype === "side_question")
+      expect(ask.request.question).toBe("how far along are you?")
+      line(procs[0], { type: "control_response", response: { subtype: "success", request_id: ask.request_id, response: { response: "Waiting on the subagent tool." } } })
+      await tick()
+      // OpenCode delivers the /btw at the step boundary, after the tool result.
+      const next = await lm.doStream({ headers, prompt: [
+        original, { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, output: { type: "text", value: "answer" } }] },
+        taggedUser("btw-1", "/btw how far along are you?"),
+      ] } as any)
+      expect(await pending).toMatchObject({ isError: false, content: [{ text: "answer" }] })
+      text(procs[0], "All done.")
+      line(procs[0], { type: "result", result: "All done." })
+      exit(procs[0])
+      const parts = await readAll(next.stream)
+      const shown = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+      expect(shown).toContain("Waiting on the subagent tool.")
+      expect(shown).toContain("All done.")
+      expect(raw.some((l) => l.includes('"type":"user"'))).toBe(false)
+      expect(procs).toHaveLength(1)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
   for (const end of ["interrupt", "timeout", "attaches"] as const) {
     test(`a steer handover ${end} without leaking or replaying the turn`, async () => {
       const { bridge, procs } = makeBridge({ steerAttachMs: 30 })

@@ -817,6 +817,58 @@ describe("/btw: a side question beside the conversation", () => {
     bridge.disposeAll()
   })
 
+  test("queued together with a real message: the message goes to Claude, the /btw never does, both are answered", async () => {
+    const { bridge, procs, model, request } = setup()
+    const first = drain((await model().doStream({ ...request("go"), prompt: [tagged("q0", "go")] })).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("Server up."))
+    await first
+    for (const order of [["/btw is it up?", "now add a route"], ["now add a test", "/btw which port?"]]) {
+      const before = procs[0].written.length
+      const reply = drain((await model().doStream({ ...request(""), prompt: [
+        tagged("q0", "go"), { role: "assistant", content: [{ type: "text", text: "Server up." }], providerOptions: { claude1: { claudeMultiuser: true } } },
+        tagged(`${order[0]}-id`, order[0]), tagged(`${order[1]}-id`, order[1]),
+      ] })).stream)
+      await tick()
+      const written = procs[0].written.slice(before).join("")
+      const real = order.find((t) => !t.startsWith("/btw"))!
+      const side = order.find((t) => t.startsWith("/btw"))!
+      expect(written).toContain(real)
+      expect(written).not.toContain('"content":"/btw')
+      const ask = sideRequests(procs[0]).at(-1)
+      expect(ask.request.question).toBe(side.slice(5))
+      answerSide(procs[0], ask.request_id, `side answer for ${side}`)
+      for (const part of text(`did: ${real}`)) line(procs[0], part)
+      line(procs[0], result(`did: ${real}`))
+      const shown = textOf(await reply)
+      expect(shown).toContain(`did: ${real}`)
+      expect(shown).toContain(`side answer for ${side}`)
+    }
+    expect(procs).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
+  test("input stays open until a pending side question is answered", async () => {
+    const { bridge, procs, model, request } = setup()
+    const turn = drain((await model().doStream({ ...request("quick one"), prompt: [tagged("q1", "quick one")] })).stream)
+    await tick()
+    for (const part of text("Thinking")) line(procs[0], part)
+    expect(bridge.steerSession("s-park", "q2", "/btw are you there?")).toBe(true)
+    const [ask] = sideRequests(procs[0])
+    // The run ends with nothing in the background before the answer arrives.
+    line(procs[0], result("Done."))
+    await tick(80)
+    expect(procs[0].stdinEnded).toBe(false)
+    answerSide(procs[0], ask.request_id, "Yes.")
+    await tick(80)
+    expect(procs[0].stdinEnded).toBe(true)
+    procs[0].stdout.end()
+    procs[0].emit("close", 0)
+    await turn
+    bridge.disposeAll()
+  })
+
   test("a bare /btw explains itself and starts nothing", async () => {
     const { bridge, procs, model, request } = setup()
     const parts = await drain((await model().doStream(request("/btw"))).stream)

@@ -713,7 +713,7 @@ export function lastTurnIsOwnReply(messages: readonly any[], profileId: string):
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isAnyLocalStatus(msg)) continue
     // `/chrome` toggles are answered by the plugin itself, never by Claude.
-    if (msg.role === "user" && parseChromeCommand(plainMessageText(msg))) continue
+    if (msg.role === "user" && (parseChromeCommand(plainMessageText(msg)) || parseSideQuestion(plainMessageText(msg)) !== null)) continue
     return msg.role === "assistant" && hasProfileMarker(msg, profileId)
   }
   return false
@@ -1101,6 +1101,9 @@ export function isCliSlashCommand(text: string): boolean {
   return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
 }
 
+/** Blank line between paragraphs of plugin text. */
+const PARA = String.fromCharCode(10, 10)
+
 /** How long a side question (/btw) may take before the chat stops waiting for it. */
 export const SIDE_QUESTION_MS = 180_000
 
@@ -1152,7 +1155,8 @@ export function buildHandoffHistory(
     if (options.profileId && isLocalStatusMessage(msg, options.profileId)) continue
     const text = extractTextOnly(msg.content, msg.role === "assistant")
     if (!text) continue
-    if (msg.role === "user" && parseChromeCommand(text)) continue
+    // Answered by the plugin (/chrome) or beside the conversation (/btw): not part of it.
+    if (msg.role === "user" && (parseChromeCommand(text) || parseSideQuestion(text) !== null)) continue
     const line = msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`
     if (msg.role === "user" && isCheckpointText(text)) {
       // The latest compaction checkpoint stands for everything before it: always keep it.
@@ -2196,6 +2200,8 @@ export class ClaudeBridgeManager {
       return answer(false, "Not an approval request for one of Claude Code's tool calls.")
     }
     const profileId = key.slice(0, key.indexOf("|"))
+    /** Asked by background work while the chat was idle: a rejection has no turn to stop. */
+    const askedWhileIdle = Boolean(this.relayTurns.get(key)?.parked)
     const sessionID = key.slice(key.indexOf("|") + 1)
     const approvalId = randomUUID()
     const cancelled = new Promise<"cancelled">((resolve) => {
@@ -2239,7 +2245,7 @@ export class ClaudeBridgeManager {
       }
       // A plain rejection stops the turn, as it does for OpenCode's own tools. Asked by background
       // work while the chat is idle, there is no turn to stop: the denial is the whole answer.
-      if (this.relayTurns.get(key)?.parked) return answer(false, "The user rejected this action.")
+      if (askedWhileIdle || this.relayTurns.get(key)?.parked) return answer(false, "The user rejected this action.")
       setTimeout(() => {
         const turn = this.relayTurns.get(key)
         if (turn?.parked || turn?.interrupt()) return
@@ -2499,6 +2505,7 @@ export class ClaudeBridgeManager {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
     session.steeredMessages?.clear()
+    session.sideAnswers?.clear()
     session.attemptedCheckpoint = undefined
     if (previousClaudeId) {
       void (session.compactWrite ?? Promise.resolve()).then(() =>
@@ -2775,13 +2782,134 @@ export class ClaudeBridgeManager {
       return { stream }
     }
 
-    const lm: LanguageModelV3 = {
+    /**
+     * /btw side questions: answered beside the conversation, which never sees the question or
+     * the answer. They are taken out of every prompt here, before anything else looks at it.
+     * A request that only carries side questions gets their answers as a local reply; next to
+     * a real message (several queued messages) or at a Code Mode step, the turn runs on the
+     * prompt without them and the answers are added to its reply between blocks.
+     */
+    const withSideQuestions = async (options: LanguageModelV3CallOptions): Promise<{ stream: ReadableStream<LanguageModelV3StreamPart> }> => {
+      const headers: Record<string, string | undefined> = options.headers ?? {}
+      const requestKind = headers["x-opencode-request-kind"]?.trim() || "primary"
+      const prompt = options.prompt ?? []
+      const isSide = (message: any) => message?.role === "user" && parseSideQuestion(plainMessageText(message)) !== null
+      const activeProfile = bridge.getProfile(profileId)
+      const sessionID = headers["x-opencode-session-id"]?.trim()
+      if (requestKind === "title" || requestKind === "generate" || !activeProfile || !sessionID || bridge.disposed || !prompt.some(isSide)) {
+        return lm.doStreamInner(options)
+      }
+      const session = bridge.getOrCreateSession(sessionID, activeProfile)
+      const boundary = prompt.findLastIndex((m: any) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m))
+      const tail = prompt.slice(boundary + 1)
+      const others = tail.filter((m: any) => m.role === "user" && !isSide(m))
+      const cleaned: LanguageModelV3CallOptions = { ...options, prompt: prompt.filter((m: any) => !isSide(m)) }
+      const key = relayKey(activeProfile.id, sessionID)
+      const relayTurn = bridge.relayTurns.get(key)
+      const continuation = Boolean(relayTurn?.detached &&
+        (extractToolResultsFromPrompt(cleaned.prompt, relayTurn.dispatched).size > 0 || relayTurn.isContinuation(cleaned)))
+      const ask = (question: string): Promise<string> => {
+        const live = bridge.relayTurns.get(key)
+        const fork = () => bridge.forkSideQuestion(activeProfile, sessionID, modelID, question, options.abortSignal)
+        // A process that has just closed its input can't answer: a one-off copy does.
+        return live && !live.ended ? live.sideQuestion(question).catch(fork) : fork()
+      }
+      const usage = "Ask with /btw followed by your question. It's answered beside the conversation, without interrupting Claude."
+      const answers: Array<{ readonly question: string; readonly answer: Promise<string> }> = []
+      for (const message of tail) {
+        if (!isSide(message)) continue
+        const question = parseSideQuestion(plainMessageText(message)) ?? ""
+        const id = taggedUserId(message)
+        const sent = id ? session.sideAnswers?.get(id) : undefined
+        if (sent) {
+          // Sent with "send now": the live process has it already. At a Code Mode step the
+          // running turn shows it as soon as it comes; otherwise here, unless it was shown.
+          if (continuation) continue
+          session.sideAnswers!.delete(id!)
+          if (sent.shown) continue
+          sent.shown = true
+          answers.push({ question, answer: sent.answer })
+          continue
+        }
+        answers.push({
+          question,
+          answer: question
+            ? ask(question).catch((err) => "Couldn't ask Claude: " + (err instanceof Error ? err.message : String(err)))
+            : Promise.resolve(usage),
+        })
+      }
+      if (others.length === 0 && !continuation) {
+        // Only side questions: Claude's turn is not involved at all.
+        if (answers.length === 0) {
+          return {
+            stream: new ReadableStream<LanguageModelV3StreamPart>({
+              start(controller) {
+                controller.enqueue({ type: "stream-start", warnings: [] })
+                controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "side_question_shown" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+                controller.close()
+              },
+            }),
+          }
+        }
+        return sideReply(answers.length === 1
+          ? answers[0].answer
+          : Promise.all(answers.map(async (a) => sideAnswerText(a.question, await a.answer, true))).then((texts) => texts.join(PARA)))
+      }
+      const inner = await lm.doStreamInner(cleaned)
+      if (answers.length === 0) return inner
+      return { stream: spliceSideAnswers(inner.stream, answers) }
+    }
+
+    /** Adds side answers to a reply: each as soon as it's in and no block is open, the rest before the finish. */
+    const spliceSideAnswers = (
+      source: ReadableStream<LanguageModelV3StreamPart>,
+      answers: ReadonlyArray<{ readonly question: string; readonly answer: Promise<string> }>,
+    ): ReadableStream<LanguageModelV3StreamPart> => {
+      const ready: Array<string | undefined> = answers.map(() => undefined)
+      answers.forEach((a, i) => void a.answer.then((text) => { ready[i] = sideAnswerText(a.question, text, true) }))
+      let next = 0
+      let open = 0
+      let counter = 0
+      const reader = source.getReader()
+      const emit = (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>, text: string) => {
+        const id = "text-btw-splice-" + ++counter
+        controller.enqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
+        controller.enqueue({ type: "text-delta", id, delta: text, providerMetadata: localStatusMeta })
+        controller.enqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
+      }
+      return new ReadableStream<LanguageModelV3StreamPart>({
+        async pull(controller) {
+          const { done, value } = await reader.read()
+          if (done) {
+            controller.close()
+            return
+          }
+          if (value.type === "finish") {
+            for (; next < answers.length; next++) emit(controller, sideAnswerText(answers[next].question, await answers[next].answer, true))
+          } else if (open === 0 && value.type !== "stream-start") {
+            while (next < answers.length && ready[next] !== undefined) emit(controller, ready[next++]!)
+          }
+          if (value.type === "text-start" || value.type === "reasoning-start" || value.type === "tool-input-start") open++
+          if (value.type === "text-end" || value.type === "reasoning-end" || value.type === "tool-input-end") open = Math.max(0, open - 1)
+          controller.enqueue(value)
+        },
+        cancel(reason) {
+          return reader.cancel(reason)
+        },
+      })
+    }
+
+    const lm = {
       specificationVersion: "v3",
       provider: profileId,
       modelId: modelID,
       supportedUrls: {},
 
       async doStream(options: LanguageModelV3CallOptions) {
+        return withSideQuestions(options)
+      },
+
+      async doStreamInner(options: LanguageModelV3CallOptions) {
         options.abortSignal?.throwIfAborted()
 
         const activeProfile = bridge.getProfile(profileId)
@@ -2849,35 +2977,6 @@ export class ClaudeBridgeManager {
           )
         }
 
-
-        const sideQuestion = ephemeral ? null : parseSideQuestion(latestUserMessageText(promptMessages) ?? "")
-        if (sideQuestion !== null) {
-          // /btw: answered beside the conversation, which never sees the question or the answer.
-          const userId = latestUserId(options)
-          const sent = userId ? session.sideAnswers?.get(userId) : undefined
-          if (sent) {
-            // Sent with "send now": the live process has it already. Shown here unless the reply showed it.
-            session.sideAnswers!.delete(userId!)
-            if (sent.shown) {
-              return {
-                stream: new ReadableStream<LanguageModelV3StreamPart>({
-                  start(controller) {
-                    controller.enqueue({ type: "stream-start", warnings: [] })
-                    controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "side_question_shown" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
-                    controller.close()
-                  },
-                }),
-              }
-            }
-            sent.shown = true
-            return sideReply(sent.answer)
-          }
-          if (!sideQuestion) return localStatusReply("Ask with /btw followed by your question. It's answered beside the conversation, without interrupting Claude.", "side_question")
-          const live = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
-          return sideReply(live && !live.ended
-            ? live.sideQuestion(sideQuestion)
-            : bridge.forkSideQuestion(activeProfile, sessionID, modelID, sideQuestion, options.abortSignal))
-        }
 
         if (!ephemeral && wakeOnly) {
           // Shows what a parked Claude Code produced on its own. A wake that is stale (the user's
@@ -3854,7 +3953,9 @@ export class ClaudeBridgeManager {
                   if (answers.size > MAX_STEER_IDS) answers.delete(answers.keys().next().value!)
                   // Shown in the reply now if it's still streaming; otherwise when OpenCode delivers the message.
                   void entry.answer.then((reply) => serial(() => {
-                    if (entry.shown || closed || !ctrl) return
+                    // Attached: shown now. Between Code Mode steps: buffered for the next one. Parked
+                    // (the reply is over): OpenCode's delivery of the message shows it.
+                    if (entry.shown || closed || (!ctrl && (parked || !dispatched.size))) return
                     entry.shown = true
                     translator.closeOpenBlocks()
                     const blockId = `text-btw-${++blockCounter}`
@@ -4143,6 +4244,7 @@ export class ClaudeBridgeManager {
                       side.resolve(typeof answer === "string" && answer.trim() ? answer : "Claude Code had no answer to that.")
                     }
                     if (parked && !ctrl) watchParked()
+                    if (pendingResult && !inputClosed) settleAfterResult()
                     return
                   }
                   const note = controlNotes.get(msg.response?.request_id)
@@ -4327,6 +4429,8 @@ export class ClaudeBridgeManager {
               closeTimer = setTimeout(() => serial(() => {
                 closeTimer = undefined
                 if (!pendingResult || closed || finished || inputClosed || parked) return
+                // Closing input would leave a side question unanswered.
+                if (sideQuestions.size > 0) return
                 if (translator.backgroundIdle) closeInput()
                 else if (canPark()) park()
               }), bridge.idleCloseMs)
@@ -4621,6 +4725,6 @@ export class ClaudeBridgeManager {
       },
     }
 
-    return lm
+    return lm as LanguageModelV3
   }
 }
