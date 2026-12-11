@@ -134,6 +134,13 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly backgroundSilenceMs?: number
   /** How long the background task list must stay empty before input closes (tests). */
   readonly idleCloseMs?: number
+  /** How long a Claude Code left running for background commands waits for the chat before it is stopped. */
+  readonly parkedIdleMs?: number
+  /**
+   * Wakes an idle chat: Claude Code reacted on its own (a background command finished) and the
+   * chat has to run a turn to show it.
+   */
+  readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -221,6 +228,18 @@ interface RelayTurnHandle {
   readonly awaitingSteer: boolean
   /** The Claude process has finished (it may have, while OpenCode ran the tools). */
   readonly ended: boolean
+  /**
+   * The reply is done and the Claude process stays alive for background commands (a dev server):
+   * the chat is idle, and the next request can talk to the same process.
+   */
+  readonly parked: boolean
+  /** The spawn arguments (minus the session to resume) the parked process was started with. */
+  readonly spawnKey: string
+  /**
+   * The next request of a parked chat: writes `userText` to the same process (none when the
+   * request is only the wake-up for output Claude Code already produced) and streams on.
+   */
+  resumeParked(userText: string | undefined, abortSignal: AbortSignal | undefined, options: LanguageModelV3CallOptions): ReadableStream<LanguageModelV3StreamPart>
 
   /**
    * The next step: hands OpenCode's results to the waiting MCP calls and streams on.
@@ -409,6 +428,10 @@ export const RESULT_GRACE_MS = 15_000
 export const BACKGROUND_SILENCE_MS = 30 * 60_000
 /** How long Claude Code's background task list must stay empty after a result before input closes. */
 export const IDLE_CLOSE_MS = 1_500
+/** A Claude Code kept alive for background commands (a dev server) is stopped after this long without the chat. */
+export const PARKED_IDLE_MS = 2 * 60 * 60_000
+/** The message that wakes an idle chat when a background command finishes and Claude Code reacts. */
+export const BACKGROUND_WAKE_TEXT = "A background command Claude Code started has finished. Its follow-up is below."
 
 /** JSON with object keys sorted, so equal inputs compare equal whatever their key order. */
 export function canonicalJson(value: unknown): string {
@@ -1411,6 +1434,8 @@ export class ClaudeBridgeManager {
   private readonly resultGraceMs: number
   private readonly backgroundSilenceMs: number
   private readonly idleCloseMs: number
+  private readonly parkedIdleMs: number
+  private readonly wakeSession?: ClaudeBridgeManagerOptions["wakeSession"]
   private readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
   private readonly historyReadMs: number
   private readonly compactWaitMs: number
@@ -1483,6 +1508,8 @@ export class ClaudeBridgeManager {
     this.resultGraceMs = options?.resultGraceMs ?? RESULT_GRACE_MS
     this.backgroundSilenceMs = options?.backgroundSilenceMs ?? BACKGROUND_SILENCE_MS
     this.idleCloseMs = options?.idleCloseMs ?? IDLE_CLOSE_MS
+    this.parkedIdleMs = options?.parkedIdleMs ?? PARKED_IDLE_MS
+    this.wakeSession = options?.wakeSession
     this.readSessionContext = options?.readSessionContext
     this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
     this.compactWaitMs = options?.compactWaitMs ?? COMPACTION_WAIT_MS
@@ -1816,7 +1843,9 @@ export class ClaudeBridgeManager {
     const profile = this.profiles.get(profileId)
     if (!profile) return
     const session = this.getOrCreateSession(sessionID, profile)
-    if (session.activeProc || this.relayTurns.has(relayKey(profileId, sessionID))) return
+    // A parked turn is between requests: the next one may change settings (and then restart it).
+    if (!this.relayTurns.get(relayKey(profileId, sessionID))?.parked &&
+        (session.activeProc || this.relayTurns.has(relayKey(profileId, sessionID)))) return
     this.refreshSessionSettings(session)
   }
 
@@ -2018,7 +2047,7 @@ export class ClaudeBridgeManager {
     const profile = this.requireProfile(profileId)
     const session = this.getOrCreateSession(sessionID, profile)
     const claudeSessionId = this.getStoredClaudeSessionId(profile.id, sessionID)
-    const busy = Boolean(session.activeProc)
+    const busy = Boolean(session.activeProc) && !this.relayTurns.get(relayKey(profile.id, sessionID))?.parked
     return {
       sessionID,
       profileId: profile.id,
@@ -2654,8 +2683,9 @@ export class ClaudeBridgeManager {
               }
             }
           }
-          // Anything else supersedes a running or waiting turn.
-          if (relayTurn || session.activeProc) bridge.interruptSession(sessionID, activeProfile.id)
+          // A parked turn (Claude Code kept alive for a background command) takes the request
+          // below when it can; anything else supersedes a running or waiting turn.
+          if (!relayTurn?.parked && (relayTurn || session.activeProc)) bridge.interruptSession(sessionID, activeProfile.id)
           const userId = latestUserId(options)
           // More than one inbox item can arrive after Claude emitted its result. OpenCode may
           // deliver them together, and a resumed Claude request takes just its last user message.
@@ -2838,6 +2868,19 @@ export class ClaudeBridgeManager {
           if (approvalsNeeded) cliArgs.push("--permission-prompt-tool", APPROVE_TOOL_FULL_NAME)
         }
 
+        const spawnKey = canonicalJson(cliArgs)
+        const parkedTurn = ephemeral ? undefined : bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
+        if (parkedTurn?.parked) {
+          // The same settings, and no history to hand over: the request goes to the process that
+          // is still running (and keeps the background command alive).
+          if (!needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey) {
+            if (session.starting === startup) session.starting = undefined
+            const wake = (latestUserMessageText(promptMessages) ?? "").includes(BACKGROUND_WAKE_TEXT)
+            return { stream: parkedTurn.resumeParked(wake ? undefined : promptText, options.abortSignal, options) }
+          }
+          bridge.interruptSession(sessionID, activeProfile.id)
+        }
+
         if (resumeSessionId) {
           cliArgs.push("--resume", resumeSessionId)
         }
@@ -2912,6 +2955,14 @@ export class ClaudeBridgeManager {
             let silenceTimer: ReturnType<typeof setTimeout> | undefined
             /** Closes input once Claude Code has stayed idle briefly (an empty task list can be momentary). */
             let closeTimer: ReturnType<typeof setTimeout> | undefined
+            /**
+             * The reply is done and Claude Code stays alive for background commands: the OpenCode
+             * request has ended, the chat is idle. The next request (or Claude Code's own reaction
+             * to a finished command, which wakes the chat) attaches to this same process.
+             */
+            let parked = false
+            let parkedTimer: ReturnType<typeof setTimeout> | undefined
+            let wakeRequested = false
 
             // A Code Mode turn can span several OpenCode steps: each relayed OpenCode tool round
             // ends the current step's stream, and the next step attaches a new one.
@@ -3127,6 +3178,8 @@ export class ClaudeBridgeManager {
                 clearTimeout(closeTimer)
                 closeTimer = undefined
               }
+              clearTimeout(parkedTimer)
+              parkedTimer = undefined
               if (flushTimer) {
                 clearTimeout(flushTimer)
                 flushTimer = undefined
@@ -3374,13 +3427,65 @@ export class ClaudeBridgeManager {
               get ended() {
                 return closed
               },
+              get parked() {
+                return parked && !closed
+              },
+              spawnKey,
+              resumeParked(userText, abortSignal, stepOptions) {
+                let owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>
+                return new ReadableStream<LanguageModelV3StreamPart>({
+                  start(next) { serial(() => {
+                    owner = next
+                    next.enqueue({ type: "stream-start", warnings: [] })
+                    if (closed || !parked) {
+                      next.enqueue({ type: "error", error: new Error("The Claude process ended before this request could reach it.") })
+                      next.close()
+                      return
+                    }
+                    parked = false
+                    wakeRequested = false
+                    clearTimeout(parkedTimer)
+                    parkedTimer = undefined
+                    cancelOwner = next
+                    ctrl = next
+                    latestOptions = stepOptions
+                    toolsAllowed = stepOptions.toolChoice?.type !== "none"
+                    for (const part of buffered) next.enqueue(part)
+                    buffered.length = 0
+                    bufferSize = 0
+                    stepSignal = abortSignal
+                    if (abortSignal?.aborted) {
+                      onAbort()
+                      return
+                    }
+                    abortSignal?.addEventListener("abort", onAbort, { once: true })
+                    if (userText !== undefined) {
+                      try {
+                        if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
+                        child.stdin.write(userInputLine(userText), "utf8")
+                      } catch {
+                        failCompaction("Claude Code closed its input before your message could be sent.")
+                        return
+                      }
+                      // A new run answers it: an earlier result no longer describes the turn.
+                      pendingResult = null
+                    }
+                    armSilence()
+                    // The run Claude Code started on its own may be over already.
+                    if (pendingResult) settleAfterResult()
+                  }) },
+                  cancel() {
+                    cancelStep?.(owner)
+                  },
+                })
+              },
 
               get toolsAllowed() {
                 return toolsAllowed
               },
 
               steer(id, text) {
-                if (closed || finished || terminatedExternally || inputClosed || awaitingCompactResult || pendingResult) return false
+                if (closed || finished || terminatedExternally || inputClosed || awaitingCompactResult || pendingResult || parked) return false
                 const seen = session.steeredMessages ??= new Set()
                 if (seen.has(id)) return true
                 let accepted = false
@@ -3659,6 +3764,12 @@ export class ClaudeBridgeManager {
                   const rerun =
                     ((msg?.type === "assistant" || msg?.type === "stream_event") && !msg?.parent_tool_use_id) ||
                     (msg?.type === "system" && msg?.subtype === "init")
+                  if (parked && !ctrl && rerun && !wakeRequested) {
+                    // Claude Code reacts on its own (a background command finished) while the chat
+                    // is idle: the chat runs a turn to show it.
+                    wakeRequested = true
+                    void bridge.wakeSession?.(sessionID, BACKGROUND_WAKE_TEXT)?.catch(() => {})
+                  }
                   if (pendingResult && rerun) {
                     // More output after a result (e.g. the main agent re-running after a
                     // background subagent finished): keep streaming until the process exits.
@@ -3750,7 +3861,8 @@ export class ClaudeBridgeManager {
               if (!pendingResult || closed || finished) return
               // A result of a run that started after input closed: the exit grace starts again.
               if (inputClosed) return startGrace()
-              if (!translator.backgroundIdle) {
+              if (parked) return
+              if (!translator.backgroundIdle && !canPark()) {
                 if (closeTimer) clearTimeout(closeTimer)
                 closeTimer = undefined
                 return
@@ -3758,8 +3870,63 @@ export class ClaudeBridgeManager {
               if (closeTimer) return
               closeTimer = setTimeout(() => serial(() => {
                 closeTimer = undefined
-                if (pendingResult && translator.backgroundIdle && !closed && !finished) closeInput()
+                if (!pendingResult || closed || finished || inputClosed || parked) return
+                if (translator.backgroundIdle) closeInput()
+                else if (canPark()) park()
               }), bridge.idleCloseMs)
+            }
+
+            /**
+             * Only standalone background commands (a dev server, a test run) keep Claude Code
+             * busy, and the main agent has said its piece: nothing the reply depends on.
+             */
+            const canPark = () =>
+              !ephemeral && Boolean(ctrl) && Boolean(pendingResult) && !translator.backgroundIdle &&
+              translator.onlyBackgroundCommands && steerMessages.length === 0 && relayPending.size === 0 &&
+              dispatched.size === 0 && !awaitingCompactResult
+
+            /**
+             * Ends the OpenCode request but keeps Claude Code running, so the chat is free while a
+             * background command lives on. Claude Code wakes itself when the command finishes.
+             */
+            const park = () => {
+              const msg = pendingResult
+              const current = ctrl
+              if (!msg || !current || !canPark()) return
+              translator.closeOpenBlocks()
+              if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
+              if (!translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+                const id = `text-result-${++blockCounter}`
+                safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
+                safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
+                safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
+              }
+              if (!ephemeral) session.lastError = null
+              safeEnqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: typeof msg.subtype === "string" ? msg.subtype : "parked" },
+                usage: stepUsage(msg.usage),
+                providerMetadata: profileMeta,
+              })
+              pendingResult = null
+              parked = true
+              wakeRequested = false
+              clearTimeout(closeTimer)
+              closeTimer = undefined
+              clearTimeout(resultGraceTimer)
+              resultGraceTimer = undefined
+              clearTimeout(silenceTimer)
+              silenceTimer = undefined
+              stepsEnded++
+              stepSignal?.removeEventListener("abort", onAbort)
+              stepSignal = undefined
+              cancelOwner = undefined
+              ctrl = undefined
+              try {
+                current.close()
+              } catch {}
+              parkedTimer = setTimeout(() => relayHandle.abandon("Claude Code was stopped: its background command had the chat to itself for too long."), bridge.parkedIdleMs)
+              parkedTimer.unref?.()
             }
 
             /**
@@ -3768,9 +3935,12 @@ export class ClaudeBridgeManager {
              */
             const armSilence = () => {
               if (silenceTimer) clearTimeout(silenceTimer)
+              silenceTimer = undefined
+              // A parked Claude Code has its own bound (parkedIdleMs).
+              if (parked) return
               silenceTimer = setTimeout(() => serial(() => {
                 silenceTimer = undefined
-                if (closed || finished) return
+                if (closed || finished || parked) return
                 // Waiting on OpenCode (a relayed tool) or on the user (an approval prompt) isn't silence.
                 if ([...relayPending.values()].some((pending) => !pending.resolved)) return armSilence()
                 if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armSilence()
@@ -3834,6 +4004,15 @@ export class ClaudeBridgeManager {
             child.on("close", (code) => serial(() => {
               debugLog?.exit(code)
               if (finished || closed || terminatedExternally) {
+                cleanupProc()
+                return
+              }
+              if (parked && !ctrl) {
+                // It ended by itself while the chat was idle: the chat's next request starts a new one.
+                closed = true
+                translator.finalize("completed")
+                buffered.length = 0
+                bufferSize = 0
                 cleanupProc()
                 return
               }

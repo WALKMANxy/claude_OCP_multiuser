@@ -344,6 +344,11 @@ export default Plugin.define({
             }
           }
         : undefined,
+      wakeSession: ctx.session.synthetic
+        ? async (sessionID, text) => {
+            await ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true } as any)
+          }
+        : undefined,
       // Live quota: Claude Code reports rate-limit data on every turn; tell the GUI to refresh.
       onRateLimit: (profileId, snapshot) => {
         void emitRpcEvent("usageChanged", { profileId, live: liveQuotaFromSnapshot(snapshot) as any })
