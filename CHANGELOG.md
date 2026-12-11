@@ -4,7 +4,10 @@
 
 ### Changed
 - A command Claude leaves running in the background (a dev server, a test run) no longer holds the chat busy. When Claude has finished its reply and only standalone background commands are still running, the request ends and the chat is free; Claude Code stays alive for the command, and your next message goes to the same process. When the command finishes and Claude reacts on its own, the chat wakes and shows it. A subagent Claude is still waiting on keeps the turn open as before.
-- Changing the model, effort or mode, or attaching a file, starts a new Claude Code process and stops the one kept for a background command. Reset, deleting the chat and closing OpenCode stop it too, and so does two hours without the chat.
+- The model and the plain permission modes (Auto and Plan) are switched on the process kept for a background command. Changing the effort, the Ask or Accept edits modes, the OpenCode tools or attaching a file starts a new process and stops the command; the chat says so. Reset, deleting the chat and closing OpenCode stop it too, and so does two hours without the chat. When every command has ended and Claude doesn't react, the process exits by itself.
+- Running now has a Stop button for a background command: it stops just that command through Claude Code, without a model turn.
+- Stopping a request while only background commands are left running interrupts Claude's current run and keeps the process and its commands, instead of killing everything.
+
 
 ## 0.4.4 (2026-12-11)
 

@@ -509,6 +509,20 @@ export const ClaudeMultiuserRpc = Rpc.define({
       input: sessionProfileInputSchema,
       output: sessionStateSchema,
     },
+    stopBackgroundTask: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" }, profileId: { type: "string" }, taskId: { type: "string" } },
+        required: ["sessionID", "profileId", "taskId"],
+        additionalProperties: false,
+      } as const,
+      output: {
+        type: "object",
+        properties: { stopped: { type: "boolean" } },
+        required: ["stopped"],
+        additionalProperties: false,
+      } as const,
+    },
     getActivity: {
       input: sessionProfileInputSchema,
       output: {

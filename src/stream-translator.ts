@@ -330,6 +330,12 @@ export class ClaudeStreamTranslator {
     return this.listedOnlyCommands && ![...this.running.values()].some((entry) => entry.kind === "subagent")
   }
 
+  /** Claude Code's own id of a task shown in Running now (the entry id is the tool call's). */
+  rawTaskId(entryId: string): string | undefined {
+    for (const [raw, key] of this.taskIds) if (key === entryId) return raw
+    return this.lastListed?.has(entryId) ? entryId : undefined
+  }
+
   /** No more rechecks or activity updates (the process is gone, whichever way it ended). */
   stop(): void {
     this.done = true

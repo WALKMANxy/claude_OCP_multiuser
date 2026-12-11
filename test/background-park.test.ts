@@ -324,4 +324,93 @@ describe("a Claude Code left running for a background command", () => {
     bridge.resetSession("s-park", "claude1")
     expect(killed.length).toBeGreaterThan(0)
     bridge.disposeAll()
+  })
+  test("Stop while only a background command is left interrupts the run and keeps the process", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const abort = new AbortController()
+    const first = drain((await model().doStream({ ...request("go"), abortSignal: abort.signal })).stream)
+    await tick()
+    line(procs[0], server)
+    for (const part of text("Working")) line(procs[0], part)
+    await tick()
+    abort.abort()
+    const parts = await first
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "interrupted" } })
+    expect(procs[0].written.join("")).toContain('"subtype":"interrupt"')
+    expect(killed).toHaveLength(0)
+    // Claude Code's own interrupted run ends with an error result: nobody is waiting for it.
+    line(procs[0], { type: "result", subtype: "error_during_execution", is_error: true, result: "" })
+    await tick()
+    expect(killed).toHaveLength(0)
+    const next = drain((await model().doStream(request("still there?"))).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("still there?")
+    line(procs[0], result("yes"))
+    await next
+    bridge.disposeAll()
+  })
+
+  test("Stop with no background command still stops the process", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const abort = new AbortController()
+    void drain((await model().doStream({ ...request("go"), abortSignal: abort.signal })).stream)
+    await tick()
+    abort.abort()
+    await tick()
+    expect(killed.length).toBeGreaterThan(0)
+    bridge.disposeAll()
+    void procs
+  })
+
+  test("a parked process whose commands all ended, with no reaction, exits by itself", async () => {
+    const { bridge, procs, model, request } = setup({ parkedSettleMs: 40 })
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    expect(procs[0].stdinEnded).toBe(false)
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    await tick(120)
+    expect(procs[0].stdinEnded).toBe(true)
+    bridge.disposeAll()
+  })
+  test("a different model or plain permission mode is switched on the running process", async () => {
+    const { bridge, procs, killed, model } = setup()
+    const req = (prompt: string, extra: Record<string, unknown> = {}) => ({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt(prompt),
+      ...extra,
+    }) as any
+    const first = drain((await model("claude-opus-5-5").doStream(req("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    const second = drain((await model("claude-sonnet-5-5").doStream(req("switch"))).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(killed).toHaveLength(0)
+    const written = procs[0].written.join("")
+    expect(written).toContain('"subtype":"set_model","model":"claude-sonnet-5-5"')
+    expect(written.indexOf("set_model")).toBeLessThan(written.indexOf("switch"))
+    line(procs[0], result("ok"))
+    await second
+    bridge.disposeAll()
+  })
+  test("a background command can be stopped by itself, from Running now", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "task_started", task_id: "B", tool_use_id: "tu1", task_type: "local_bash", description: "dev server", is_backgrounded: true })
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    expect(bridge.getActivity("s-park", "claude1").map((a) => a.id)).toEqual(["tu1"])
+    expect(bridge.stopBackgroundTask("s-park", "claude1", "tu1")).toBe(true)
+    expect(procs[0].written.join("")).toContain('"subtype":"stop_task","task_id":"B"')
+    expect(bridge.stopBackgroundTask("s-park", "claude1", "unknown")).toBe(false)
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
   })})

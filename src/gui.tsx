@@ -1113,6 +1113,10 @@ interface ClaudeMultiuserRpcClient {
     },
     options?: RpcCallOptions,
   ): Promise<ClaudeSessionState>
+  stopBackgroundTask(
+    input: { readonly sessionID: string; readonly profileId: string; readonly taskId: string },
+    options?: RpcCallOptions,
+  ): Promise<{ readonly stopped: boolean }>
   resetSession(
     input: { readonly sessionID: string; readonly profileId: string },
     options?: RpcCallOptions,
@@ -3363,6 +3367,17 @@ export default Plugin.define({
         }
       }
 
+      const handleStopTask = async (taskId: string) => {
+        const pid = profileId()
+        if (!pid) return
+        setActionError(null)
+        try {
+          await getRpc().stopBackgroundTask({ sessionID: sessionID(), profileId: pid, taskId }, buildOpts(directory()))
+        } catch (err) {
+          setActionError(fmtErr(err))
+        }
+      }
+
       const handleRefreshUsage = () => {
         const pid = profileId()
         if (!pid || usageLoading()) return
@@ -3501,6 +3516,11 @@ export default Plugin.define({
                           {formatElapsed(clock() - item.startedAt)}
                           {item.tools > 0 ? ` · ${item.tools} ${item.tools === 1 ? "tool" : "tools"}` : ""}
                         </span>
+                        <Show when={item.kind === "task"}>
+                          <button type="button" class="clm-usage-refresh" onClick={() => void handleStopTask(item.id)}>
+                            Stop
+                          </button>
+                        </Show>
                       </div>
                       <Show when={item.lastAction}>
                         {(action) => (

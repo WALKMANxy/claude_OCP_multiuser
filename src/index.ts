@@ -937,6 +937,11 @@ export default Plugin.define({
 
       getChatDefaults: async () => chatDefaults,
 
+      stopBackgroundTask: async (input) => {
+        const { sessionID, profileId, taskId } = input as { sessionID: string; profileId: string; taskId: string }
+        return { stopped: bridge.hasProfile(profileId) && bridge.stopBackgroundTask(sessionID, profileId, taskId) }
+      },
+
       getActivity: async (input) => {
         const { sessionID, profileId } = input as { sessionID: string; profileId: string }
         return { items: bridge.hasProfile(profileId) ? (bridge.getActivity(sessionID, profileId) as any) : [] }
