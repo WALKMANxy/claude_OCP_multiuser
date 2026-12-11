@@ -2576,7 +2576,8 @@ export class ClaudeBridgeManager {
       const turn = this.relayTurns.get(key)
       // A steered message Claude already took is still to be delivered (e.g. switched to
       // "queue"): its request continues this turn; the attach bound still applies.
-      if (turn?.detached && !turn.awaitingSteer) this.abandonRelayTurn(key, "OpenCode finished without continuing the Claude turn.")
+      // A turn woken only for background work's tool calls parks again instead (its work lives on).
+      if (turn?.detached && !turn.awaitingSteer && !turn.releaseRelayWake()) this.abandonRelayTurn(key, "OpenCode finished without continuing the Claude turn.")
     }
   }
 
@@ -2587,7 +2588,7 @@ export class ClaudeBridgeManager {
   stopSession(sessionID: string): void {
     for (const profile of this.profileList) {
       const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
-      if (turn?.parked || turn?.interrupt()) continue
+      if (turn?.parked || turn?.interrupt() || turn?.releaseRelayWake()) continue
       this.interruptSession(sessionID, profile.id)
     }
   }
@@ -3346,9 +3347,11 @@ export class ClaudeBridgeManager {
           }
           // A change that needs a new process would stop the background work running now: the
           // user decides (once per process). Kept, the request goes to it with its own settings.
-          // Never offered when the change asks for approval prompts the running process can't show.
-          const loosensApprovals = approvalsNeeded && !parkedTurn?.spawnKey.includes(APPROVE_TOOL_FULL_NAME)
-          if (parkedTurn?.parked && parkedTurn.backgroundRunning && !needsHandoff && !toCompact && !loosensApprovals) {
+          // Only offered when the running process can take the chat's approval mode as asked: a
+          // kept process never runs with other approvals than the user picked.
+          const modeApplies = Boolean(parkedTurn?.acceptsMode(liveSettings.mode)) &&
+            (!approvalsNeeded || Boolean(parkedTurn?.spawnKey.includes(APPROVE_TOOL_FULL_NAME)))
+          if (parkedTurn?.parked && parkedTurn.backgroundRunning && !needsHandoff && !toCompact && modeApplies) {
             const key = relayKey(activeProfile.id, sessionID)
             const running = bridge.getActivity(sessionID, activeProfile.id)
             const keep =
@@ -3363,7 +3366,7 @@ export class ClaudeBridgeManager {
                 stream: withLeadingNotice(
                   parkedTurn.resumeParked(promptText, options.abortSignal, options, {
                     model: liveSettings.model,
-                    ...(parkedTurn.acceptsMode(liveSettings.mode) ? { mode: liveSettings.mode } : {}),
+                    mode: liveSettings.mode,
                   }),
                   `kept-${randomUUID()}`,
                   KEPT_PROCESS_NOTICE,
@@ -3928,7 +3931,12 @@ export class ClaudeBridgeManager {
               if ([...relayPending.values()].some((p) => !p.resolved) || dispatched.size > 0) return false
               relayWake = false
               if (steerMessages.length > 0) {
-                const text = steerMessages.map((message) => plainMessageText(message)).filter(Boolean).join(PARA)
+                // Files are saved and passed by path, as in any prompt.
+                const saver = createAttachmentSaver(attachmentDir, () => {})
+                const text = steerMessages
+                  .map((message) => (Array.isArray(message.content) ? extractCurrentUserPromptText(message.content, saver) : plainMessageText(message)))
+                  .filter(Boolean)
+                  .join(PARA)
                 steerMessages.length = 0
                 try {
                   if (!text || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("Claude stdin closed")
@@ -4800,6 +4808,7 @@ export class ClaudeBridgeManager {
                 // A turn woken only for background work's OpenCode tools: no run to interrupt.
                 failPendingRelays("The user stopped this OpenCode tool call. Continue without its result.")
                 dispatched.clear()
+                steerMessages.length = 0
                 relayWake = false
                 translator.closeOpenBlocks()
                 safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "interrupted" }, usage: stepUsage(undefined), providerMetadata: profileMeta })

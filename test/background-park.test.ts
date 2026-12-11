@@ -918,6 +918,75 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
+  /** A parked chat whose woken turn has emitted background work's call: OpenCode is running it. */
+  const toolRunning = async () => {
+    const ctx = await parkedWithAgent()
+    const pending = (ctx.bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    await tick()
+    const woken = await drain((await ctx.model().doStream(ctx.request(RELAY_WAKE_TEXT))).stream)
+    expect(woken.some((p) => p.type === "tool-call")).toBe(true)
+    return { ...ctx, pending, call: woken.find((p) => p.type === "tool-call") }
+  }
+
+  test("Stop while OpenCode runs background work's tool call parks again, nothing is killed", async () => {
+    const { bridge, procs, killed, pending } = await toolRunning()
+    bridge.stopSession("s-park")
+    expect((await pending).isError).toBe(true)
+    expect(killed).toHaveLength(0)
+    expect(procs[0].written.join("")).not.toContain('"subtype":"interrupt"')
+    expect((bridge as any).relayTurns.get("claude1|s-park")?.parked).toBe(true)
+    bridge.disposeAll()
+  })
+
+  test("OpenCode ending its run without continuing background work's tool call parks again", async () => {
+    const { bridge, killed, pending } = await toolRunning()
+    bridge.endWaitingRelayTurns("s-park")
+    expect((await pending).isError).toBe(true)
+    expect(killed).toHaveLength(0)
+    expect((bridge as any).relayTurns.get("claude1|s-park")?.parked).toBe(true)
+    bridge.disposeAll()
+  })
+
+  test("an image sent with the woken tool's result reaches Claude as a saved file", async () => {
+    const { bridge, procs, model, pending, call } = await toolRunning()
+    const image = { role: "user", content: [{ type: "file", data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), mediaType: "image/png", filename: "shot.png" }] }
+    const next = drain((await model().doStream(continuation(call.toolCallId, [image]))).stream)
+    expect((await pending).isError).toBe(false)
+    await tick()
+    expect(procs[0].written.join("")).toContain("Attached file: shot.png")
+    line(procs[0], result("Seen."))
+    const parts = await next
+    expect(parts.at(-1)?.finishReason?.raw).not.toBe("background_relay")
+    bridge.disposeAll()
+  })
+
+  test("Accept edits to Ask is never kept: the running process can't switch to it", async () => {
+    const asked: any[] = []
+    const { bridge, procs, killed, model, request } = setup({
+      assertPermission: async (input: any) => {
+        asked.push(input)
+        throw new Error("rejected")
+      },
+    })
+    bridge.setMode("s-park", "claude1", "accept-edits")
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("up"))
+    await first
+    bridge.setMode("s-park", "claude1", "default")
+    const second = drain((await model().doStream(request("careful now"))).stream)
+    await tick()
+    expect(asked.filter((a) => a.action === "claude.restart")).toHaveLength(0)
+    expect(procs).toHaveLength(2)
+    expect(killed.length).toBeGreaterThan(0)
+    line(procs[1], result("ok"))
+    procs[1].stdout.end()
+    procs[1].emit("close", 0)
+    await second
+    bridge.disposeAll()
+  })
+
   test("a change to Ask mode is never kept on a process that can't show approval prompts", async () => {
     const asked: any[] = []
     const { bridge, procs, killed, model, request } = setup({
