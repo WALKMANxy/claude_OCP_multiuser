@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.6 (2026-12-12)
+
+### Added
+- `/btw <question>` asks Claude a side question without touching the conversation, using Claude Code's own `/btw`. Sent with send now while Claude works, even during a hung command, the answer shows in the running reply at once. While the chat is idle, the live process answers it as a short local reply. With no live process, a one-off copy of the session with no tools, not saved, answers. Neither the question nor the answer reaches Claude's conversation.
+- Running now has a Background button next to Stop for a foreground command or subagent. It moves just that task to the background (Claude Code's own Ctrl+B), so Claude is free to answer again while it keeps running. New chats also ask Claude to run long or hang-prone commands in the background from the start.
+- An OpenCode tool call made by background work while the chat is idle wakes the chat, runs there like any other OpenCode tool call, and the chat goes idle again with the same process. It used to fail.
+
+### Changed
+- Background subagents no longer hold the chat. Once Claude has replied, the request ends and your next message goes to the same process, which answers while the subagents keep working. When one finishes, Claude's report wakes the chat.
+- Stop ends only Claude's current answer whenever background work is running, and that work carries on. Claude Code's plain interrupt would kill every background subagent.
+- A change that needs a new Claude Code process while background work runs (effort, Ask or Accept edits, OpenCode tools, an attached file) now asks first, listing the work it would stop. Declined or left unanswered, the running process answers with its current settings and keeps the work; the new settings apply once it ends.
+- A run silent for 30 minutes is no longer stopped. The reply shows a notice naming what is still running and how to get Claude back (Background, `/btw`, Stop). Only a run silent for two hours is stopped, sparing background work.
+- The two-hour limit for a process kept for background work counts only time without output, so a subagent at work is never stopped by it.
+
+### Fixed
+- Rejecting an approval request from background work while the chat is idle only denies it, instead of stopping Claude Code.
+- Stop, or OpenCode ending its run, while background work's OpenCode tool call is in progress fails that call and keeps Claude Code running, instead of killing it.
+
 ## 0.4.5 (2026-12-11)
 
 ### Changed
