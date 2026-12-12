@@ -350,6 +350,7 @@ export const IDLE_CLOSE_MS = 1_500
 export const PARKED_IDLE_MS = 2 * 60 * 60_000
 /** A parked Claude Code whose background work all ended exits after this long without reacting. */
 export const PARKED_SETTLE_MS = 15_000
+/** The wake-up text of 0.4.5, still in older chats' history. */
 const LEGACY_WAKE_TEXTS: ReadonlySet<string> = new Set([
   "A background command Claude Code started has finished. Its follow-up is below.",
 ])

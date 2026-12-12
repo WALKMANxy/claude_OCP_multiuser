@@ -229,7 +229,6 @@ export function controlLine(request: Record<string, unknown>, id = `oc-${randomU
 /** The message that wakes an idle chat when background work finishes and Claude Code reacts. */
 export const BACKGROUND_WAKE_TEXT = "Background work Claude Code started has finished. Its follow-up is below."
 
-/** The wake-up text of 0.4.5, still in older chats' history. */
 /** The message that wakes an idle chat when Claude Code's background work calls an OpenCode tool. */
 export const RELAY_WAKE_TEXT = "Claude Code's background work is using an OpenCode tool. It runs below."
 

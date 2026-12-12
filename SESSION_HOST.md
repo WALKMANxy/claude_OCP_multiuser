@@ -38,7 +38,7 @@ Other native requests found in the binary: `interrupt` `{send_now: true, for_use
 ## 2. Architecture
 
 ### 2.1 One host per chat
-`ClaudeSessionHost`, keyed by profile + OpenCode session, owns:
+`ClaudeSessionHost` (`src/session-host.ts`; shared helpers in `src/bridge-shared.ts`), keyed by profile + OpenCode session, owns:
 - the `claude` process, its stdin/stdout, `ClaudeStreamTranslator`, task list and live settings
   (model, permission mode, `spawnKey`);
 - the **run state**: `idle` or `running` (with the OpenCode request currently attached, if any);
