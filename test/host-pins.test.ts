@@ -380,3 +380,184 @@ describe("host pins: use_browser across Code Mode steps", () => {
     bridge.disposeAll()
   })
 })
+
+// Lines the mutation baseline showed no test would notice when broken.
+describe("host pins: coverage gaps", () => {
+  const sideRequests = (proc: any) => proc.written.join("").split("\n").filter(Boolean).map((l: string) => JSON.parse(l))
+    .filter((m: any) => m.type === "control_request" && m.request.subtype === "side_question")
+  const answerSide = (proc: any, id: string, answer: string) =>
+    line(proc, { type: "control_response", response: { subtype: "success", request_id: id, response: { response: answer, synthetic: false } } })
+  const settled = (promise: Promise<unknown>) => {
+    const state = { done: false }
+    void promise.then(() => (state.done = true), () => (state.done = true))
+    return state
+  }
+  const exit = (proc: any) => {
+    proc.stdout.end()
+    proc.exitCode = 0
+    proc.emit("close", 0)
+  }
+  /** Step 2 of a Code Mode turn: OpenCode returns the relayed call's result. */
+  const resultStep = (call: any, more: any[] = []) => [
+    ...userPrompt("go"),
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "subagent", input: { prompt: "x" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "subagent", output: { type: "text", value: "found" } }] },
+    ...more,
+  ]
+
+  test("a parked reply's finish carries the result's subtype", async () => {
+    const { bridge, parked } = setup()
+    const parts = await parked()
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "success" } })
+    bridge.disposeAll()
+  })
+
+  test("a message sent while parked is not steered into the process; it waits for its own request", async () => {
+    const { bridge, procs, parked } = setup()
+    await parked()
+    expect(bridge.steerSession(SID, "u-idle", "sent while idle")).toBe(false)
+    expect(procs[0].written.join("")).not.toContain("sent while idle")
+    bridge.disposeAll()
+  })
+
+  test("a parked process whose input closed counts as busy, and the next message starts a new one", async () => {
+    const { bridge, procs, model, request, parked } = setup({ parkedSettleMs: 30 })
+    await parked()
+    expect(bridge.getState(SID, "claude1").busy).toBe(false)
+    // The command ended and Claude Code didn't react: input closes, the process is on its way out.
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    await tick(80)
+    expect(procs[0].stdinEnded).toBe(true)
+    expect(bridge.getState(SID, "claude1").busy).toBe(true)
+    const next = drain((await model().doStream(request("hello again"))).stream)
+    await tick()
+    expect(procs).toHaveLength(2)
+    expect(procs[0].written.join("")).not.toContain("hello again")
+    line(procs[1], result("hi"))
+    await tick(80)
+    exit(procs[1])
+    await next
+    bridge.disposeAll()
+  })
+
+  test("a parked process waiting on a relayed OpenCode tool isn't stopped as quiet", async () => {
+    const { bridge, procs, killed, wakes, parked } = setup({ parkedIdleMs: 60 })
+    bridge.updateToolSnapshot("claude1", SID, SUBAGENT_TOOL)
+    await parked()
+    const pending = settled((bridge as any).handleRelayCall(KEY, "subagent", { prompt: "x" }, new AbortController().signal))
+    await tick()
+    expect(wakes).toEqual([[SID, RELAY_WAKE_TEXT]])
+    // The chat hasn't taken the call yet: well past the quiet limit, the process stays.
+    await tick(200)
+    expect(killed).toHaveLength(0)
+    expect(pending.done).toBe(false)
+    expect(procs[0].signalCode).toBeNull()
+    bridge.disposeAll()
+  })
+
+  test("at OpenCode's step limit, a call Claude made between steps fails when the next step starts", async () => {
+    const { bridge, procs, model, request, detached } = setup()
+    const { pending, call } = await detached()
+    let late: any
+    void (bridge as any).handleRelayCall(KEY, "subagent", { prompt: "y" }, new AbortController().signal).then((value: any) => (late = value))
+    await tick()
+    expect(late).toBeUndefined()
+    const step = drain((await model().doStream(request(resultStep(call), { toolChoice: { type: "none" } }))).stream)
+    expect(await pending).toMatchObject({ isError: false, content: [{ text: "found" }] })
+    await tick()
+    expect(late?.isError).toBe(true)
+    expect(late.content[0].text).toContain("step limit")
+    line(procs[0], result("Done."))
+    await tick(80)
+    exit(procs[0])
+    const parts = await step
+    expect(parts.some((p) => p.type === "tool-call")).toBe(false)
+    bridge.disposeAll()
+  })
+
+  test("a message queued while a relayed tool ran keeps the step from parking, and reaches Claude after the run", async () => {
+    const { bridge, procs, model, request, detached } = setup()
+    const { pending, call } = await detached()
+    const step = drain((await model().doStream(request(resultStep(call, [tagged("u2", "also check tests")])))).stream)
+    const state = settled(step)
+    await pending
+    line(procs[0], server)
+    line(procs[0], result("Done."))
+    await tick(100)
+    // Parking would end the reply and drop the queued message.
+    expect(state.done).toBe(false)
+    expect((bridge as any).relayTurns.get(KEY)?.parked).toBe(false)
+    // The command ends: Claude Code exits, and the message goes on in a follow-up turn.
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    await tick(80)
+    expect(procs[0].stdinEnded).toBe(true)
+    exit(procs[0])
+    await tick()
+    expect(procs).toHaveLength(2)
+    expect(procs[1].written.join("")).toContain("also check tests")
+    for (const part of text("Tests checked.")) line(procs[1], part)
+    line(procs[1], result("Tests checked."))
+    await tick(80)
+    exit(procs[1])
+    const parts = await step
+    expect(textOf(parts)).toContain("Tests checked.")
+    expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
+  test("a /btw answer that comes after Stop parked the reply is shown when OpenCode delivers the /btw", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const abort = new AbortController()
+    const turn = drain((await model().doStream(request([tagged("q1", "go")], { abortSignal: abort.signal }))).stream)
+    await tick()
+    line(procs[0], server)
+    for (const part of text("Working")) line(procs[0], part)
+    await tick()
+    expect(bridge.steerSession(SID, "q2", "/btw how far along?")).toBe(true)
+    const [ask] = sideRequests(procs[0])
+    expect(ask.request.question).toBe("how far along?")
+    abort.abort()
+    const parts = await turn
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "interrupted" } })
+    expect(killed).toHaveLength(0)
+    answerSide(procs[0], ask.request_id, "Halfway there.")
+    await tick()
+    const delivered = await drain((await model().doStream(request([
+      tagged("q1", "go"),
+      { role: "assistant", content: [{ type: "text", text: "Working" }] },
+      tagged("q2", "/btw how far along?"),
+    ]))).stream)
+    expect(textOf(delivered)).toContain("Halfway there.")
+    expect(procs).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
+  test("an earlier process exiting late doesn't drop the open tool calls of the one that replaced it", async () => {
+    const { bridge, procs, model, request } = setup({ assertPermission: async () => {} })
+    bridge.setBrowserRequestsEnabled(true)
+    bridge.setMode(SID, "claude1", "accept-edits")
+    const first = drain((await model().doStream(request([tagged("m1", "one")]))).stream)
+    await tick()
+    // A new message supersedes the running turn: the first process is stopped, a second starts.
+    const second = drain((await model().doStream(request([
+      tagged("m1", "one"),
+      { role: "assistant", content: [{ type: "text", text: "..." }] },
+      tagged("m2", "two"),
+    ]))).stream)
+    await tick()
+    expect(procs).toHaveLength(2)
+    await first
+    line(procs[1], { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "toolu_new", name: "Bash", input: { command: "npm test" } }] } })
+    await tick()
+    // The first process's exit arrives only now.
+    exit(procs[0])
+    await tick()
+    const answer = await (bridge as any).handleRelayCall(KEY, "approve", { tool_name: "Bash", input: { command: "npm test" }, tool_use_id: "toolu_new" }, new AbortController().signal)
+    expect(JSON.parse(answer.content[0].text)).toMatchObject({ behavior: "allow" })
+    line(procs[1], result("ok"))
+    await tick(80)
+    exit(procs[1])
+    await second
+    bridge.disposeAll()
+  })
+})
