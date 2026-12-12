@@ -314,6 +314,42 @@ const STEER_NATIVE_WAIT_MS = 30_000
 const STEER_ATTACH_MS = 15_000
 const MAX_STEER_IDS = 64
 
+interface PendingRelayCall {
+  readonly id: string
+  readonly toolName: string
+  readonly args: unknown
+  readonly since: number
+  readonly argsKey: string
+  emitted: boolean
+  resolved: boolean
+  /** An MCP request is waiting for this call (false once Claude cancelled it). */
+  waiting: boolean
+  resolve: (result: McpCallToolResult) => void
+  cleanup?: () => void
+}
+
+/** Canonical arguments (keys sorted at every level), so a retry matches its original. */
+const argsKeyOf = (args: unknown): string => {
+  const canonical = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(canonical)
+    if (v && typeof v === "object") {
+      return Object.fromEntries(
+        Object.keys(v as Record<string, unknown>)
+          .sort()
+          .map((k) => [k, canonical((v as Record<string, unknown>)[k])]),
+      )
+    }
+    return v
+  }
+  try {
+    return JSON.stringify(canonical(args ?? {}))
+  } catch {
+    return String(args)
+  }
+}
+
+const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
+
 function taggedUserId(message: LanguageModelV3Prompt[number]): string | undefined {
   const id = message.role === "user" ? message.providerOptions?.claudeMultiuser?.messageId : undefined
   return typeof id === "string" ? id : undefined
@@ -1559,19 +1595,32 @@ export class ClaudeBridgeManager {
   private readonly env?: NodeJS.ProcessEnv
   private readonly platform?: NodeJS.Platform
   private readonly maxHandoffChars: number
-  private readonly resultGraceMs: number
-  private readonly backgroundSilenceMs: number
-  private readonly silenceStopMs: number
-  private readonly idleCloseMs: number
-  private readonly parkedIdleMs: number
-  private readonly parkedSettleMs: number
-  private readonly wakeSession?: ClaudeBridgeManagerOptions["wakeSession"]
-  private readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
-  private readonly historyReadMs: number
-  private readonly compactWaitMs: number
-  private readonly steerWaitMs: number
-  private readonly steerAttachMs: number
-  private readonly relayNativeWaitMs: number
+  /** @internal */
+  readonly resultGraceMs: number
+  /** @internal */
+  readonly backgroundSilenceMs: number
+  /** @internal */
+  readonly silenceStopMs: number
+  /** @internal */
+  readonly idleCloseMs: number
+  /** @internal */
+  readonly parkedIdleMs: number
+  /** @internal */
+  readonly parkedSettleMs: number
+  /** @internal */
+  readonly wakeSession?: ClaudeBridgeManagerOptions["wakeSession"]
+  /** @internal */
+  readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
+  /** @internal */
+  readonly historyReadMs: number
+  /** @internal */
+  readonly compactWaitMs: number
+  /** @internal */
+  readonly steerWaitMs: number
+  /** @internal */
+  readonly steerAttachMs: number
+  /** @internal */
+  readonly relayNativeWaitMs: number
   private readonly spawnFn?: typeof childProcess.spawn
   private readonly execFileFn?: typeof childProcess.execFile
   private readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1589,17 +1638,26 @@ export class ClaudeBridgeManager {
   private readonly rateLimits = new Map<string, ClaudeRateLimitSnapshot>()
   private readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
   private readonly onActivity?: (profileId: string, sessionID: string, items: readonly SubagentActivity[]) => void
-  /** Live subagent status per relay key, with the translator (process) that reported it. */
-  private readonly activity = new Map<string, { owner: object; items: SubagentActivity[] }>()
-  /** The newest Claude process (translator) of each chat: only it may change the chat's status. */
-  private readonly activityOwners = new Map<string, object>()
+  /**
+   * Live subagent status per relay key, with the translator (process) that reported it.
+   * @internal
+   */
+  readonly activity = new Map<string, { owner: object; items: SubagentActivity[] }>()
+  /**
+   * The newest Claude process (translator) of each chat: only it may change the chat's status.
+   * @internal
+   */
+  readonly activityOwners = new Map<string, object>()
   private readonly activityEmits = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
   /** Code Mode: the loopback MCP server Claude Code reaches OpenCode's tools through. */
   private readonly relay: McpRelayServer
   /** OpenCode's tools per profile and thread (from the context hook), as relayed to Claude. */
   private readonly toolSnapshots = new Map<string, RelayToolSnapshot>()
-  /** The running Claude turn per OpenCode session that relayed calls belong to. */
-  private readonly relayTurns = new Map<string, RelayTurnHandle>()
+  /**
+   * The running Claude turn per OpenCode session that relayed calls belong to.
+   * @internal
+   */
+  readonly relayTurns = new Map<string, RelayTurnHandle>()
   /** Approval prompts waiting for the user, per chat: a turn waiting on one is never "silent". */
   readonly approvalsWaiting = new Map<string, number>()
   /** Relay keys whose current turn routes Claude Code's approval requests to OpenCode. */
@@ -1620,13 +1678,16 @@ export class ClaudeBridgeManager {
    * Claude Code's own tool calls still waiting for a result, per relay key (id -> tool name), so
    * an approval request is only answered for a tool call Claude Code really made, never for one
    * the model invents by calling the approval tool itself.
+   * @internal
    */
-  private readonly openToolUses = new Map<string, Map<string, { name: string; input: string | undefined; claimed: boolean }>>()
+  readonly openToolUses = new Map<string, Map<string, { name: string; input: string | undefined; claimed: boolean }>>()
   private readonly toolUseWaiters = new Map<string, Set<() => void>>()
   private readonly assertPermission?: ClaudeBridgeManagerOptions["assertPermission"]
   private readonly cancelPermission?: ClaudeBridgeManagerOptions["cancelPermission"]
-  private readonly activeProcs = new Set<ChildProcess>()
-  private readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
+  /** @internal */
+  readonly activeProcs = new Set<ChildProcess>()
+  /** @internal */
+  readonly procTeardown = new WeakMap<ChildProcess, (reason: "interrupted" | "disposed") => void>()
   private disposed = false
 
   constructor(options?: ClaudeBridgeManagerOptions) {
@@ -1882,7 +1943,8 @@ export class ClaudeBridgeManager {
     return typeof id === "string" && id.length > 0 ? id : null
   }
 
-  private setStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): void {
+  /** @internal */
+  setStoredClaudeSessionId(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): void {
     const map = this.getSessionMap(profile.id)
     // Every stream line carries the id: only a change is written (the map was read this turn).
     if (map[sessionID] === claudeSessionId) return
@@ -2034,8 +2096,11 @@ export class ClaudeBridgeManager {
     return Boolean(entry?.handledCheckpoints?.includes(checkpointId))
   }
 
-  /** Recorded (and persisted) only when the handoff turn completed, so a failed handoff retries. */
-  private markCheckpointHandled(profile: ClaudeProfileInfo, sessionID: string, checkpointId: string): void {
+  /**
+   * Recorded (and persisted) only when the handoff turn completed, so a failed handoff retries.
+   * @internal
+   */
+  markCheckpointHandled(profile: ClaudeProfileInfo, sessionID: string, checkpointId: string): void {
     this.updateSettings(profile, sessionID, (entry) => {
       const handled = (entry.handledCheckpoints ?? []).filter((id) => id !== checkpointId)
       handled.push(checkpointId)
@@ -2096,8 +2161,9 @@ export class ClaudeBridgeManager {
   /**
    * Spawns `claude` with `args`. The prompt goes over stdin (`stdinText`), never on the command
    * line: argv is visible to other processes and, through a `.cmd` wrapper, parsed by cmd.exe.
+   * @internal
    */
-  private spawnClaude(
+  spawnClaude(
     args: readonly string[],
     env: NodeJS.ProcessEnv,
     stdinText?: string,
@@ -2162,7 +2228,8 @@ export class ClaudeBridgeManager {
     return feed(child)
   }
 
-  private killProc(proc: ChildProcess): void {
+  /** @internal */
+  killProc(proc: ChildProcess): void {
     killProcessTree(proc, this.execFileFn ?? childProcess.execFile, this.platform ?? process.platform)
   }
 
@@ -2327,8 +2394,11 @@ export class ClaudeBridgeManager {
     return answer(true)
   }
 
-  /** Tracks Claude Code's own tool calls from its stream (see {@link openToolUses}). */
-  private noteToolUses(key: string, msg: any): void {
+  /**
+   * Tracks Claude Code's own tool calls from its stream (see {@link openToolUses}).
+   * @internal
+   */
+  noteToolUses(key: string, msg: any): void {
     let open = this.openToolUses.get(key)
     const add = (id: unknown, name: unknown, input?: unknown) => {
       if (typeof id !== "string" || typeof name !== "string" || name === APPROVE_TOOL_FULL_NAME) return
@@ -2711,8 +2781,9 @@ export class ClaudeBridgeManager {
    * Records a chat's running subagents as reported by `owner` (one Claude process); a newer
    * process's report replaces it, and an older process can't clear a newer one's. GUI updates
    * go out at most about once a second, except that "nothing running" goes out at once.
+   * @internal
    */
-  private setActivity(key: string, owner: object | null, items: SubagentActivity[]): void {
+  setActivity(key: string, owner: object | null, items: SubagentActivity[]): void {
     if (owner && this.activityOwners.get(key) !== owner) return
     const current = this.activity.get(key)
     // Nothing shown and nothing pending: no update to send.
@@ -2757,7 +2828,8 @@ export class ClaudeBridgeManager {
     return this.rateLimits.get(profileId)
   }
 
-  private recordRateLimit(profileId: string, info: unknown): void {
+  /** @internal */
+  recordRateLimit(profileId: string, info: unknown): void {
     const snapshot = parseRateLimitInfo(info)
     if (!snapshot) return
     this.rateLimits.set(profileId, snapshot)
@@ -2769,8 +2841,9 @@ export class ClaudeBridgeManager {
   /**
    * A clear message when Claude Code rejected this turn on a usage limit, else null. Only the
    * snapshot this turn's own process reported, with an overall `rejected` status, counts.
+   * @internal
    */
-  private rateLimitMessage(profile: ClaudeProfileInfo, snapshot: ClaudeRateLimitSnapshot | null): string | null {
+  rateLimitMessage(profile: ClaudeProfileInfo, snapshot: ClaudeRateLimitSnapshot | null): string | null {
     if (!snapshot || snapshot.status !== "rejected") return null
     const names: Record<string, string> = { five_hour: "5-hour limit", seven_day: "weekly limit" }
     const typed = snapshot.rateLimitType ? snapshot.windows[snapshot.rateLimitType] : undefined
@@ -3494,38 +3567,6 @@ export class ClaudeBridgeManager {
             /** Output produced between steps, delivered at the start of the next one. */
             const buffered: LanguageModelV3StreamPart[] = []
             let bufferSize = 0
-            interface PendingRelayCall {
-              readonly id: string
-              readonly toolName: string
-              readonly args: unknown
-              readonly since: number
-              readonly argsKey: string
-              emitted: boolean
-              resolved: boolean
-              /** An MCP request is waiting for this call (false once Claude cancelled it). */
-              waiting: boolean
-              resolve: (result: McpCallToolResult) => void
-              cleanup?: () => void
-            }
-            /** Canonical arguments (keys sorted at every level), so a retry matches its original. */
-            const argsKeyOf = (args: unknown): string => {
-              const canonical = (v: unknown): unknown => {
-                if (Array.isArray(v)) return v.map(canonical)
-                if (v && typeof v === "object") {
-                  return Object.fromEntries(
-                    Object.keys(v as Record<string, unknown>)
-                      .sort()
-                      .map((k) => [k, canonical((v as Record<string, unknown>)[k])]),
-                  )
-                }
-                return v
-              }
-              try {
-                return JSON.stringify(canonical(args ?? {}))
-              } catch {
-                return String(args)
-              }
-            }
             const relayPending = new Map<string, PendingRelayCall>()
             const dispatched = new Set<string>()
             const capturedResults = new Map<string, { text: string; isError: boolean }>()
@@ -3664,8 +3705,6 @@ export class ClaudeBridgeManager {
               ...(ephemeral ? {} : { onActivity: () => bridge.setActivity(activityKey, translator, translator.activity) }),
             })
             if (!ephemeral) bridge.activityOwners.set(activityKey, translator)
-
-            const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
 
             /** Answers every relayed call still waiting (the turn ended or was superseded). */
             const failPendingRelays = (text: string) => {
@@ -4254,11 +4293,11 @@ export class ClaudeBridgeManager {
                     signal.addEventListener("abort", onCallAbort, { once: true })
                     pending.cleanup = () => signal.removeEventListener("abort", onCallAbort)
                   }
-                  for (const parked of relayPending.values()) {
-                    if (parked.emitted && !parked.resolved && !parked.waiting && parked.toolName === toolName && parked.argsKey === argsKey) {
-                      parked.waiting = true
-                      parked.resolve = resolve
-                      watch(parked)
+                  for (const waitingCall of relayPending.values()) {
+                    if (waitingCall.emitted && !waitingCall.resolved && !waitingCall.waiting && waitingCall.toolName === toolName && waitingCall.argsKey === argsKey) {
+                      waitingCall.waiting = true
+                      waitingCall.resolve = resolve
+                      watch(waitingCall)
                       return
                     }
                   }
