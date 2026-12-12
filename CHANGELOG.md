@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.7 (2026-12-12)
 
 ### Fixed
 - Chats started on a Claude profile get a real title. The plugin named them from the text of OpenCode's title request, which starts with OpenCode's own instructions, so every such chat was called "Here is the first message of the conversation: <message> ...", and regenerating gave the same. Titles now come from Haiku.
