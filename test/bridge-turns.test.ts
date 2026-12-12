@@ -16,6 +16,7 @@ import {
   lastTurnIsOwnReply,
   ClaudeBridgeManager,
   ORCHESTRATOR_PREFIX,
+  EPHEMERAL_SYSTEM_PROMPT,
   attachmentBytes,
   attachmentDirFor,
   buildTurnUsage,
@@ -201,6 +202,30 @@ describe("OpenCode request kinds", () => {
     })
   })
 
+  test("a title run gets OpenCode's instructions instead of Claude Code's agent prompt, tools and MCP servers", async () => {
+    const { bridge, spawns } = makeBridge((proc) => {
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "Git worktrees" })
+      exit(proc)
+    })
+    const res = await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+      headers: { "x-opencode-session-id": "s-title", "x-opencode-request-kind": "title" },
+      prompt: [
+        { role: "system", content: "You are a title generator. Output only the title." },
+        { role: "user", content: [{ type: "text", text: "Here is the first message of the conversation: <message>What is a git worktree?</message>" }] },
+      ],
+    } as any)
+    const parts = await readAll(res.stream)
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Git worktrees")
+    const args = spawns[0]
+    const prompt = args[args.indexOf("-p") + 1]
+    expect(prompt).toContain("You are a title generator. Output only the title.")
+    expect(prompt).toContain("What is a git worktree?")
+    expect(args[args.indexOf("--system-prompt") + 1]).toBe(EPHEMERAL_SYSTEM_PROMPT)
+    expect(args[args.indexOf("--tools") + 1]).toBe("")
+    expect(args).toContain("--strict-mcp-config")
+    expect(args).toContain("--disable-slash-commands")
+    bridge.disposeAll()
+  })
   test("title and generate requests run ephemerally without touching the resumable session", async () => {
     let release: (() => void) | undefined
     const { bridge, spawns, procs } = makeBridge((proc, args) => {

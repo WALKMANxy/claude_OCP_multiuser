@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Chats started on a Claude profile get a real title. The plugin named them from the text of OpenCode's title request, which starts with OpenCode's own instructions, so every such chat was called "Here is the first message of the conversation: <message> ...", and regenerating gave the same. Titles now come from Haiku.
+- Title and other one-off runs get OpenCode's instructions for them, and skip Claude Code's agent prompt, tools, MCP servers, skills and CLAUDE.md files (which could also steer the title), so a title costs well under a thousand tokens instead of a full agent start.
+
 ## 0.4.6 (2026-12-12)
 
 ### Added

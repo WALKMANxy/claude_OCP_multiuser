@@ -31,7 +31,6 @@ import {
   hasUnseenForeignAssistantHistory,
   lastTurnIsOwnReply,
   sanitizeForClaudeModel,
-  summarizeTitleFromMessages,
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
 import {
@@ -522,14 +521,6 @@ export default Plugin.define({
         input.headers["x-opencode-variant"] = input.model.variant ?? ""
         const latestUser = latestUserBySession.get(input.sessionID)
         if (input.kind === "primary" && latestUser) input.headers["x-opencode-user-message-id"] = latestUser
-      }),
-    )
-    hookRegs.push(
-      await ctx.session.hook("title", (input) => {
-        if (!bridge.hasProfile(input.model.providerID)) return
-        if (input.result) return
-        const derived = summarizeTitleFromMessages(input.messages ?? [])
-        if (derived) input.result = derived
       }),
     )
     hookRegs.push(

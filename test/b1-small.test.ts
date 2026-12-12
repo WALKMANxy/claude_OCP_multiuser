@@ -98,6 +98,9 @@ describe("prompt cache TTL for throwaway runs", () => {
     )
     expect(spawns[0].opts.env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBeUndefined()
     expect(spawns[1].opts.env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe("5m")
+    // CLAUDE.md files stay out of one-off runs only.
+    expect(spawns[0].opts.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBeUndefined()
+    expect(spawns[1].opts.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1")
 
     const user = makeBridge((proc) => finish(proc), { PATH: "x", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" })
     await readAll(

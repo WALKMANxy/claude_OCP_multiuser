@@ -819,14 +819,9 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
       "x-opencode-variant": "xhigh",
     })
 
-    const titleHook = sessionHooks.find((h) => h.name === "title")!
-    const titleInput: any = {
-      model: { providerID: "claude1" },
-      messages: [{ role: "user", content: [{ type: "text", text: "Fix multi-profile session caching" }] }],
-      result: undefined,
-    }
-    titleHook.fn(titleInput)
-    expect(titleInput.result).toBe("Fix multi-profile session caching")
+    // Titles come from the model: OpenCode's title request wraps the first message in its own
+    // instructions, so a title taken from the request's text would be those instructions.
+    expect(sessionHooks.find((h) => h.name === "title")).toBeUndefined()
 
     // RPC registration & round-trips
     expect(registeredRpc?.def).toBe(ClaudeMultiuserRpc)
