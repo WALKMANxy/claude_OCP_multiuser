@@ -3697,7 +3697,6 @@ class ClaudeSessionHost {
       restartNotice,
       debugLog,
     } = this.ctx
-    const lm = { doStream: this.ctx.runFollowUp }
     const host = this
     host.firstStep = controller
     try {
@@ -3739,72 +3738,6 @@ class ClaudeSessionHost {
 
     host.toolsAllowedFlag = options.toolChoice?.type !== "none"
     host.latestOptions = options
-
-    /**
-     * Ends this turn without a finish and streams the follow-up turn (the user's message,
-     * resumed on the same Claude session) into the same reply. False when there is none.
-     */
-    const chainFollowUp = (): boolean => {
-      const target = host.ctrl
-      if (host.steerMessages.length === 0 || !target || ephemeral) return false
-      const prompt = buildFollowUpPrompt(host.latestOptions.prompt, host.steerMessages)
-      host.steerMessages.length = 0
-      // Output of this turn not reported yet: added to the follow-up's (single) finish.
-      const carriedOutput = Math.max(0, host.translator.totalOutputTokens - host.reportedOutput)
-      host.reportedOutput = host.translator.totalOutputTokens
-      host.ctrl = undefined
-      host.closed = true
-      host.cleanupProc()
-      pipeFollowUp(target, prompt, carriedOutput)
-      return true
-    }
-
-    /**
-     * Runs the follow-up turn (by now this turn has ended, so the request takes the normal,
-     * resumed path) and streams it into `target`, the current step's stream.
-     */
-    const pipeFollowUp = (
-      target: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
-      prompt: LanguageModelV3Prompt,
-      carriedOutput: number,
-    ) => {
-      const run = () => lm.doStream({ ...host.latestOptions, prompt })
-      let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
-      let cancelled = false
-      host.cancelFollowUp = () => {
-        cancelled = true
-        void reader?.cancel()
-      }
-      void (async () => {
-        try {
-          const { stream: next } = await run()
-          reader = next.getReader()
-          if (cancelled) await reader.cancel()
-          while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            if (value.type === "stream-start") continue
-            if (value.type === "finish" && carriedOutput > 0) {
-              const out = (value.usage.outputTokens.total ?? 0) + carriedOutput
-              target.enqueue({
-                ...value,
-                usage: { ...value.usage, outputTokens: { ...value.usage.outputTokens, total: out, text: out } },
-              })
-              continue
-            }
-            target.enqueue(value)
-          }
-        } catch (err) {
-          try {
-            target.enqueue({ type: "error", error: err instanceof Error ? err : new Error(String(err)) })
-          } catch {}
-        } finally {
-          try {
-            target.close()
-          } catch {}
-        }
-      })()
-    }
 
     host.activityKey = relayKey(activeProfile.id, sessionID)
     // This process's activity replaces any earlier process's (whose late updates are ignored).
@@ -3985,7 +3918,7 @@ class ClaudeSessionHost {
       const current = host.ctrl
       host.translator.closeOpenBlocks()
       host.safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" }, usage: host.stepUsage(undefined), providerMetadata: profileMeta })
-      enterParked(current)
+      host.enterParked(current)
       return true
     }
 
@@ -4000,8 +3933,8 @@ class ClaudeSessionHost {
       host.parkedFlag = true
       host.runSinceParked = false
       host.wakeRequested = false
-      armParkedTimer()
-      watchParked()
+      host.armParkedTimer()
+      host.watchParked()
       return true
     }
 
@@ -4157,7 +4090,7 @@ class ClaudeSessionHost {
             }
             armSilence()
             // The run Claude Code started on its own may be over already, or waiting on a relayed tool.
-            if (host.pendingResult) settleAfterResult()
+            if (host.pendingResult) host.settleAfterResult()
             if (host.relayPending.size > 0) scheduleFlush()
           }) },
           cancel() {
@@ -4180,7 +4113,7 @@ class ClaudeSessionHost {
           const timer = setTimeout(() => host.serial(() => {
             if (!host.sideQuestions.delete(id)) return
             reject(new Error("Claude Code did not answer the side question in time."))
-            if (host.parkedFlag && !host.ctrl) watchParked()
+            if (host.parkedFlag && !host.ctrl) host.watchParked()
           }), SIDE_QUESTION_MS)
           timer.unref?.()
           host.sideQuestions.set(id, {
@@ -4324,8 +4257,8 @@ class ClaudeSessionHost {
             // A main run already going (Claude reacting on its own) ends with its result as
             // usual; only a call with no run around it makes a tool-only turn.
             if (!host.runSinceParked) host.relayWake = true
-            requestWake(host.runSinceParked ? BACKGROUND_WAKE_TEXT : RELAY_WAKE_TEXT)
-            armParkedTimer()
+            host.requestWake(host.runSinceParked ? BACKGROUND_WAKE_TEXT : RELAY_WAKE_TEXT)
+            host.armParkedTimer()
             return
           }
           scheduleFlush()
@@ -4409,7 +4342,7 @@ class ClaudeSessionHost {
               const prompt = buildFollowUpPrompt(stepOptions.prompt, [late, ...host.steerMessages])
               host.steerMessages.length = 0
               host.unregisterRelay()
-              pipeFollowUp(next, prompt, skippedOutput)
+              host.pipeFollowUp(next, prompt, skippedOutput)
               return
             }
             if (host.closed) {
@@ -4530,8 +4463,8 @@ class ClaudeSessionHost {
               const answer = msg.response.response?.response
               side.resolve(typeof answer === "string" && answer.trim() ? answer : "Claude Code had no answer to that.")
             }
-            if (host.parkedFlag && !host.ctrl) watchParked()
-            if (host.pendingResult && !host.inputClosed) settleAfterResult()
+            if (host.parkedFlag && !host.ctrl) host.watchParked()
+            if (host.pendingResult && !host.inputClosed) host.settleAfterResult()
             return
           }
           const note = host.controlNotes.get(msg.response?.request_id)
@@ -4581,7 +4514,7 @@ class ClaudeSessionHost {
           // is idle: the chat runs a turn to show it.
           if (host.parkedFlag && !host.ctrl && rerun) {
             host.runSinceParked = true
-            requestWake()
+            host.requestWake()
           }
           // The main agent runs again: the turn ends with its result, as usual.
           if (rerun) host.relayWake = false
@@ -4600,11 +4533,11 @@ class ClaudeSessionHost {
           host.translator.handle(msg)
           armSilence()
           if (host.parkedFlag && !host.ctrl) {
-            armParkedTimer()
-            watchParked()
+            host.armParkedTimer()
+            host.watchParked()
           }
           // Waiting on background work after a result: a task list update may settle it.
-          if (host.pendingResult && !host.inputClosed) settleAfterResult()
+          if (host.pendingResult && !host.inputClosed) host.settleAfterResult()
           // A relayed call may have been waiting for Claude's own tools to finish.
           if (host.relayPending.size > 0 && !host.flushTimer) scheduleFlush()
           handOver()
@@ -4615,7 +4548,7 @@ class ClaudeSessionHost {
           // The interrupted run's own result: the request it belonged to is over.
           host.interruptPending = false
           clearTimeout(host.interruptTimer)
-          if (host.parkedFlag && !host.ctrl) watchParked()
+          if (host.parkedFlag && !host.ctrl) host.watchParked()
           return
         }
 
@@ -4636,9 +4569,9 @@ class ClaudeSessionHost {
               host.safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
             }
             host.pendingResult = { subtype: msg.subtype, usage: msg.usage }
-            requestWake()
+            host.requestWake()
           }
-          watchParked()
+          host.watchParked()
           return
         }
 
@@ -4676,160 +4609,8 @@ class ClaudeSessionHost {
         // stays alive with nothing more to say.
         host.pendingResult = msg
         armSilence()
-        settleAfterResult()
+        host.settleAfterResult()
       }))
-    }
-
-    /** Closes Claude Code's input; it then exits by itself (the grace timer is the fallback). */
-    const closeInput = () => {
-      if (host.inputClosed) return
-      host.inputClosed = true
-      try {
-        host.child.stdin?.end()
-      } catch {}
-      startGrace()
-    }
-
-    /** After a result with input closed: Claude Code should exit; if it doesn't, it is stopped. */
-    const startGrace = () => {
-      if (host.resultGraceTimer) clearTimeout(host.resultGraceTimer)
-      host.resultGraceTimer = setTimeout(() => host.serial(() => {
-        host.resultGraceTimer = undefined
-        if (host.closed || host.finished) return
-        finishFromResult("result_timeout")
-        bridge.killProc(host.child)
-      }), bridge.resultGraceMs)
-    }
-
-    /**
-     * After a result: input closes once Claude Code's own background task list has stayed
-     * empty for a moment (it wakes agents when their work finishes, and closing its input
-     * earlier makes it stop that work; a resumed agent can be listed again right after an
-     * empty list). Work listed again, or the main agent running again, keeps it open.
-     */
-    const settleAfterResult = () => {
-      if (!host.pendingResult || host.closed || host.finished) return
-      // A result of a run that started after input closed: the exit grace starts again.
-      if (host.inputClosed) return startGrace()
-      if (host.parkedFlag) return
-      if (!host.translator.backgroundIdle && !canPark()) {
-        if (host.closeTimer) clearTimeout(host.closeTimer)
-        host.closeTimer = undefined
-        return
-      }
-      if (host.closeTimer) return
-      host.closeTimer = setTimeout(() => host.serial(() => {
-        host.closeTimer = undefined
-        if (!host.pendingResult || host.closed || host.finished || host.inputClosed || host.parkedFlag) return
-        // Closing input would leave a side question unanswered.
-        if (host.sideQuestions.size > 0) return
-        if (host.translator.backgroundIdle) closeInput()
-        else if (canPark()) park()
-      }), bridge.idleCloseMs)
-    }
-
-    /**
-     * The main agent has said its piece and only background work (commands, subagents) keeps
-     * Claude Code busy: the reply doesn't wait for it. Claude Code reports that work itself,
-     * in a run of its own, once it finishes (that run wakes the chat).
-     */
-    const canPark = () =>
-      !ephemeral && Boolean(host.ctrl) && Boolean(host.pendingResult) && !host.translator.backgroundIdle &&
-      host.steerMessages.length === 0 && host.relayPending.size === 0 &&
-      host.dispatched.size === 0 && !host.awaitingCompactResult
-
-    /**
-     * Ends the OpenCode request but keeps Claude Code running, so the chat is free while its
-     * background work lives on. Claude Code wakes itself when that work finishes.
-     */
-    const park = () => {
-      const msg = host.pendingResult
-      const current = host.ctrl
-      if (!msg || !current || !canPark()) return
-      host.translator.closeOpenBlocks()
-      if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
-      if (!host.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
-        const id = `text-result-${++host.blockCounter}`
-        host.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
-        host.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
-        host.safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
-      }
-      if (!ephemeral) session.lastError = null
-      host.safeEnqueue({
-        type: "finish",
-        finishReason: { unified: "stop", raw: typeof msg.subtype === "string" ? msg.subtype : "parked" },
-        usage: host.stepUsage(msg.usage),
-        providerMetadata: profileMeta,
-      })
-      enterParked(current)
-    }
-
-    const enterParked = (current: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => {
-      host.pendingResult = null
-      host.parkedFlag = true
-      host.runSinceParked = false
-      host.wakeRequested = false
-      clearTimeout(host.closeTimer)
-      host.closeTimer = undefined
-      clearTimeout(host.resultGraceTimer)
-      host.resultGraceTimer = undefined
-      clearTimeout(host.silenceTimer)
-      host.silenceTimer = undefined
-      host.stepsEnded++
-      host.stepSignal?.removeEventListener("abort", host.onAbort)
-      host.stepSignal = undefined
-      host.cancelOwner = undefined
-      host.ctrl = undefined
-      try {
-        current.close()
-      } catch {}
-      armParkedTimer()
-      watchParked()
-    }
-
-    /** Bounds a parked process that stays quiet: any output from it (a subagent at work) restarts it. */
-    const armParkedTimer = () => {
-      clearTimeout(host.parkedTimer)
-      host.parkedTimer = setTimeout(() => host.serial(() => {
-        // Waiting on the user (an approval prompt) or on OpenCode (a relayed tool) isn't quiet.
-        if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return armParkedTimer()
-        if ([...host.relayPending.values()].some((p) => !p.resolved)) return armParkedTimer()
-        relayHandle.abandon("Claude Code was stopped: its background work went quiet for too long.")
-      }), bridge.parkedIdleMs)
-      host.parkedTimer.unref?.()
-    }
-
-    /** Wakes the idle chat once to show what Claude Code produced on its own. */
-    const requestWake = (text = BACKGROUND_WAKE_TEXT) => {
-      if (host.wakeRequested) return
-      // Without a way to wake the chat, the output waits for its next message.
-      host.wakeRequested = Boolean(bridge.wakeSession)
-      // A wake that failed is tried again on Claude Code's next output, not in a loop.
-      void bridge.wakeSession?.(sessionID, text)?.catch(() => {
-        const retry = setTimeout(() => host.serial(() => {
-          if (!host.parkedFlag || host.ctrl) return
-          host.wakeRequested = false
-          // A relayed call is still waiting: it needs the chat, so ask again.
-          if (host.relayWake && [...host.relayPending.values()].some((p) => !p.resolved)) return requestWake(RELAY_WAKE_TEXT)
-          watchParked()
-        }), 30_000)
-        retry.unref?.()
-      })
-    }
-
-    /**
-     * Parked with nothing left running (the commands ended, or one was stopped) and Claude
-     * Code didn't react: the process has no reason to stay, so it exits.
-     */
-    const watchParked = () => {
-      clearTimeout(host.parkedIdleTimer)
-      host.parkedIdleTimer = undefined
-      if (!host.parkedFlag || host.ctrl || host.closed || host.inputClosed || host.wakeRequested || !host.translator.backgroundIdle || host.sideQuestions.size > 0) return
-      host.parkedIdleTimer = setTimeout(() => host.serial(() => {
-        host.parkedIdleTimer = undefined
-        if (host.parkedFlag && !host.ctrl && !host.closed && !host.wakeRequested && host.translator.backgroundIdle && host.sideQuestions.size === 0) closeInput()
-      }), bridge.parkedSettleMs)
-      host.parkedIdleTimer.unref?.()
     }
 
     /**
@@ -4847,7 +4628,7 @@ class ClaudeSessionHost {
         host.relayWake = false
         host.translator.closeOpenBlocks()
         host.safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "interrupted" }, usage: host.stepUsage(undefined), providerMetadata: profileMeta })
-        enterParked(current)
+        host.enterParked(current)
         return true
       }
       if (ephemeral || !current || host.closed || host.finished || host.inputClosed || host.parkedFlag || host.awaitingCompactResult || host.steerMessages.length > 0) return false
@@ -4875,7 +4656,7 @@ class ClaudeSessionHost {
         usage: host.stepUsage(undefined),
         providerMetadata: profileMeta,
       })
-      enterParked(current)
+      host.enterParked(current)
       return true
     }
 
@@ -4911,7 +4692,7 @@ class ClaudeSessionHost {
           return armSilence(since)
         }
         if (host.pendingResult) {
-          finishFromResult("silence_timeout")
+          host.finishFromResult("silence_timeout")
           bridge.killProc(host.child)
           return
         }
@@ -4930,37 +4711,6 @@ class ClaudeSessionHost {
         bridge.killProc(host.child)
       }), wait)
       host.silenceTimer.unref?.()
-    }
-
-    const finishFromResult = (rawFallback: string, allowFollowUp = true) => {
-      if (host.finished || host.closed) return
-      host.finished = true
-      const msg = host.pendingResult ?? {}
-      host.translator.finalize("completed")
-      if (handoffCheckpoint !== undefined) {
-        bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
-      }
-
-      if (!host.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
-        const id = `text-result-${++host.blockCounter}`
-        host.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
-        host.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
-        host.safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
-      }
-
-      if (!ephemeral) session.lastError = null
-      host.cleanEnd = allowFollowUp
-      if (allowFollowUp && chainFollowUp()) return
-      host.safeEnqueue({
-        type: "finish",
-        finishReason: {
-          unified: "stop",
-          raw: typeof msg.subtype === "string" ? msg.subtype : rawFallback,
-        },
-        usage: host.stepUsage(msg.usage),
-        providerMetadata: profileMeta,
-      })
-      host.safeClose()
     }
 
     host.child.on("error", (err) => host.serial(() => {
@@ -4997,13 +4747,13 @@ class ClaudeSessionHost {
       }
       if (host.pendingResult) {
         // No follow-up after a process killed by a signal (code null).
-        finishFromResult("success", code === 0)
+        host.finishFromResult("success", code === 0)
         return
       }
       host.translator.finalize(code && code !== 0 ? "failed" : "completed")
       // Only after a clean exit (a signal-killed process reports code null).
       if (code === 0) host.cleanEnd = true
-      if (code === 0 && chainFollowUp()) return
+      if (code === 0 && host.chainFollowUp()) return
       if (code && code !== 0) {
         const errMsg = `${activeProfile.id} exited with code ${code}: ${redactSecrets(host.stderrBuf.trim())}`
         if (!ephemeral) session.lastError = errMsg
@@ -5173,6 +4923,265 @@ class ClaudeSessionHost {
     this.serial(() => {
       if (!this.tryInterrupt()) this.teardownTurn("interrupted")
     })
+  }
+
+  /** Closes Claude Code's input; it then exits by itself (the grace timer is the fallback). */
+  closeInput() {
+    if (this.inputClosed) return
+    this.inputClosed = true
+    try {
+      this.child.stdin?.end()
+    } catch {}
+    this.startGrace()
+  }
+
+  /** After a result with input closed: Claude Code should exit; if it doesn't, it is stopped. */
+  startGrace() {
+    const { bridge } = this.ctx
+    if (this.resultGraceTimer) clearTimeout(this.resultGraceTimer)
+    this.resultGraceTimer = setTimeout(() => this.serial(() => {
+      this.resultGraceTimer = undefined
+      if (this.closed || this.finished) return
+      this.finishFromResult("result_timeout")
+      bridge.killProc(this.child)
+    }), bridge.resultGraceMs)
+  }
+
+  /**
+   * After a result: input closes once Claude Code's own background task list has stayed
+   * empty for a moment (it wakes agents when their work finishes, and closing its input
+   * earlier makes it stop that work; a resumed agent can be listed again right after an
+   * empty list). Work listed again, or the main agent running again, keeps it open.
+   */
+  settleAfterResult() {
+    const { bridge } = this.ctx
+    if (!this.pendingResult || this.closed || this.finished) return
+    // A result of a run that started after input closed: the exit grace starts again.
+    if (this.inputClosed) return this.startGrace()
+    if (this.parkedFlag) return
+    if (!this.translator.backgroundIdle && !this.canPark()) {
+      if (this.closeTimer) clearTimeout(this.closeTimer)
+      this.closeTimer = undefined
+      return
+    }
+    if (this.closeTimer) return
+    this.closeTimer = setTimeout(() => this.serial(() => {
+      this.closeTimer = undefined
+      if (!this.pendingResult || this.closed || this.finished || this.inputClosed || this.parkedFlag) return
+      // Closing input would leave a side question unanswered.
+      if (this.sideQuestions.size > 0) return
+      if (this.translator.backgroundIdle) this.closeInput()
+      else if (this.canPark()) this.park()
+    }), bridge.idleCloseMs)
+  }
+
+  /**
+   * The main agent has said its piece and only background work (commands, subagents) keeps
+   * Claude Code busy: the reply doesn't wait for it. Claude Code reports that work itself,
+   * in a run of its own, once it finishes (that run wakes the chat).
+   */
+  canPark() {
+    const { ephemeral } = this.ctx
+    return !ephemeral && Boolean(this.ctrl) && Boolean(this.pendingResult) && !this.translator.backgroundIdle &&
+      this.steerMessages.length === 0 && this.relayPending.size === 0 &&
+      this.dispatched.size === 0 && !this.awaitingCompactResult
+  }
+
+  /**
+   * Ends the OpenCode request but keeps Claude Code running, so the chat is free while its
+   * background work lives on. Claude Code wakes itself when that work finishes.
+   */
+  park() {
+    const { bridge, profileMeta, activeProfile, sessionID, session, ephemeral, handoffCheckpoint } = this.ctx
+    const msg = this.pendingResult
+    const current = this.ctrl
+    if (!msg || !current || !this.canPark()) return
+    this.translator.closeOpenBlocks()
+    if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
+    if (!this.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+      const id = `text-result-${++this.blockCounter}`
+      this.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
+      this.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
+      this.safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
+    }
+    if (!ephemeral) session.lastError = null
+    this.safeEnqueue({
+      type: "finish",
+      finishReason: { unified: "stop", raw: typeof msg.subtype === "string" ? msg.subtype : "parked" },
+      usage: this.stepUsage(msg.usage),
+      providerMetadata: profileMeta,
+    })
+    this.enterParked(current)
+  }
+
+  enterParked(current: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
+    this.pendingResult = null
+    this.parkedFlag = true
+    this.runSinceParked = false
+    this.wakeRequested = false
+    clearTimeout(this.closeTimer)
+    this.closeTimer = undefined
+    clearTimeout(this.resultGraceTimer)
+    this.resultGraceTimer = undefined
+    clearTimeout(this.silenceTimer)
+    this.silenceTimer = undefined
+    this.stepsEnded++
+    this.stepSignal?.removeEventListener("abort", this.onAbort)
+    this.stepSignal = undefined
+    this.cancelOwner = undefined
+    this.ctrl = undefined
+    try {
+      current.close()
+    } catch {}
+    this.armParkedTimer()
+    this.watchParked()
+  }
+
+  /** Bounds a parked process that stays quiet: any output from it (a subagent at work) restarts it. */
+  armParkedTimer() {
+    const { bridge, activeProfile, sessionID, ephemeral } = this.ctx
+    clearTimeout(this.parkedTimer)
+    this.parkedTimer = setTimeout(() => this.serial(() => {
+      // Waiting on the user (an approval prompt) or on OpenCode (a relayed tool) isn't quiet.
+      if (!ephemeral && (bridge.approvalsWaiting.get(relayKey(activeProfile.id, sessionID)) ?? 0) > 0) return this.armParkedTimer()
+      if ([...this.relayPending.values()].some((p) => !p.resolved)) return this.armParkedTimer()
+      this.relayHandle.abandon("Claude Code was stopped: its background work went quiet for too long.")
+    }), bridge.parkedIdleMs)
+    this.parkedTimer.unref?.()
+  }
+
+  /** Wakes the idle chat once to show what Claude Code produced on its own. */
+  requestWake(text = BACKGROUND_WAKE_TEXT) {
+    const { bridge, sessionID } = this.ctx
+    if (this.wakeRequested) return
+    // Without a way to wake the chat, the output waits for its next message.
+    this.wakeRequested = Boolean(bridge.wakeSession)
+    // A wake that failed is tried again on Claude Code's next output, not in a loop.
+    void bridge.wakeSession?.(sessionID, text)?.catch(() => {
+      const retry = setTimeout(() => this.serial(() => {
+        if (!this.parkedFlag || this.ctrl) return
+        this.wakeRequested = false
+        // A relayed call is still waiting: it needs the chat, so ask again.
+        if (this.relayWake && [...this.relayPending.values()].some((p) => !p.resolved)) return this.requestWake(RELAY_WAKE_TEXT)
+        this.watchParked()
+      }), 30_000)
+      retry.unref?.()
+    })
+  }
+
+  /**
+   * Parked with nothing left running (the commands ended, or one was stopped) and Claude
+   * Code didn't react: the process has no reason to stay, so it exits.
+   */
+  watchParked() {
+    const { bridge } = this.ctx
+    clearTimeout(this.parkedIdleTimer)
+    this.parkedIdleTimer = undefined
+    if (!this.parkedFlag || this.ctrl || this.closed || this.inputClosed || this.wakeRequested || !this.translator.backgroundIdle || this.sideQuestions.size > 0) return
+    this.parkedIdleTimer = setTimeout(() => this.serial(() => {
+      this.parkedIdleTimer = undefined
+      if (this.parkedFlag && !this.ctrl && !this.closed && !this.wakeRequested && this.translator.backgroundIdle && this.sideQuestions.size === 0) this.closeInput()
+    }), bridge.parkedSettleMs)
+    this.parkedIdleTimer.unref?.()
+  }
+
+  finishFromResult(rawFallback: string, allowFollowUp = true) {
+    const { bridge, profileMeta, activeProfile, sessionID, session, ephemeral, handoffCheckpoint } = this.ctx
+    if (this.finished || this.closed) return
+    this.finished = true
+    const msg = this.pendingResult ?? {}
+    this.translator.finalize("completed")
+    if (handoffCheckpoint !== undefined) {
+      bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
+    }
+
+    if (!this.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+      const id = `text-result-${++this.blockCounter}`
+      this.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
+      this.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
+      this.safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
+    }
+
+    if (!ephemeral) session.lastError = null
+    this.cleanEnd = allowFollowUp
+    if (allowFollowUp && this.chainFollowUp()) return
+    this.safeEnqueue({
+      type: "finish",
+      finishReason: {
+        unified: "stop",
+        raw: typeof msg.subtype === "string" ? msg.subtype : rawFallback,
+      },
+      usage: this.stepUsage(msg.usage),
+      providerMetadata: profileMeta,
+    })
+    this.safeClose()
+  }
+
+  /**
+   * Ends this turn without a finish and streams the follow-up turn (the user's message,
+   * resumed on the same Claude session) into the same reply. False when there is none.
+   */
+  chainFollowUp(): boolean {
+    const { ephemeral } = this.ctx
+    const target = this.ctrl
+    if (this.steerMessages.length === 0 || !target || ephemeral) return false
+    const prompt = buildFollowUpPrompt(this.latestOptions.prompt, this.steerMessages)
+    this.steerMessages.length = 0
+    // Output of this turn not reported yet: added to the follow-up's (single) finish.
+    const carriedOutput = Math.max(0, this.translator.totalOutputTokens - this.reportedOutput)
+    this.reportedOutput = this.translator.totalOutputTokens
+    this.ctrl = undefined
+    this.closed = true
+    this.cleanupProc()
+    this.pipeFollowUp(target, prompt, carriedOutput)
+    return true
+  }
+
+  /**
+   * Runs the follow-up turn (by now this turn has ended, so the request takes the normal,
+   * resumed path) and streams it into `target`, the current step's stream.
+   */
+  pipeFollowUp(
+    target: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+    prompt: LanguageModelV3Prompt,
+    carriedOutput: number,
+  ) {
+    const run = () => this.ctx.runFollowUp({ ...this.latestOptions, prompt })
+    let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
+    let cancelled = false
+    this.cancelFollowUp = () => {
+      cancelled = true
+      void reader?.cancel()
+    }
+    void (async () => {
+      try {
+        const { stream: next } = await run()
+        reader = next.getReader()
+        if (cancelled) await reader.cancel()
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value.type === "stream-start") continue
+          if (value.type === "finish" && carriedOutput > 0) {
+            const out = (value.usage.outputTokens.total ?? 0) + carriedOutput
+            target.enqueue({
+              ...value,
+              usage: { ...value.usage, outputTokens: { ...value.usage.outputTokens, total: out, text: out } },
+            })
+            continue
+          }
+          target.enqueue(value)
+        }
+      } catch (err) {
+        try {
+          target.enqueue({ type: "error", error: err instanceof Error ? err : new Error(String(err)) })
+        } catch {}
+      } finally {
+        try {
+          target.close()
+        } catch {}
+      }
+    })()
   }
 
   cancelFirst(): void {
