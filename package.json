@@ -1,6 +1,6 @@
 {
   "name": "claude-opencode-multiuser",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Run multiple isolated Claude Code CLI accounts in OpenCode 2, with session resumption, OpenCode approvals, and quota tracking.",
   "author": "WALKMANxy",
   "license": "MIT",
