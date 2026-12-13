@@ -66,6 +66,7 @@ import {
   LIVE_PERMISSION_MODES,
   BACKGROUND_WAKE_TEXT,
   RELAY_WAKE_TEXT,
+  WAITING_WAKE_TEXT,
   KEPT_PROCESS_NOTICE,
   ANNOTATION_PART_RE,
   annotationId,
@@ -91,6 +92,7 @@ export {
   formatLateRelayResults,
   BACKGROUND_WAKE_TEXT,
   RELAY_WAKE_TEXT,
+  WAITING_WAKE_TEXT,
   KEPT_PROCESS_NOTICE,
   buildTurnUsage,
   PLUGIN_RELOAD_NOTICE,
@@ -2677,7 +2679,7 @@ export class ClaudeBridgeManager {
         const isWakeMessage = (message: any) => {
           if (message?.role !== "user") return false
           const text = plainMessageText(message)
-          return text === BACKGROUND_WAKE_TEXT || text === RELAY_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
+          return text === BACKGROUND_WAKE_TEXT || text === WAITING_WAKE_TEXT || text === RELAY_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
         }
         const rawTail = rawPrompt
           .slice(rawPrompt.findLastIndex((m: any) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m)) + 1)

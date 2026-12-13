@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, RELAY_WAKE_TEXT, parseSideQuestion } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, RELAY_WAKE_TEXT, WAITING_WAKE_TEXT, parseSideQuestion } from "../src/claude-bridge.js"
 
 function makeProc() {
   const proc = new EventEmitter() as any
@@ -203,6 +203,34 @@ describe("a Claude Code left running for a background command", () => {
     expect(procs).toHaveLength(1)
     // The wake-up itself isn't sent to Claude Code as a message.
     expect(procs[0].written.join("")).not.toContain(BACKGROUND_WAKE_TEXT)
+    bridge.disposeAll()
+  })
+
+  test("Claude Code reacting to a subagent that waits on its own command wakes the chat as waiting, not finished", async () => {
+    const { bridge, procs, wakes, model, request } = setup()
+    const first = drain((await model().doStream(request("fix it in the background"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "task_started", task_id: "A", run_id: "r1", tool_use_id: "ag", task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true })
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", run_id: "r1", task_type: "local_agent" }, { task_id: "S", task_type: "local_bash", parent_task_id: "A" }] })
+    line(procs[0], result("Launched."))
+    await first
+
+    // The agent ends its turn to wait for its test run; Claude Code's model answers the notice.
+    line(procs[0], { type: "system", subtype: "task_notification", task_id: "A", run_id: "r1", tool_use_id: "ag", status: "completed", summary: "WAITING" })
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "S", task_type: "local_bash", parent_task_id: "A" }] })
+    line(procs[0], { type: "system", subtype: "init" })
+    for (const part of text("Only an interim status.")) line(procs[0], part)
+    line(procs[0], result("Only an interim status."))
+    await tick()
+    expect(wakes).toEqual([["s-park", WAITING_WAKE_TEXT]])
+
+    const woken = drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: userPrompt(WAITING_WAKE_TEXT),
+    } as any)).stream)
+    expect(textOf(await woken)).toBe("Only an interim status.")
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).not.toContain(WAITING_WAKE_TEXT)
     bridge.disposeAll()
   })
 

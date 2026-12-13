@@ -8,6 +8,8 @@ const MAX_PROGRESS_SNIPPET = 160
 const MAX_ACTIVITY_ACTION = 120
 /** How long an entry Claude Code hasn't reported as a task may be missing from its task list. */
 const UNLISTED_GRACE_MS = 10_000
+/** Running now's latest action of a subagent waiting on its own background commands. */
+const WAITING_ACTION = "Waiting for its own background work"
 
 const AGENT_TOOL_NAMES = new Set(["Agent", "Task"])
 const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_use"])
@@ -153,6 +155,15 @@ export class ClaudeStreamTranslator {
   private readonly taskIds = new Map<string, string>()
   /** Background commands a subagent started: part of that subagent, never shown on their own. */
   private readonly ownedTasks = new Set<string>()
+  /** A task's raw id -> the raw id of the subagent that started it. */
+  private readonly taskParents = new Map<string, string>()
+  /**
+   * Subagents that ended their turn to wait for their own background commands (Claude Code
+   * reports them completed, and resumes them when those end): still in Running now. By entry id,
+   * with the agent's raw task id and when its commands were last seen gone.
+   */
+  private readonly waiting = new Map<string, { taskId: string; orphanedAt?: number }>()
+  private waitingNotice = false
   /** Entries Claude Code reported as tasks (so its background task list speaks for them). */
   private readonly knownTasks = new Set<string>()
   /** Entries made from a subagent's messages without seeing it start (e.g. a resumed agent). */
@@ -319,6 +330,18 @@ export class ClaudeStreamTranslator {
    */
   get backgroundIdle(): boolean {
     return !this.lastListed || this.lastListed.size === 0
+  }
+
+  /** The latest agent notice said a subagent is waiting on its own background work, not done. */
+  get lastNoticeWaiting(): boolean {
+    return this.waitingNotice
+  }
+
+  /** Claude Code still lists a background command the subagent with this raw task id started. */
+  private ownCommandsRunning(agentTaskId: string): boolean {
+    if (!this.lastListed) return false
+    for (const id of this.lastListed) if (this.taskParents.get(id) === agentTaskId) return true
+    return false
   }
 
   /** Claude Code's own id of a task shown in Running now (the entry id is the tool call's). */
@@ -601,6 +624,7 @@ export class ClaudeStreamTranslator {
   }
 
   private finishActivity(id: string): SubagentActivity | undefined {
+    this.waiting.delete(id)
     const entry = this.running.get(id)
     if (!entry) return this.finished.get(id)
     this.running.delete(id)
@@ -753,13 +777,17 @@ export class ClaudeStreamTranslator {
       return
     }
     const toolUseId = this.taskKey(msg)
+    if (typeof msg.task_id === "string" && msg.task_id && typeof msg.parent_task_id === "string" && msg.parent_task_id) {
+      this.taskParents.set(msg.task_id, msg.parent_task_id)
+    }
     if (this.isOwnedCommand(msg, toolUseId)) return
     const runId = typeof msg.run_id === "string" && msg.run_id ? msg.run_id : undefined
     switch (msg.subtype) {
       case "task_started": {
         const isAgent = isAgentTask(msg)
         // A background agent woken again after it finished (Claude Code starts a new run of it).
-        const resumed = isAgent && Boolean(toolUseId && this.finished.has(toolUseId))
+        const wasWaiting = Boolean(toolUseId && this.waiting.delete(toolUseId))
+        const resumed = isAgent && (wasWaiting || Boolean(toolUseId && this.finished.has(toolUseId)))
         if (toolUseId) {
           this.finished.delete(toolUseId)
           this.unverified.delete(toolUseId)
@@ -781,7 +809,7 @@ export class ClaudeStreamTranslator {
             ...(desc ? { description: truncate(desc, MAX_ACTIVITY_ACTION) } : {}),
             startedAt: prev?.startedAt ?? this.now(),
             tools: prev?.tools ?? 0,
-            ...(prev?.lastAction ? { lastAction: prev.lastAction } : {}),
+            ...(prev?.lastAction && !wasWaiting ? { lastAction: prev.lastAction } : {}),
             ...(msg.is_backgrounded || prev?.background ? { background: true } : {}),
           })
           this.activityChanged()
@@ -841,6 +869,27 @@ export class ClaudeStreamTranslator {
         if (runId) this.closedRuns.add(runId)
         const kind = (toolUseId && this.taskKinds.get(toolUseId)) || (isAgentTask(msg) ? "Subagent" : "Background task")
         const status = typeof msg.status === "string" ? msg.status : "finished"
+        // A subagent that ended its turn to wait for its own background commands is reported
+        // completed, with its interim text as the summary: Claude Code resumes it when they end.
+        const taskId = typeof msg.task_id === "string" ? msg.task_id : ""
+        if (kind === "Subagent" && status === "completed" && msg.summary_is_report !== true && toolUseId && taskId && this.ownCommandsRunning(taskId)) {
+          this.waitingNotice = true
+          const prev = this.running.get(toolUseId) ?? this.finished.get(toolUseId)
+          this.finished.delete(toolUseId)
+          const reported = typeof msg.usage?.tool_uses === "number" ? msg.usage.tool_uses : 0
+          this.running.set(toolUseId, {
+            ...(prev ?? { id: toolUseId, kind: "subagent" as const, label: this.labelFor(toolUseId), startedAt: this.now(), tools: 0 }),
+            ...(reported > (prev?.tools ?? 0) ? { tools: reported } : {}),
+            lastAction: WAITING_ACTION,
+            background: true,
+          })
+          this.waiting.set(toolUseId, { taskId })
+          const note = typeof msg.summary === "string" && msg.summary.trim() ? `: ${truncate(oneLine(msg.summary), MAX_PROGRESS_SNIPPET)}` : ""
+          this.queueProgress(`… Subagent ${this.labelFor(toolUseId)} is waiting on its own background work${note}`)
+          this.activityChanged()
+          return
+        }
+        this.waitingNotice = false
         const entry = toolUseId ? this.finishActivity(toolUseId) : undefined
         const durationMs =
           typeof msg.usage?.duration_ms === "number" ? msg.usage.duration_ms : entry ? this.now() - entry.startedAt : undefined
@@ -864,6 +913,17 @@ export class ClaudeStreamTranslator {
     this.currentRun.set(key, runId)
     if (!current) return
     this.taskStatus.delete(key)
+    // A waiting subagent resumed: it never left Running now.
+    const waited = this.running.get(key)
+    if (this.waiting.delete(key) && waited) {
+      waited.lastAction = undefined
+      if (!this.announcedRuns.has(runId)) {
+        this.announcedRuns.add(runId)
+        this.queueProgress(`▸ Subagent ${this.labelFor(key)} resumed in background`)
+      }
+      this.activityChanged()
+      return
+    }
     const prev = this.finished.get(key)
     if (!isAgent || !prev || this.running.has(key) || this.announcedRuns.has(runId)) return
     this.finished.delete(key)
@@ -898,6 +958,7 @@ export class ClaudeStreamTranslator {
       const id = typeof task?.task_id === "string" ? task.task_id : ""
       if (!id) continue
       // A subagent's own command, as the list describes it.
+      if (typeof task.parent_task_id === "string" && task.parent_task_id) this.taskParents.set(id, task.parent_task_id)
       if (typeof task.parent_task_id === "string" && task.parent_task_id && typeof task.task_type === "string" && !isAgentTask(task)) {
         this.ownedTasks.add(id)
       }
@@ -918,6 +979,22 @@ export class ClaudeStreamTranslator {
     let changed = false
     for (const entry of [...this.running.values()]) {
       if (listed.has(entry.id)) continue
+      const waiting = this.waiting.get(entry.id)
+      if (waiting) {
+        // Waiting while its own commands run; once they are gone, Claude Code resumes it (its
+        // new run is listed a moment later), or it has ended.
+        if (this.ownCommandsRunning(waiting.taskId)) {
+          waiting.orphanedAt = undefined
+          continue
+        }
+        waiting.orphanedAt ??= now
+        const left = UNLISTED_GRACE_MS - (now - waiting.orphanedAt)
+        if (left > 0) {
+          wait = wait ? Math.min(wait, left) : left
+          continue
+        }
+        this.waiting.delete(entry.id)
+      }
       if (!entry.background && entry.kind !== "task" && !this.unverified.has(entry.id)) continue
       if (!this.knownTasks.has(entry.id)) {
         const left = UNLISTED_GRACE_MS - (now - entry.startedAt)

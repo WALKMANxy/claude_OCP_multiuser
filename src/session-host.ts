@@ -37,6 +37,7 @@ import {
   controlLine,
   BACKGROUND_WAKE_TEXT,
   RELAY_WAKE_TEXT,
+  WAITING_WAKE_TEXT,
   buildTurnUsage,
   plainMessageText,
   isCheckpointMessage,
@@ -1615,7 +1616,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       // is idle: the chat runs a turn to show it.
       if (this.parkedFlag && !this.ctrl && rerun) {
         this.runSinceParked = true
-        this.requestWake()
+        this.requestWake(this.translator.lastNoticeWaiting ? WAITING_WAKE_TEXT : BACKGROUND_WAKE_TEXT)
       }
       // The main agent runs again: the turn ends with its result, as usual.
       if (rerun) this.relayWake = false

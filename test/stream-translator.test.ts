@@ -413,6 +413,65 @@ describe("ClaudeStreamTranslator", () => {
       expect(lines(parts)).toBe("▸ Subagent general-purpose started in background: Count\n")
     })
 
+    // The events Claude Code 2.1.332 sent for a background agent that started its own background
+    // command and ended its turn to wait for it (probe W, claude1).
+    const waitingAgent = () => [
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "ag", name: "Agent", input: { subagent_type: "general-purpose", description: "Run tests", run_in_background: true } }] } },
+      { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", run_id: "r1", task_type: "local_agent", subagent_type: "general-purpose" }] },
+      { type: "system", subtype: "task_started", task_id: "A", run_id: "r1", tool_use_id: "ag", subagent_type: "general-purpose", description: "Run tests", is_backgrounded: true, task_type: "local_agent" },
+      { type: "assistant", parent_tool_use_id: "ag", message: { content: [{ type: "tool_use", id: "sb", name: "Bash", input: { command: "npm test", run_in_background: true } }] } },
+      { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", run_id: "r1", task_type: "local_agent" }, { task_id: "S", run_id: "s1", task_type: "local_bash", parent_task_id: "A" }] },
+      { type: "system", subtype: "task_started", task_id: "S", run_id: "s1", owned_by_subagent: true, tool_use_id: "sb", is_backgrounded: true, parent_task_id: "A", task_type: "local_bash" },
+      { type: "system", subtype: "task_updated", task_id: "A", run_id: "r1", patch: { status: "completed" } },
+      { type: "system", subtype: "task_notification", task_id: "A", run_id: "r1", tool_use_id: "ag", status: "completed", summary: "WAITING", usage: { tool_uses: 1 } },
+      { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "S", run_id: "s1", task_type: "local_bash", parent_task_id: "A" }] },
+    ]
+
+    test("a subagent waiting on its own background command stays in Running now until it resumes and ends", () => {
+      const { parts, feed, translator, tick } = setup()
+      feed(...waitingAgent())
+      expect(translator.activity.map((a) => [a.id, a.lastAction])).toEqual([["ag", "Waiting for its own background work"]])
+      expect(translator.lastNoticeWaiting).toBe(true)
+      expect(translator.backgroundIdle).toBe(false)
+      // Minutes of silence while its command runs: still there.
+      tick(600_000)
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "S", run_id: "s1", task_type: "local_bash", parent_task_id: "A" }] })
+      expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
+      // Its command ends; Claude Code resumes it in a new run.
+      feed(
+        { type: "system", subtype: "task_notification", task_id: "S", run_id: "s1", owned_by_subagent: true, tool_use_id: "sb", status: "completed", summary: "done" },
+        { type: "system", subtype: "background_tasks_changed", tasks: [] },
+        { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", run_id: "r2", task_type: "local_agent" }] },
+        { type: "system", subtype: "task_started", task_id: "A", run_id: "r2", tool_use_id: "ag", subagent_type: "general-purpose", description: "Run tests", is_backgrounded: true, task_type: "local_agent" },
+      )
+      expect(translator.activity.map((a) => [a.id, a.lastAction])).toEqual([["ag", undefined]])
+      feed(
+        { type: "system", subtype: "task_notification", task_id: "A", run_id: "r2", tool_use_id: "ag", status: "completed", summary: "RESULT 42", summary_is_report: true, usage: { tool_uses: 2 } },
+        { type: "system", subtype: "background_tasks_changed", tasks: [] },
+      )
+      expect(translator.activity).toEqual([])
+      expect(translator.lastNoticeWaiting).toBe(false)
+      const text = lines(parts)
+      expect(text).toContain("▸ Subagent general-purpose started in background: Run tests\n")
+      expect(text).toContain("… Subagent general-purpose is waiting on its own background work: WAITING\n")
+      expect(text.match(/resumed/g)?.length).toBe(1)
+      expect(text).toContain("✓ Subagent general-purpose completed")
+      expect(text).toContain(": RESULT 42\n")
+      expect(text.match(/✓/g)?.length).toBe(1)
+    })
+
+    test("a waiting subagent whose commands are gone and that never resumes ends after the grace", () => {
+      const { feed, translator, tick } = setup()
+      feed(...waitingAgent(), { type: "system", subtype: "background_tasks_changed", tasks: [] })
+      expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
+      tick(9_000)
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [] })
+      expect(translator.activity.map((a) => a.id)).toEqual(["ag"])
+      tick(1_001)
+      feed({ type: "system", subtype: "background_tasks_changed", tasks: [] })
+      expect(translator.activity).toEqual([])
+    })
+
     test("Claude Code's task list ends entries whose notification never came", () => {
       const { feed, translator, tick } = setup()
       feed(
