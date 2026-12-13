@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.8 (2026-12-13)
 
 ### Fixed
 - Background subagents were stopped, without asking, when OpenCode compacted the chat while they worked (most often when a finished subagent woke the chat just as OpenCode auto-compacted). The plugin started a new Claude Code to apply the compaction. The running Claude Code now compacts its own conversation and then answers, and its background work runs on.
