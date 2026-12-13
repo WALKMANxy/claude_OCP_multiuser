@@ -80,7 +80,8 @@ export interface SessionHostLaunch {
   readonly relayActive: boolean
   readonly handoffCheckpoint: string | undefined
   readonly attachmentDir: string
-  readonly restartNotice: boolean
+  /** Why a new process replaced the one running background work (its reply says so), if it did. */
+  readonly restartNotice: false | "settings" | "handoff"
   readonly debugLog: StreamDebugLog | null
 }
 
@@ -105,6 +106,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   promptSent!: boolean
   sawCompactBoundary = false
   compactTimer: ReturnType<typeof setTimeout> | undefined
+  /** The message a parked process gets once its compaction ends (see resumeParked). */
+  compactPrompt: string | undefined
   /** The rate-limit snapshot this turn's own process reported last. */
   turnRateLimit: ClaudeRateLimitSnapshot | null = null
   resultGraceTimer: ReturnType<typeof setTimeout> | undefined
@@ -279,8 +282,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     abortSignal: AbortSignal | undefined,
     stepOptions: LanguageModelV3CallOptions,
     settings?: { readonly model: string; readonly mode?: string },
+    compact?: { readonly checkpoint: string; readonly path: string; readonly first: boolean },
   ): ReadableStream<LanguageModelV3StreamPart> {
-    const { localStatusMeta, liveSettings } = this.ctx
+    const { localStatusMeta, liveSettings, bridge, session } = this.ctx
     let owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (next) => { this.serial(() => {
@@ -343,7 +347,24 @@ export class ClaudeSessionHost implements RelayTurnHandle {
               liveSettings.mode = settings.mode
             }
             if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
-            this.child.stdin.write(userInputLine(userText), "utf8")
+            if (compact?.first) {
+              // OpenCode compacted the chat: this process compacts its own conversation first and
+              // gets the message after, as a new one would. Its background work runs on.
+              this.child.stdin.write(userInputLine("/compact"), "utf8")
+              this.awaitingCompactResult = true
+              this.promptSent = false
+              this.sawCompactBoundary = false
+              this.compactPrompt = userText
+              this.compactTimer = setTimeout(() => this.serial(() => this.sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), bridge.compactWaitMs)
+              this.compactTimer.unref?.()
+            } else {
+              this.child.stdin.write(userInputLine(userText), "utf8")
+            }
+            if (compact) {
+              // Sending /compact spends the attempt, even if Claude later fails (as at spawn).
+              session.attemptedCheckpoint = compact.checkpoint
+              session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(compact.path, compact.checkpoint))
+            }
           } catch {
             this.failCompaction("Claude Code closed its input before your message could be sent.")
             return
@@ -770,7 +791,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     host.safeEnqueue({ type: "stream-start", warnings: [] })
     if (restartNotice) {
       const id = `text-restart-${++host.blockCounter}`
-      const notice = "Claude Code's background work was stopped: this message needs a new Claude Code process (its effort, approval mode, tools or attachments changed)."
+      const notice = restartNotice === "handoff"
+        ? "Claude Code's background work was stopped: another model answered in this chat, so Claude Code had to start again with the conversation handed over."
+        : "Claude Code's background work was stopped: this message needs a new Claude Code process (its effort, approval mode, tools or attachments changed)."
       host.safeEnqueue({ type: "text-start", id, providerMetadata: localStatusMeta })
       host.safeEnqueue({ type: "text-delta", id, delta: notice, providerMetadata: localStatusMeta })
       host.safeEnqueue({ type: "text-end", id, providerMetadata: localStatusMeta })
@@ -1226,7 +1249,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   }
 
   sendAfterCompaction(notice?: string) {
-    const { localStatusMeta, promptText } = this.ctx
+    const { localStatusMeta } = this.ctx
+    const promptText = this.compactPrompt ?? this.ctx.promptText
     if (this.closed || this.promptSent) return
     if (notice) {
       this.translator.closeOpenBlocks()
@@ -1239,6 +1263,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
       this.child.stdin.write(userInputLine(promptText), "utf8")
       this.promptSent = true
+      this.compactPrompt = undefined
       this.armSilence()
     } catch {
       this.failCompaction("Claude Code closed its input before your message could be sent.")

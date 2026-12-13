@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { BACKGROUND_WAKE_TEXT, ClaudeBridgeManager, RELAY_WAKE_TEXT, parseSideQuestion } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, RELAY_WAKE_TEXT, parseSideQuestion } from "../src/claude-bridge.js"
 
 function makeProc() {
   const proc = new EventEmitter() as any
@@ -1199,6 +1199,102 @@ describe("/btw: a side question beside the conversation", () => {
     const parts = await drain((await model().doStream(request("/btw"))).stream)
     expect(textOf(parts)).toContain("Ask with /btw")
     expect(procs).toHaveLength(0)
+    bridge.disposeAll()
+  })
+})
+
+describe("OpenCode compacts the chat while background work runs", () => {
+  const sent = (proc: any) => proc.written.join("").split("\n").filter(Boolean).map((l: string) => JSON.parse(l)).filter((m: any) => m.type === "user").map((m: any) => m.message.content)
+  const compacted = (bridge: ClaudeBridgeManager, text: string) => {
+    const prompt: any[] = [
+      ...userPrompt("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>"),
+      ...userPrompt(text),
+    ]
+    Object.assign(prompt[0], { id: "cp1", metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-park" } } })
+    bridge.annotateOwnedCheckpoint("claude1", "s-park", prompt)
+    return prompt
+  }
+  const parkWithAgent = async (setupResult: ReturnType<typeof setup>) => {
+    const { procs, model, request } = setupResult
+    const first = drain((await model().doStream(request("go"))).stream)
+    await tick()
+    line(procs[0], { type: "system", subtype: "init", session_id: "cs-park" })
+    line(procs[0], { type: "system", subtype: "task_started", task_id: "A", tool_use_id: "tu-a", task_type: "local_agent", is_backgrounded: true, description: "fix the backend" })
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", task_type: "local_agent" }] })
+    line(procs[0], result("Launched."))
+    await first
+  }
+
+  test("the running process compacts, then answers: its background agent is never stopped", async () => {
+    const it = setup({ compactWaitMs: 5_000 })
+    const { bridge, procs, killed, model } = it
+    await parkWithAgent(it)
+    const reply = drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: compacted(bridge, "status?") } as any)).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(killed).toHaveLength(0)
+    expect(procs[0].signalCode).toBeNull()
+    expect(sent(procs[0]).slice(-1)).toEqual(["/compact"])
+    line(procs[0], { type: "system", subtype: "status", status: "compacting" })
+    line(procs[0], { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 900 } })
+    line(procs[0], { type: "result", subtype: "success", is_error: false, result: "" })
+    await tick()
+    expect(sent(procs[0]).slice(-2)).toEqual(["/compact", "status?"])
+    for (const part of text("Still fixing the backend.")) line(procs[0], part)
+    line(procs[0], result("Still fixing the backend."))
+    const parts = await reply
+    expect(textOf(parts)).toBe("Still fixing the backend.")
+    expect(textOf(parts)).not.toContain("background work was stopped")
+    expect(bridge.getActivity("s-park", "claude1").map((item: any) => item.description ?? item.label).join(" ")).toContain("fix the backend")
+    // The next message has nothing to compact: it goes straight to the same process.
+    const next = drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt: compacted(bridge, "and now?") } as any)).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(sent(procs[0]).slice(-1)).toEqual(["and now?"])
+    line(procs[0], result("ok"))
+    await next
+    bridge.disposeAll()
+  })
+
+  test("with a settings change kept by the user, the running process compacts too", async () => {
+    const asked: any[] = []
+    const it = setup({ compactWaitMs: 5_000, assertPermission: async (input: any) => { asked.push(input); throw new Error("rejected") } })
+    const { bridge, procs, killed, model } = it
+    await parkWithAgent(it)
+    const reply = drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "high" }, prompt: compacted(bridge, "status?") } as any)).stream)
+    await tick()
+    expect(asked.map((a) => a.action)).toEqual(["claude.restart"])
+    expect(procs).toHaveLength(1)
+    expect(killed).toHaveLength(0)
+    expect(sent(procs[0]).slice(-1)).toEqual(["/compact"])
+    line(procs[0], { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 900 } })
+    line(procs[0], { type: "result", subtype: "success", is_error: false, result: "" })
+    await tick()
+    expect(sent(procs[0]).slice(-1)).toEqual(["status?"])
+    line(procs[0], result("fine"))
+    expect(textOf(await reply)).toContain("fine")
+    bridge.disposeAll()
+  })
+  test("another model's turn needs a new process: the notice says so", async () => {
+    const it = setup()
+    const { bridge, procs, model } = it
+    await parkWithAgent(it)
+    const prompt: any[] = [
+      ...userPrompt("go"),
+      { role: "assistant", content: [{ type: "text", text: "Launched.", providerMetadata: { claude1: { claudeMultiuser: true } } }] },
+      ...userPrompt("ask gpt"),
+      { role: "assistant", content: [{ type: "text", text: "An answer from another model." }] },
+      ...userPrompt("back to you"),
+    ]
+    const reply = drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt } as any)).stream)
+    await tick()
+    procs[0].emit("close", 0)
+    await tick()
+    expect(procs).toHaveLength(2)
+    line(procs[1], result("ok"))
+    procs[1].emit("close", 0)
+    const parts = await reply
+    expect(textOf(parts)).toContain("background work was stopped: another model answered in this chat")
     bridge.disposeAll()
   })
 })

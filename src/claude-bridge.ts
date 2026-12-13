@@ -2954,13 +2954,16 @@ export class ClaudeBridgeManager {
           cliArgs[i - 1] === "--model" ? "<model>" : cliArgs[i - 1] === "--permission-mode" && LIVE_PERMISSION_MODES.has(arg) ? "<mode>" : arg,
         ))
         const parkedTurn = ephemeral ? undefined : bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
-        let restartNotice = false
+        let restartNotice: false | "settings" | "handoff" = false
+        // OpenCode compacted the chat: a running process compacts its own conversation first (its
+        // background work survives /compact; probed on Claude Code 2.1.332), as a new one would.
+        const compactInPlace = toCompact && compactPath ? { checkpoint: toCompact, path: compactPath, first: compactFirst } : undefined
         if (!ephemeral && (parkedTurn || session.activeProc)) {
           // The same settings, and no history to hand over: the request goes to the process that
           // is still running (and keeps the background work alive).
-          if (parkedTurn?.parked && !needsHandoff && !toCompact && parkedTurn.spawnKey === spawnKey && parkedTurn.acceptsMode(liveSettings.mode)) {
+          if (parkedTurn?.parked && !needsHandoff && parkedTurn.spawnKey === spawnKey && parkedTurn.acceptsMode(liveSettings.mode)) {
             if (session.starting === startup) session.starting = undefined
-            return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings) }
+            return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings, compactInPlace) }
           }
           // A change that needs a new process would stop the background work running now: the
           // user decides (once per process). Kept, the request goes to it with its own settings.
@@ -2968,7 +2971,7 @@ export class ClaudeBridgeManager {
           // kept process never runs with other approvals than the user picked.
           const modeApplies = Boolean(parkedTurn?.acceptsMode(liveSettings.mode)) &&
             (!approvalsNeeded || Boolean(parkedTurn?.spawnKey.includes(APPROVE_TOOL_FULL_NAME)))
-          if (parkedTurn?.parked && parkedTurn.backgroundRunning && !needsHandoff && !toCompact && modeApplies) {
+          if (parkedTurn?.parked && parkedTurn.backgroundRunning && !needsHandoff && modeApplies) {
             const key = relayKey(activeProfile.id, sessionID)
             const running = bridge.getActivity(sessionID, activeProfile.id)
             const keep =
@@ -2984,7 +2987,7 @@ export class ClaudeBridgeManager {
                   parkedTurn.resumeParked(promptText, options.abortSignal, options, {
                     model: liveSettings.model,
                     mode: liveSettings.mode,
-                  }),
+                  }, compactInPlace),
                   `kept-${randomUUID()}`,
                   KEPT_PROCESS_NOTICE,
                   localStatusMeta,
@@ -2992,7 +2995,7 @@ export class ClaudeBridgeManager {
               }
             }
           }
-          restartNotice = Boolean(parkedTurn?.parked && parkedTurn.backgroundRunning)
+          restartNotice = parkedTurn?.parked && parkedTurn.backgroundRunning ? (needsHandoff ? "handoff" : "settings") : false
           // This request's own startup must not be aborted by the interrupt.
           const own = session.starting
           session.starting = undefined

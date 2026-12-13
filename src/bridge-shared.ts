@@ -115,13 +115,15 @@ export interface RelayTurnHandle {
   readonly wakePending: boolean
   /**
    * The next request of a parked chat: writes `userText` to the same process (none when the
-   * request is only the wake-up for output Claude Code already produced) and streams on.
+   * request is only the wake-up for output Claude Code already produced) and streams on. With
+   * `compact`, OpenCode compacted the chat: `/compact` goes first (when `first`), then `userText`.
    */
   resumeParked(
     userText: string | undefined,
     abortSignal: AbortSignal | undefined,
     options: LanguageModelV3CallOptions,
     settings?: { readonly model: string; readonly mode?: string },
+    compact?: { readonly checkpoint: string; readonly path: string; readonly first: boolean },
   ): ReadableStream<LanguageModelV3StreamPart>
 
   /**
