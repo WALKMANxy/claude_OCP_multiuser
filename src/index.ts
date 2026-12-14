@@ -29,7 +29,7 @@ import {
   findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   hasUnseenForeignAssistantHistory,
-  summarySeenByClaude,
+  summaryTailForClaude,
   sanitizeForClaudeModel,
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
@@ -579,19 +579,22 @@ export default Plugin.define({
         if (!bridge.hasProfile(profileId) || input.result) return
         const messages = input.messages as any[]
         const foreignCheckpoint = findForeignCheckpoint(messages, profileId)
-        const seenByClaude =
+        // The messages include the new one that triggered the compaction, which OpenCode then keeps
+        // after the checkpoint: Claude not having it yet doesn't make the summary foreign.
+        const seen =
           !hasUnseenForeignAssistantHistory(messages as any, profileId) &&
           (!foreignCheckpoint ||
-            bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_"))) &&
-          summarySeenByClaude(messages, profileId, (id) => bridge.wasDelivered(profileId, input.sessionID, id))
-        const owner = seenByClaude ? bridge.checkpointOwner(profileId, input.sessionID) : undefined
+            bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_")))
+            ? summaryTailForClaude(messages, profileId, (id) => bridge.wasDelivered(profileId, input.sessionID, id))
+            : undefined
+        const owner = seen ? bridge.checkpointOwner(profileId, input.sessionID) : undefined
         const summary = buildCompactionSummary(messages)
         // OpenCode stores only its own keepID as the compaction's metadata: the plugin keeps the
         // ownership itself, found again by the summary's text when the checkpoint comes back.
-        if (owner) bridge.rememberOwnedSummary(profileId, input.sessionID, summary, owner.claudeSessionId)
+        if (owner && seen) bridge.rememberOwnedSummary(profileId, input.sessionID, summary, owner.claudeSessionId, seen.pending, seen.tail)
         input.result = {
           summary,
-          ...(owner ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
+          ...(owner && seen?.pending.length === 0 ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
         }
       }),
     )

@@ -509,19 +509,56 @@ export function summarySeenByClaude(
   profileId: string,
   delivered: (messageId: string) => boolean,
 ): boolean {
+  return summaryUnseenByClaude(messages, profileId, delivered)?.length === 0
+}
+
+/**
+ * Compaction hook: what Claude hasn't seen of the messages OpenCode compacts. OpenCode passes the
+ * new message that triggered the compaction too, and then keeps it after the checkpoint (its
+ * `keepID`), so the request that follows still gives it to Claude. Returns the IDs of the user
+ * messages after this profile's last reply that Claude wasn't given (oldest first): the checkpoint
+ * is Claude's own once each of them follows it in a request. Undefined when another model's
+ * reply, a message without an ID, or nothing Claude saw at all is in the way.
+ */
+export function summaryUnseenByClaude(
+  messages: readonly any[],
+  profileId: string,
+  delivered: (messageId: string) => boolean,
+): string[] | undefined {
+  return summaryTailForClaude(messages, profileId, delivered)?.pending
+}
+
+/**
+ * The user messages after this profile's last reply in what OpenCode compacts (`tail`, oldest
+ * first, plugin messages included), and the IDs of those Claude wasn't given (`pending`).
+ * OpenCode folds them into the checkpoint's recent context as text, so the request after the
+ * compaction has no message after the checkpoint: the plugin puts these back (see
+ * restoreCheckpointMetadata). Undefined when another model's reply, a message without an ID, or
+ * nothing Claude saw at all is in the way.
+ */
+export function summaryTailForClaude(
+  messages: readonly any[],
+  profileId: string,
+  delivered: (messageId: string) => boolean,
+): { tail: any[]; pending: string[] } | undefined {
+  const tail: any[] = []
+  const pending: string[] = []
   let deliveredUsers = false
+  const done = () => ({ tail: tail.reverse(), pending: pending.reverse() })
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isAnyLocalStatus(msg)) continue
-    if (msg.role === "assistant") return hasProfileMarker(msg, profileId)
+    if (msg.role === "assistant") return hasProfileMarker(msg, profileId) ? done() : undefined
+    const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
+    if (!id) return undefined
+    tail.push(msg)
     const text = plainMessageText(msg)
     if (parseChromeCommand(text) || parseSideQuestion(text) !== null || isWakeText(text)) continue
-    const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
-    if (!id || !delivered(id)) return false
-    deliveredUsers = true
+    if (delivered(id)) deliveredUsers = true
+    else pending.push(id)
   }
-  return deliveredUsers
+  return deliveredUsers ? done() : undefined
 }
 
 /** True when the most recent conversation message (ignoring local status) is this profile's reply. */
@@ -663,11 +700,13 @@ interface StoredSessionSettings {
    * session they belong to (newest last). OpenCode keeps only its own `keepID` as a compaction's
    * metadata, so the ownership the compaction hook returns never comes back with the checkpoint.
    */
-  ownedSummaries?: Array<{ hash: string; claudeSessionId: string }>
+  ownedSummaries?: Array<{ hash: string; claudeSessionId: string; pending?: string[]; tail?: string[] }>
 }
 
 const MAX_HANDLED_CHECKPOINTS = 50
 const MAX_OWNED_SUMMARIES = 20
+const MAX_PENDING_IDS = 20
+const MAX_SUMMARY_TAILS = 50
 
 /** The text inside a checkpoint's outer `<summary>` tags, as the compaction hook returned it. */
 function checkpointSummaryText(text: string): string {
@@ -693,7 +732,12 @@ function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   if (Array.isArray(owned)) {
     entry.ownedSummaries = owned
       .filter((x: any) => x && typeof x.hash === "string" && typeof x.claudeSessionId === "string" && x.claudeSessionId)
-      .map((x: any) => ({ hash: x.hash, claudeSessionId: x.claudeSessionId }))
+      .map((x: any) => ({
+        hash: x.hash,
+        claudeSessionId: x.claudeSessionId,
+        ...(Array.isArray(x.pending) ? { pending: x.pending.filter((id: unknown) => typeof id === "string").slice(-MAX_PENDING_IDS) } : {}),
+        ...(Array.isArray(x.tail) ? { tail: x.tail.filter((id: unknown) => typeof id === "string").slice(-MAX_PENDING_IDS) } : {}),
+      }))
       .slice(-MAX_OWNED_SUMMARIES)
   }
   return entry
@@ -1226,6 +1270,8 @@ export class ClaudeBridgeManager {
   private readonly sessionMaps = new Map<string, Record<string, string>>()
   private readonly sessionSettings = new Map<string, Record<string, StoredSessionSettings>>()
   private readonly sessions = new Map<string, ManagedSession>()
+  /** The user messages after Claude's last reply in a summary it made, by profile, chat and summary hash. */
+  private readonly summaryTails = new Map<string, any[]>()
   /** Latest rate-limit snapshot per profile, from `rate_limit_event` stream lines. */
   private readonly rateLimits = new Map<string, ClaudeRateLimitSnapshot>()
   private readonly onRateLimit?: (profileId: string, snapshot: ClaudeRateLimitSnapshot) => void
@@ -1716,23 +1762,37 @@ export class ClaudeBridgeManager {
    * Compaction hook: records a summary this profile made as its own (see ownedSummaries). Harmless
    * for summaries OpenCode precomputes and never applies: only an applied one is ever looked up.
    */
-  rememberOwnedSummary(profileId: string, sessionID: string, summary: string, claudeSessionId: string): void {
+  rememberOwnedSummary(
+    profileId: string,
+    sessionID: string,
+    summary: string,
+    claudeSessionId: string,
+    pending: readonly string[] = [],
+    tail: readonly any[] = [],
+  ): void {
     const profile = this.profiles.get(profileId)
-    if (!profile) return
+    // Too many messages since Claude's last reply: never recorded rather than recorded in part.
+    if (!profile || tail.length > MAX_PENDING_IDS || pending.length > MAX_PENDING_IDS) return
     const hash = summaryHash(summary)
+    const tailIds = tail.map((message) => String(message.id))
+    // The messages themselves stay in memory only: the request after a compaction comes at once.
+    const key = `${profileId}\u0000${sessionID}\u0000${hash}`
+    this.summaryTails.delete(key)
+    if (tail.length) this.summaryTails.set(key, tail.map((message) => ({ ...message })))
+    while (this.summaryTails.size > MAX_SUMMARY_TAILS) this.summaryTails.delete(this.summaryTails.keys().next().value as string)
     this.updateSettings(profile, sessionID, (entry) => {
       const owned = (entry.ownedSummaries ?? []).filter((x) => x.hash !== hash)
-      owned.push({ hash, claudeSessionId })
+      owned.push({ hash, claudeSessionId, ...(pending.length ? { pending: [...pending] } : {}), ...(tailIds.length ? { tail: tailIds } : {}) })
       entry.ownedSummaries = owned.slice(-MAX_OWNED_SUMMARIES)
     })
   }
 
-  /** The Claude session a summary this profile made belongs to, if it recorded it as its own. */
-  private ownedSummaryOwner(profileId: string, sessionID: string, summary: string): string | undefined {
+  /** This profile's record of a summary it made as its own, if any. */
+  private ownedSummaryRecord(profileId: string, sessionID: string, summary: string): { claudeSessionId: string; pending?: string[]; tail?: string[] } | undefined {
     const profile = this.profiles.get(profileId)
     const entry = profile ? loadSessionSettings(profile.configDir)[sessionID] : this.sessionSettings.get(profileId)?.[sessionID]
     const hash = summaryHash(summary)
-    return entry?.ownedSummaries?.findLast((x) => x.hash === hash)?.claudeSessionId
+    return entry?.ownedSummaries?.findLast((x) => x.hash === hash)
   }
 
   /**
@@ -1747,7 +1807,24 @@ export class ClaudeBridgeManager {
     if (checkpoint.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]) return
     const text = plainMessageText(checkpoint)
     const summary = checkpointSummaryText(text)
-    const claudeSessionId = profileId ? this.ownedSummaryOwner(profileId, sessionID, summary) : undefined
+    const record = profileId ? this.ownedSummaryRecord(profileId, sessionID, summary) : undefined
+    let claudeSessionId: string | undefined
+    if (profileId && record) {
+      // The user messages since Claude's last reply when the summary was made. OpenCode folds them
+      // into the checkpoint's recent context as text, so normally none follows it here: they are
+      // put back after it, so this request gives Claude what it hasn't had, as without the
+      // compaction. Some of them only inside the summary would hide them from Claude: foreign.
+      const after = new Set(messages.slice(index + 1).map((message) => message?.id).filter((id) => typeof id === "string"))
+      const tailIds = record.tail ?? []
+      const present = tailIds.filter((id) => after.has(id))
+      const kept = this.summaryTails.get(`${profileId}\u0000${sessionID}\u0000${summaryHash(summary)}`)
+      if (present.length === tailIds.length) {
+        claudeSessionId = record.claudeSessionId
+      } else if (present.length === 0 && kept?.length === tailIds.length) {
+        messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+        claudeSessionId = record.claudeSessionId
+      }
+    }
     if (profileId && claudeSessionId) {
       messages[index] = {
         ...checkpoint,

@@ -206,26 +206,66 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     let stored: any[] = []
     harness.mockCtx.session.context = async () => stored
     const cleanup = await plugin.setup(harness.mockCtx)
-    const wrapperText = (text: string) => `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${text}\n</summary>\n</conversation-checkpoint>`
+    // As OpenCode 2 sends it (checked live): the kept messages are folded into the checkpoint as
+    // recent context, and no message follows the checkpoint.
+    const wrapperText = (text: string) =>
+      `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\n${text}\n</summary>\n\n<recent-context>\n[User]: what is the code word?\n</recent-context>\n</conversation-checkpoint>`
     try {
       const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
       const model = harness.providers.get("claude1").models[0]
-      const reply = { role: "assistant", content: [{ type: "text", text: "done", providerOptions: { claude1: { claudeMultiuser: true } } }] }
-      const compaction: any = { sessionID: "kept-tail", model, messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "hi" }] }, reply] }
+      const reply = { id: "a1", role: "assistant", content: [{ type: "text", text: "ready", providerMetadata: { claude1: { claudeMultiuser: true } } }] }
+      const pendingMessage = { id: "msg_u2", role: "user", content: [{ type: "text", text: "what is the code word?" }] }
+      // The hook gets the new message that triggered the compaction too (OpenCode's keepID).
+      const compaction: any = { sessionID: "kept-tail", model, messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "remember OTTER" }] }, reply, pendingMessage] }
       await hook("compaction")(compaction)
       const summary = compaction.result.summary
       stored = [{ type: "compaction", id: "msg_cp", status: "completed", summary, metadata: { keepID: "msg_u2" } }]
-      const wrapper = (text: string) => ({ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2" }, content: [{ type: "text", text: wrapperText(text) }] })
-      const context: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper(summary), { id: "msg_u2", role: "user", content: [{ type: "text", text: "next" }] }] }
+      const wrapper = (text: string) => ({ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2", recent: "[User]: what is the code word?" }, content: [{ type: "text", text: wrapperText(text) }] })
+      const context: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper(summary)] }
       await hook("context")(context)
       expect(context.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      // The new message is put back after the checkpoint, so Claude gets it as the turn's input.
+      expect(context.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u2"])
+      expect(context.messages[1].content[0].text).toBe("what is the code word?")
       // A summary the plugin never made as its own stays foreign.
-      const other: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper("another model's summary"), { id: "msg_u3", role: "user", content: [{ type: "text", text: "next" }] }] }
+      const other: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper("another model's summary")] }
       await hook("context")(other)
       expect(other.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      expect(other.messages).toHaveLength(1)
     } finally {
       owner.mockRestore()
       await cleanup?.()
+    }
+  })
+
+  test("after a plugin restart the new message isn't known: the checkpoint stays foreign (a handoff)", async () => {
+    const owner = spyOn(ClaudeBridgeManager.prototype, "checkpointOwner").mockReturnValue({ profileId: "claude1", claudeSessionId: "cs-1" })
+    mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
+    const wrapperText = (text: string) =>
+      `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${text}\n</summary>\n\n<recent-context>\n[User]: next\n</recent-context>\n</conversation-checkpoint>`
+    const model = () => harness.providers.get("claude1").models[0]
+    const harness = createHarness({ homeDir: tempRoot })
+    harness.mockCtx.session.context = async () => []
+    let summary = ""
+    const first = await plugin.setup(harness.mockCtx)
+    try {
+      const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+      const reply = { id: "a1", role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { claude1: { claudeMultiuser: true } } }] }
+      const compaction: any = { sessionID: "restarted", model: model(), messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "hi" }] }, reply, { id: "msg_u2", role: "user", content: [{ type: "text", text: "next" }] }] }
+      await hook("compaction")(compaction)
+      summary = compaction.result.summary
+    } finally {
+      await first?.()
+    }
+    const second = await plugin.setup(harness.mockCtx)
+    try {
+      const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+      const context: any = { sessionID: "restarted", model: model(), tools: {}, messages: [{ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2" }, content: [{ type: "text", text: wrapperText(summary) }] }] }
+      await hook("context")(context)
+      expect(context.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+    } finally {
+      owner.mockRestore()
+      await second?.()
     }
   })
 

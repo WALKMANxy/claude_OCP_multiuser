@@ -15,6 +15,7 @@ import {
   flattenClaudeToolPartsForForeignModel,
   lastTurnIsOwnReply,
   summarySeenByClaude,
+  summaryTailForClaude,
   BACKGROUND_WAKE_TEXT,
   ClaudeBridgeManager,
   ORCHESTRATOR_PREFIX,
@@ -854,6 +855,13 @@ describe("compaction checkpoints", () => {
     // The first reply in the kept part: everything summarized was given to Claude Code.
     expect(summarySeenByClaude([withId("u2", "b")], "claude1", delivered)).toBe(true)
     expect(summarySeenByClaude([withId("u2", "b"), withId("x", "/btw is it ok?")], "claude1", delivered)).toBe(true)
+    // What OpenCode really passes: the new message that triggered the compaction comes last.
+    // It is pending (Claude doesn't have it yet), and part of the tail that is put back.
+    const real = summaryTailForClaude([withId("u1", "a"), own("x"), withId("w1", BACKGROUND_WAKE_TEXT), withId("u3", "c")], "claude1", delivered)
+    expect(real?.pending).toEqual(["u3"])
+    expect(real?.tail.map((m: any) => m.id)).toEqual(["w1", "u3"])
+    expect(summaryTailForClaude([withId("u1", "a"), own("x")], "claude1", delivered)).toEqual({ tail: [], pending: [] })
+    expect(summaryTailForClaude([withId("u1", "a"), { role: "assistant", content: [{ type: "text", text: "other model" }] }, withId("u3", "c")], "claude1", delivered)).toBeUndefined()
   })
 
   test("the bridge remembers the user messages it gave Claude Code, until a reset", async () => {
