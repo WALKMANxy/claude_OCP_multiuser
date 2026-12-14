@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- OpenCode's compaction still stopped Claude Code's background work in 0.4.9, every time. Two things OpenCode does were missed, both now checked against a real OpenCode compaction. It stores only its own `keepID` as a compaction's metadata, so the plugin's mark that the summary was Claude's own never came back. And the request after an automatic compaction has only the checkpoint, with the new message folded into its recent context as text, so the summary always looked like it hid a message Claude never got. The plugin now keeps its own record of the summaries it makes, with the messages since Claude's last reply, and puts those messages back after the checkpoint. The running Claude Code compacts in place and gets your message as it would have; its background work goes on. After a plugin restart between the compaction and the next request, the chat is handed over as before.
+
 ## 0.4.9 (2026-12-14)
 
 ### Fixed
