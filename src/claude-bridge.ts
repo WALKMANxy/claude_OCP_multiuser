@@ -550,6 +550,8 @@ export function summaryTailForClaude(
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isAnyLocalStatus(msg)) continue
     if (msg.role === "assistant") return hasProfileMarker(msg, profileId) ? done() : undefined
+    // OpenCode keeps no plugin metadata on a checkpoint, so whose it was can't be told here.
+    if (isCheckpointMessage(msg)) return undefined
     const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
     if (!id) return undefined
     tail.push(msg)
