@@ -478,6 +478,14 @@ export function attachmentBytes(data: unknown): Uint8Array | string | null {
   return new Uint8Array(Buffer.from(data, "base64"))
 }
 
+/** Creates a chat's private attachments folder (and its parent), refusing symlinked folders. */
+export function ensureAttachmentDir(dir: string): void {
+  createPrivateDir(dirname(dir))
+  if (lstatSync(dirname(dir)).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
+  createPrivateDir(dir)
+  if (lstatSync(dir).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
+}
+
 /** Writes attachments under `dir` (content-addressed, so re-sent files are not duplicated). */
 export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAttachment {
   return ({ data, mediaType, filename }) => {
@@ -490,10 +498,7 @@ export function createAttachmentSaver(dir: string, onSaved?: () => void): SaveAt
     const safeName = rawName.replace(/[^\w.-]+/g, "_").slice(-80) || `attachment${ext}`
     const name = extname(safeName) || !ext ? safeName : `${safeName}${ext}`
     const filePath = join(dir, `${hash}-${name}`)
-    createPrivateDir(dirname(dir))
-    if (lstatSync(dirname(dir)).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
-    createPrivateDir(dir)
-    if (lstatSync(dir).isSymbolicLink()) throw new Error("Refusing to save attachments through a symlinked folder")
+    ensureAttachmentDir(dir)
     try {
       // "wx": never follow or overwrite whatever is already there (same name = same content).
       writeFileSync(filePath, payload, { flag: "wx", mode: 0o600 })

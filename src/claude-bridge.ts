@@ -79,6 +79,7 @@ import {
   emptyUsage,
   extractCurrentUserPromptText,
   createAttachmentSaver,
+  ensureAttachmentDir,
   PARA,
   SIDE_QUESTION_MS,
   parseSideQuestion,
@@ -2882,7 +2883,6 @@ export class ClaudeBridgeManager {
         const relayedTools = relayConfigPath && relaySnapshot ? [...relaySnapshot.safeToOriginal.values()] : []
 
         const attachmentDir = attachmentDirFor(activeProfile.configDir, sessionID)
-        let savedAttachments = false
         // A title or generate run gets OpenCode's own instructions (its system part) in place of
         // Claude Code's coding-agent prompt, which it doesn't need.
         const ephemeralInstructions = ephemeral
@@ -2896,9 +2896,7 @@ export class ClaudeBridgeManager {
           relayedTools,
           saveAttachment: ephemeral
             ? undefined
-            : createAttachmentSaver(attachmentDir, () => {
-                savedAttachments = true
-              }),
+            : createAttachmentSaver(attachmentDir),
         })
         const promptText = ephemeralInstructions ? `${ephemeralInstructions}\n\n${builtPrompt}` : builtPrompt
         const compactFirst = Boolean(toCompact && !/^\/compact(?:\s|$)/i.test(promptText))
@@ -2937,8 +2935,12 @@ export class ClaudeBridgeManager {
           cliArgs.push("--chrome")
         }
 
-        if (savedAttachments) {
-          // Lets Claude read the saved attachments in every approval mode.
+        if (!ephemeral) {
+          // Lets Claude read the saved attachments in every approval mode. Granted on every chat
+          // turn, with or without attachments: the folder can't be added to a running Claude Code,
+          // so a grant only on turns with a file would make that turn, and the next one without,
+          // each start a new process and stop its background work.
+          ensureAttachmentDir(attachmentDir)
           cliArgs.push("--add-dir", attachmentDir)
         }
 

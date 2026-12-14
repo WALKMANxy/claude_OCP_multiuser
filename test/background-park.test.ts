@@ -115,6 +115,37 @@ describe("a Claude Code left running for a background command", () => {
     bridge.disposeAll()
   })
 
+  test("a message with an attachment, and the next one without, go to the same process", async () => {
+    const { bridge, procs, killed, model, request } = setup()
+    const first = drain((await model().doStream(request("start the dev server"))).stream)
+    await tick()
+    line(procs[0], server)
+    line(procs[0], result("Server is up."))
+    await first
+    expect(procs[0].args).toContain("--add-dir")
+
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const withImage = drain((await model().doStream({
+      headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "what's on this screen?" }, { type: "file", data: png, mediaType: "image/png", filename: "shot.png" }] }],
+    } as any)).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("shot.png")
+    for (const part of text("A login form.")) line(procs[0], part)
+    line(procs[0], result("A login form."))
+    expect(textOf(await withImage)).toBe("A login form.")
+
+    const plain = drain((await model().doStream(request("make the column wider"))).stream)
+    await tick()
+    expect(procs).toHaveLength(1)
+    expect(procs[0].written.join("")).toContain("make the column wider")
+    line(procs[0], result("Done."))
+    await plain
+    expect(killed).toHaveLength(0)
+    bridge.disposeAll()
+  })
+
   test("a background subagent still working doesn't hold the request: the chat is free to talk to", async () => {
     const { bridge, procs, killed, wakes, model, request } = setup()
     const first = drain((await model().doStream(request("go"))).stream)
