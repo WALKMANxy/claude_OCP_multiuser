@@ -589,8 +589,8 @@ export default Plugin.define({
             : undefined
         const owner = seen ? bridge.checkpointOwner(profileId, input.sessionID) : undefined
         const summary = buildCompactionSummary(messages)
-        // OpenCode stores only its own keepID as the compaction's metadata: the plugin keeps the
-        // ownership itself, found again by the summary's text when the checkpoint comes back.
+        // Whether the summary is Claude's own is settled when the checkpoint comes back (the new
+        // message must follow it): the plugin keeps a record, found again by the summary's text.
         if (owner && seen) bridge.rememberOwnedSummary(profileId, input.sessionID, summary, owner.claudeSessionId, seen.pending, seen.tail)
         input.result = {
           summary,

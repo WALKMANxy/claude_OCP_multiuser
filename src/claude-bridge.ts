@@ -550,7 +550,7 @@ export function summaryTailForClaude(
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isAnyLocalStatus(msg)) continue
     if (msg.role === "assistant") return hasProfileMarker(msg, profileId) ? done() : undefined
-    // OpenCode keeps no plugin metadata on a checkpoint, so whose it was can't be told here.
+    // An earlier checkpoint with no reply of Claude's after it: conservatively unseen (a handoff).
     if (isCheckpointMessage(msg)) return undefined
     const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
     if (!id) return undefined
@@ -699,8 +699,8 @@ interface StoredSessionSettings {
   handledCheckpoints?: string[]
   /**
    * Compaction summaries this profile made as its own, by a hash of their text, with the Claude
-   * session they belong to (newest last). OpenCode keeps only its own `keepID` as a compaction's
-   * metadata, so the ownership the compaction hook returns never comes back with the checkpoint.
+   * session they belong to and the user messages since Claude's last reply (newest last). Whether
+   * a checkpoint is Claude's own is only known when it comes back: those messages must follow it.
    */
   ownedSummaries?: Array<{ hash: string; claudeSessionId: string; pending?: string[]; tail?: string[] }>
 }
@@ -1798,9 +1798,9 @@ export class ClaudeBridgeManager {
   }
 
   /**
-   * The checkpoint in a request carries no ownership of this plugin (OpenCode keeps only its own
-   * `keepID` as a compaction's metadata, and some hosts replay only the text): restore it from the
-   * plugin's own record of the summaries it made, else from the stored compaction event.
+   * The checkpoint in a request carries no ownership of this plugin (the compaction hook can't give
+   * it when the new message is still to come, and some hosts replay only the text): restore it from
+   * the plugin's own record of the summaries it made, else from the stored compaction event.
    */
   restoreCheckpointMetadata(sessionID: string, messages: any[], profileId?: string): Promise<void> | undefined {
     const index = messages.findLastIndex(isCheckpointMessage)
