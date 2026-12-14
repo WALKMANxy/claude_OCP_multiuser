@@ -658,9 +658,25 @@ interface StoredSessionSettings {
   modeExplicit?: boolean
   /** Foreign compaction checkpoints already handed off by a completed turn (newest last). */
   handledCheckpoints?: string[]
+  /**
+   * Compaction summaries this profile made as its own, by a hash of their text, with the Claude
+   * session they belong to (newest last). OpenCode keeps only its own `keepID` as a compaction's
+   * metadata, so the ownership the compaction hook returns never comes back with the checkpoint.
+   */
+  ownedSummaries?: Array<{ hash: string; claudeSessionId: string }>
 }
 
 const MAX_HANDLED_CHECKPOINTS = 50
+const MAX_OWNED_SUMMARIES = 20
+
+/** The text inside a checkpoint's outer `<summary>` tags, as the compaction hook returned it. */
+function checkpointSummaryText(text: string): string {
+  return text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
+}
+
+function summaryHash(summary: string): string {
+  return createHash("sha256").update(summary.trim()).digest("hex").slice(0, 32)
+}
 
 function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   const entry: StoredSessionSettings = {}
@@ -673,6 +689,13 @@ function normalizeSessionSettings(v: unknown): StoredSessionSettings {
   if (Array.isArray(handled)) {
     entry.handledCheckpoints = handled.filter((x: unknown) => typeof x === "string").slice(-MAX_HANDLED_CHECKPOINTS)
   }
+  const owned = (v as any).ownedSummaries
+  if (Array.isArray(owned)) {
+    entry.ownedSummaries = owned
+      .filter((x: any) => x && typeof x.hash === "string" && typeof x.claudeSessionId === "string" && x.claudeSessionId)
+      .map((x: any) => ({ hash: x.hash, claudeSessionId: x.claudeSessionId }))
+      .slice(-MAX_OWNED_SUMMARIES)
+  }
   return entry
 }
 
@@ -684,7 +707,8 @@ function loadSessionSettings(configDir: string): Record<string, StoredSessionSet
     const out: Record<string, StoredSessionSettings> = {}
     for (const [k, v] of Object.entries(parsed)) {
       const entry = normalizeSessionSettings(v)
-      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.mode !== undefined || entry.handledCheckpoints?.length) out[k] = entry
+      if (entry.chrome !== undefined || entry.codeMode !== undefined || entry.mode !== undefined || entry.handledCheckpoints?.length ||
+        entry.ownedSummaries?.length) out[k] = entry
     }
     return out
   } catch {
@@ -1543,7 +1567,8 @@ export class ClaudeBridgeManager {
     const apply = (current: unknown): StoredSessionSettings | undefined => {
       const entry: StoredSessionSettings = { ...normalizeSessionSettings(current) }
       change(entry)
-      return entry.chrome === undefined && entry.codeMode === undefined && entry.mode === undefined && !entry.handledCheckpoints?.length
+      return entry.chrome === undefined && entry.codeMode === undefined && entry.mode === undefined && !entry.handledCheckpoints?.length &&
+        !entry.ownedSummaries?.length
         ? undefined
         : entry
     }
@@ -1687,15 +1712,54 @@ export class ClaudeBridgeManager {
     return claudeSessionId ? { profileId, claudeSessionId } : undefined
   }
 
-  /** Some hosts replay only the checkpoint text into model context; ownership is on the stored event. */
-  restoreCheckpointMetadata(sessionID: string, messages: any[]): Promise<void> | undefined {
-    const readContext = this.readSessionContext
+  /**
+   * Compaction hook: records a summary this profile made as its own (see ownedSummaries). Harmless
+   * for summaries OpenCode precomputes and never applies: only an applied one is ever looked up.
+   */
+  rememberOwnedSummary(profileId: string, sessionID: string, summary: string, claudeSessionId: string): void {
+    const profile = this.profiles.get(profileId)
+    if (!profile) return
+    const hash = summaryHash(summary)
+    this.updateSettings(profile, sessionID, (entry) => {
+      const owned = (entry.ownedSummaries ?? []).filter((x) => x.hash !== hash)
+      owned.push({ hash, claudeSessionId })
+      entry.ownedSummaries = owned.slice(-MAX_OWNED_SUMMARIES)
+    })
+  }
+
+  /** The Claude session a summary this profile made belongs to, if it recorded it as its own. */
+  private ownedSummaryOwner(profileId: string, sessionID: string, summary: string): string | undefined {
+    const profile = this.profiles.get(profileId)
+    const entry = profile ? loadSessionSettings(profile.configDir)[sessionID] : this.sessionSettings.get(profileId)?.[sessionID]
+    const hash = summaryHash(summary)
+    return entry?.ownedSummaries?.findLast((x) => x.hash === hash)?.claudeSessionId
+  }
+
+  /**
+   * The checkpoint in a request carries no ownership of this plugin (OpenCode keeps only its own
+   * `keepID` as a compaction's metadata, and some hosts replay only the text): restore it from the
+   * plugin's own record of the summaries it made, else from the stored compaction event.
+   */
+  restoreCheckpointMetadata(sessionID: string, messages: any[], profileId?: string): Promise<void> | undefined {
     const index = messages.findLastIndex(isCheckpointMessage)
-    if (!readContext || index < 0) return
+    if (index < 0) return
     const checkpoint = messages[index]
     if (checkpoint.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]) return
     const text = plainMessageText(checkpoint)
-    const summary = text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
+    const summary = checkpointSummaryText(text)
+    const claudeSessionId = profileId ? this.ownedSummaryOwner(profileId, sessionID, summary) : undefined
+    if (profileId && claudeSessionId) {
+      messages[index] = {
+        ...checkpoint,
+        metadata: {
+          ...checkpoint.metadata,
+          [CLAUDE_COMPACTION_METADATA_KEY]: { profileId, claudeSessionId, checkpointId: checkpoint.id ?? `summary-${summaryHash(summary)}` },
+        },
+      }
+      return
+    }
+    const readContext = this.readSessionContext
+    if (!readContext) return
     return readWithin(() => readContext(sessionID), this.historyReadMs).then((stored) => {
       const applied = (stored as readonly any[] | undefined)?.findLast((message) =>
         message?.type === "compaction" && message.status === "completed",
@@ -1730,6 +1794,7 @@ export class ClaudeBridgeManager {
       delete entry.mode
       delete entry.modeExplicit
       delete entry.handledCheckpoints
+      delete entry.ownedSummaries
     })
   }
   /**

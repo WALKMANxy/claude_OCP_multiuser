@@ -530,7 +530,7 @@ export default Plugin.define({
           // Marks an unanswered foreign compaction checkpoint inside this request's own
           // prompt, so doStream decides the handoff for exactly this request.
           const profileId = input.model.providerID
-          const restoreCheckpoint = bridge.restoreCheckpointMetadata(input.sessionID, input.messages as any[])
+          const restoreCheckpoint = bridge.restoreCheckpointMetadata(input.sessionID, input.messages as any[], profileId)
           if (restoreCheckpoint) await restoreCheckpoint
           annotateForeignCheckpoint(input.messages as any[], profileId, (checkpointId) =>
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
@@ -585,8 +585,12 @@ export default Plugin.define({
             bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_"))) &&
           summarySeenByClaude(messages, profileId, (id) => bridge.wasDelivered(profileId, input.sessionID, id))
         const owner = seenByClaude ? bridge.checkpointOwner(profileId, input.sessionID) : undefined
+        const summary = buildCompactionSummary(messages)
+        // OpenCode stores only its own keepID as the compaction's metadata: the plugin keeps the
+        // ownership itself, found again by the summary's text when the checkpoint comes back.
+        if (owner) bridge.rememberOwnedSummary(profileId, input.sessionID, summary, owner.claudeSessionId)
         input.result = {
-          summary: buildCompactionSummary(messages),
+          summary,
           ...(owner ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
         }
       }),

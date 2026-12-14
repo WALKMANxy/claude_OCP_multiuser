@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -193,6 +193,38 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       await hook(match)
       expect(match.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
     } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("OpenCode keeps only its keepID as metadata: the plugin's own record makes the checkpoint its own", async () => {
+    const owner = spyOn(ClaudeBridgeManager.prototype, "checkpointOwner").mockReturnValue({ profileId: "claude1", claudeSessionId: "cs-1" })
+    // The profile's folder, where the plugin keeps its per-chat records.
+    mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
+    const harness = createHarness({ homeDir: tempRoot })
+    // The stored compaction event, as OpenCode keeps it: its own keepID, not the hook's metadata.
+    let stored: any[] = []
+    harness.mockCtx.session.context = async () => stored
+    const cleanup = await plugin.setup(harness.mockCtx)
+    const wrapperText = (text: string) => `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${text}\n</summary>\n</conversation-checkpoint>`
+    try {
+      const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+      const model = harness.providers.get("claude1").models[0]
+      const reply = { role: "assistant", content: [{ type: "text", text: "done", providerOptions: { claude1: { claudeMultiuser: true } } }] }
+      const compaction: any = { sessionID: "kept-tail", model, messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "hi" }] }, reply] }
+      await hook("compaction")(compaction)
+      const summary = compaction.result.summary
+      stored = [{ type: "compaction", id: "msg_cp", status: "completed", summary, metadata: { keepID: "msg_u2" } }]
+      const wrapper = (text: string) => ({ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2" }, content: [{ type: "text", text: wrapperText(text) }] })
+      const context: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper(summary), { id: "msg_u2", role: "user", content: [{ type: "text", text: "next" }] }] }
+      await hook("context")(context)
+      expect(context.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      // A summary the plugin never made as its own stays foreign.
+      const other: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper("another model's summary"), { id: "msg_u3", role: "user", content: [{ type: "text", text: "next" }] }] }
+      await hook("context")(other)
+      expect(other.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+    } finally {
+      owner.mockRestore()
       await cleanup?.()
     }
   })
