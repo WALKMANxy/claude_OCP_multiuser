@@ -529,22 +529,31 @@ export function summaryUnseenByClaude(
 }
 
 /**
- * The user messages after this profile's last reply in what OpenCode compacts (`tail`, oldest
- * first, plugin messages included), and the IDs of those Claude wasn't given (`pending`).
- * OpenCode folds them into the checkpoint's recent context as text, so the request after the
- * compaction has no message after the checkpoint: the plugin puts these back (see
- * restoreCheckpointMetadata). Undefined when another model's reply, a message without an ID, or
- * nothing Claude saw at all is in the way.
+ * What OpenCode compacts, from Claude's side. `tail`: the user messages after the last reply of
+ * any kind (a local plugin reply included), oldest first: the request still to be answered, which
+ * OpenCode folds into the checkpoint's recent context as text, so the request after the compaction
+ * has no message after the checkpoint and the plugin puts these back (restoreCheckpointMetadata).
+ * `pending`: the IDs of user messages since this profile's last reply that Claude wasn't given;
+ * all must be in `tail`, or the summary would hide them. Undefined when another model's reply, a
+ * message without an ID, an earlier checkpoint with no reply of Claude's after it, a message Claude
+ * never got before the tail, or nothing Claude saw at all is in the way.
  */
 export function summaryTailForClaude(
   messages: readonly any[],
   profileId: string,
   delivered: (messageId: string) => boolean,
 ): { tail: any[]; pending: string[] } | undefined {
-  const tail: any[] = []
+  const lastReply = messages.findLastIndex((msg) => msg?.role === "assistant")
+  const tail = messages.slice(lastReply + 1).filter((msg) => msg?.role === "user")
+  const tailIds = new Set<string>()
+  for (const msg of tail) {
+    const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
+    if (!id || isCheckpointMessage(msg)) return undefined
+    tailIds.add(id)
+  }
   const pending: string[] = []
   let deliveredUsers = false
-  const done = () => ({ tail: tail.reverse(), pending: pending.reverse() })
+  const done = () => pending.every((id) => tailIds.has(id)) ? { tail, pending: pending.reverse() } : undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
@@ -554,7 +563,6 @@ export function summaryTailForClaude(
     if (isCheckpointMessage(msg)) return undefined
     const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
     if (!id) return undefined
-    tail.push(msg)
     const text = plainMessageText(msg)
     if (parseChromeCommand(text) || parseSideQuestion(text) !== null || isWakeText(text)) continue
     if (delivered(id)) deliveredUsers = true
@@ -710,9 +718,15 @@ const MAX_OWNED_SUMMARIES = 20
 const MAX_PENDING_IDS = 20
 const MAX_SUMMARY_TAILS = 50
 
-/** The text inside a checkpoint's outer `<summary>` tags, as the compaction hook returned it. */
-function checkpointSummaryText(text: string): string {
-  return text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
+/**
+ * The text inside a checkpoint's `<summary>` tags, as the compaction hook returned it. OpenCode
+ * appends the recent context after the summary, and that is the user's own text, which may
+ * contain the tags: the summary ends at the last `</summary>` before it.
+ */
+export function checkpointSummaryText(text: string): string {
+  const recent = text.lastIndexOf("<recent-context>")
+  const end = recent >= 0 ? text.lastIndexOf("</summary>", recent) : text.lastIndexOf("</summary>")
+  return text.slice(text.indexOf("<summary>") + "<summary>".length, end).trim()
 }
 
 function summaryHash(summary: string): string {
@@ -1776,7 +1790,7 @@ export class ClaudeBridgeManager {
     // Too many messages since Claude's last reply: never recorded rather than recorded in part.
     if (!profile || tail.length > MAX_PENDING_IDS || pending.length > MAX_PENDING_IDS) return
     const hash = summaryHash(summary)
-    const tailIds = tail.map((message) => String(message.id))
+    const tailIds = tail.map((message) => String(typeof message.id === "string" ? message.id : taggedUserId(message)))
     // The messages themselves stay in memory only: the request after a compaction comes at once.
     const key = `${profileId}\u0000${sessionID}\u0000${hash}`
     this.summaryTails.delete(key)
@@ -1787,6 +1801,17 @@ export class ClaudeBridgeManager {
       owned.push({ hash, claudeSessionId, ...(pending.length ? { pending: [...pending] } : {}), ...(tailIds.length ? { tail: tailIds } : {}) })
       entry.ownedSummaries = owned.slice(-MAX_OWNED_SUMMARIES)
     })
+  }
+
+  /** A reset or a deleted chat: its summaries are no longer Claude's own. */
+  private forgetOwnedSummaries(profile: ClaudeProfileInfo, sessionID: string): void {
+    const prefix = `${profile.id}\u0000${sessionID}\u0000`
+    for (const key of [...this.summaryTails.keys()]) if (key.startsWith(prefix)) this.summaryTails.delete(key)
+    if (loadSessionSettings(profile.configDir)[sessionID]?.ownedSummaries?.length) {
+      this.updateSettings(profile, sessionID, (entry) => {
+        delete entry.ownedSummaries
+      })
+    }
   }
 
   /** This profile's record of a summary it made as its own, if any. */
@@ -1816,14 +1841,23 @@ export class ClaudeBridgeManager {
       // into the checkpoint's recent context as text, so normally none follows it here: they are
       // put back after it, so this request gives Claude what it hasn't had, as without the
       // compaction. Some of them only inside the summary would hide them from Claude: foreign.
-      const after = new Set(messages.slice(index + 1).map((message) => message?.id).filter((id) => typeof id === "string"))
+      const rest = messages.slice(index + 1).filter((message) => message?.role === "user" || message?.role === "assistant")
       const tailIds = record.tail ?? []
-      const present = tailIds.filter((id) => after.has(id))
       const kept = this.summaryTails.get(`${profileId}\u0000${sessionID}\u0000${summaryHash(summary)}`)
-      if (present.length === tailIds.length) {
-        claudeSessionId = record.claudeSessionId
-      } else if (present.length === 0 && kept?.length === tailIds.length) {
-        messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+      if (rest.length === 0) {
+        // The request right after the compaction: nothing follows the checkpoint yet.
+        if (tailIds.length === 0) {
+          claudeSessionId = record.claudeSessionId
+        } else if (kept?.length === tailIds.length) {
+          messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+          claudeSessionId = record.claudeSessionId
+        }
+      } else if (
+        // A later request: Claude answered after the checkpoint (it had the tail), or the tail
+        // follows it as it would without the compaction.
+        rest.some((message) => message.role === "assistant" && hasProfileMarker(message, profileId)) ||
+        tailIds.every((id) => rest.some((message) => message.id === id))
+      ) {
         claudeSessionId = record.claudeSessionId
       }
     }
@@ -2412,8 +2446,9 @@ export class ClaudeBridgeManager {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
     session.steeredMessages?.clear()
-    // The new Claude session never got them.
+    // The new Claude session never got them, nor made those summaries.
     session.deliveredUsers?.clear()
+    this.forgetOwnedSummaries(profile, sessionID)
     session.sideAnswers?.clear()
     session.attemptedCheckpoint = undefined
     if (previousClaudeId) {
@@ -2601,6 +2636,7 @@ export class ClaudeBridgeManager {
       }
       this.clearStoredClaudeSessionId(profile, sessionID)
       this.clearSettings(profile, sessionID)
+      this.forgetOwnedSummaries(profile, sessionID)
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
       removeRelayMcpConfig(sessionID, profile.configDir)
       removeAttachments(profile.configDir, sessionID)

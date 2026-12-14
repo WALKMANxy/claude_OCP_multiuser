@@ -526,12 +526,13 @@ export default Plugin.define({
     hookRegs.push(
       await ctx.session.hook("context", async (input) => {
         if (bridge.hasProfile(input.model.providerID)) {
-          sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
           // Marks an unanswered foreign compaction checkpoint inside this request's own
           // prompt, so doStream decides the handoff for exactly this request.
           const profileId = input.model.providerID
           const restoreCheckpoint = bridge.restoreCheckpointMetadata(input.sessionID, input.messages as any[], profileId)
           if (restoreCheckpoint) await restoreCheckpoint
+          // After the restore, which may put messages back after the checkpoint.
+          sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
           annotateForeignCheckpoint(input.messages as any[], profileId, (checkpointId) =>
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )
@@ -594,7 +595,8 @@ export default Plugin.define({
         if (owner && seen) bridge.rememberOwnedSummary(profileId, input.sessionID, summary, owner.claudeSessionId, seen.pending, seen.tail)
         input.result = {
           summary,
-          ...(owner && seen?.pending.length === 0 ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
+          // Marked here only with no messages to put back: the restore puts them back otherwise.
+          ...(owner && seen?.tail.length === 0 ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
         }
       }),
     )

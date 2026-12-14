@@ -260,12 +260,63 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     const second = await plugin.setup(harness.mockCtx)
     try {
       const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
-      const context: any = { sessionID: "restarted", model: model(), tools: {}, messages: [{ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2" }, content: [{ type: "text", text: wrapperText(summary) }] }] }
+      const checkpoint = () => ({ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2" }, content: [{ type: "text", text: wrapperText(summary) }] })
+      const context: any = { sessionID: "restarted", model: model(), tools: {}, messages: [checkpoint()] }
       await hook("context")(context)
       expect(context.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      // A later turn, Claude having answered after the checkpoint (before the restart): its own,
+      // from the record on disk, with nothing put back.
+      const later: any = { sessionID: "restarted", model: model(), tools: {}, messages: [
+        checkpoint(),
+        { id: "a2", role: "assistant", content: [{ type: "text", text: "answer", providerMetadata: { claude1: { claudeMultiuser: true } } }] },
+        { id: "msg_u3", role: "user", content: [{ type: "text", text: "and then?" }] },
+      ] }
+      await hook("context")(later)
+      expect(later.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(later.messages.map((m: any) => m.id)).toEqual(["msg_cp", "a2", "msg_u3"])
     } finally {
       owner.mockRestore()
       await second?.()
+    }
+  })
+
+  test("only what is still to be answered is put back: not an answered /btw; a /btw that triggered it is", async () => {
+    const owner = spyOn(ClaudeBridgeManager.prototype, "checkpointOwner").mockReturnValue({ profileId: "claude1", claudeSessionId: "cs-1" })
+    mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
+    const harness = createHarness({ homeDir: tempRoot })
+    harness.mockCtx.session.context = async () => []
+    const cleanup = await plugin.setup(harness.mockCtx)
+    // The user's text in the recent context may contain the tags themselves.
+    const wrapper = (summary: string, recent: string) => ({
+      id: "msg_cp", role: "user", metadata: { keepID: "x" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: ${recent}\n</recent-context>\n</conversation-checkpoint>` }],
+    })
+    try {
+      const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+      const model = harness.providers.get("claude1").models[0]
+      const reply = { id: "a1", role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { claude1: { claudeMultiuser: true } } }] }
+      const local = { id: "l1", role: "assistant", content: [{ type: "text", text: "side answer", providerMetadata: { claude1: { localStatus: true } } }] }
+      const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
+
+      // An answered /btw, then the new message (which mentions </summary>).
+      const first: any = { sessionID: "btw", model, messages: [user("u1", "hi"), reply, user("b1", "/btw status?"), local, user("u2", "why does </summary> break?")] }
+      await hook("compaction")(first)
+      expect(first.result.metadata).toBeUndefined()
+      const ctx1: any = { sessionID: "btw", model, tools: {}, messages: [wrapper(first.result.summary, "why does </summary> break?")] }
+      await hook("context")(ctx1)
+      expect(ctx1.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(ctx1.messages.map((m: any) => m.id)).toEqual(["msg_cp", "u2"])
+
+      // A /btw that triggered the compaction is put back, so it is answered.
+      const second: any = { sessionID: "btw2", model, messages: [user("u1", "hi"), reply, user("b2", "/btw is it running?")] }
+      await hook("compaction")(second)
+      expect(second.result.metadata).toBeUndefined()
+      const ctx2: any = { sessionID: "btw2", model, tools: {}, messages: [wrapper(second.result.summary, "/btw is it running?")] }
+      await hook("context")(ctx2)
+      expect(ctx2.messages.map((m: any) => m.id)).toEqual(["msg_cp", "b2"])
+    } finally {
+      owner.mockRestore()
+      await cleanup?.()
     }
   })
 
