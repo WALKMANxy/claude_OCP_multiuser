@@ -16,6 +16,7 @@ import {
   lastTurnIsOwnReply,
   summarySeenByClaude,
   summaryTailForClaude,
+  checkpointSummaryText,
   BACKGROUND_WAKE_TEXT,
   ClaudeBridgeManager,
   ORCHESTRATOR_PREFIX,
@@ -862,6 +863,12 @@ describe("compaction checkpoints", () => {
     expect(real?.tail.map((m: any) => m.id)).toEqual(["w1", "u3"])
     expect(summaryTailForClaude([withId("u1", "a"), own("x")], "claude1", delivered)).toEqual({ tail: [], pending: [] })
     expect(summaryTailForClaude([withId("u1", "a"), { role: "assistant", content: [{ type: "text", text: "other model" }] }, withId("u3", "c")], "claude1", delivered)).toBeUndefined()
+  })
+
+  test("a checkpoint's summary ends before OpenCode's trailing recent context, whatever the texts hold", () => {
+    const pre = "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+    expect(checkpointSummaryText(`${pre}<summary>\nabout </summary> tags\n</summary>\n\n<recent-context>\n[User]: why </summary>?\n</recent-context>\n</conversation-checkpoint>`)).toBe("about </summary> tags")
+    expect(checkpointSummaryText(`${pre}<summary>\nmentions <recent-context> here\n</summary>\n</conversation-checkpoint>`)).toBe("mentions <recent-context> here")
   })
 
   test("the bridge remembers the user messages it gave Claude Code, until a reset", async () => {

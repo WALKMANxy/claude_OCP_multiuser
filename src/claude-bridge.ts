@@ -724,9 +724,12 @@ const MAX_SUMMARY_TAILS = 50
  * contain the tags: the summary ends at the last `</summary>` before it.
  */
 export function checkpointSummaryText(text: string): string {
-  const recent = text.lastIndexOf("<recent-context>")
-  const end = recent >= 0 ? text.lastIndexOf("</summary>", recent) : text.lastIndexOf("</summary>")
-  return text.slice(text.indexOf("<summary>") + "<summary>".length, end).trim()
+  const start = text.indexOf("<summary>")
+  // Only OpenCode's own trailing block counts: the checkpoint ends with it.
+  const trailing = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text) ? text.lastIndexOf("<recent-context>") : -1
+  let end = trailing >= 0 ? text.lastIndexOf("</summary>", trailing) : -1
+  if (end <= start) end = text.lastIndexOf("</summary>")
+  return text.slice(start + "<summary>".length, end).trim()
 }
 
 function summaryHash(summary: string): string {
@@ -1856,7 +1859,7 @@ export class ClaudeBridgeManager {
         // A later request: Claude answered after the checkpoint (it had the tail), or the tail
         // follows it as it would without the compaction.
         rest.some((message) => message.role === "assistant" && hasProfileMarker(message, profileId)) ||
-        tailIds.every((id) => rest.some((message) => message.id === id))
+        tailIds.every((id) => rest.some((message) => (typeof message.id === "string" ? message.id : taggedUserId(message)) === id))
       ) {
         claudeSessionId = record.claudeSessionId
       }
