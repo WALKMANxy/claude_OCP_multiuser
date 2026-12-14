@@ -64,6 +64,8 @@ export interface ManagedSession {
   compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
   steeredMessages?: Set<string>
+  /** User messages (OpenCode IDs) given to Claude Code as a turn's input, newest last; bounded. */
+  deliveredUsers?: Set<string>
   /**
    * Side questions (/btw) sent with "send now", by inbox ID: answered by the live process at
    * once; shown in the running reply, or else when OpenCode delivers the message.

@@ -14,6 +14,8 @@ import {
   findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   lastTurnIsOwnReply,
+  summarySeenByClaude,
+  BACKGROUND_WAKE_TEXT,
   ClaudeBridgeManager,
   ORCHESTRATOR_PREFIX,
   EPHEMERAL_SYSTEM_PROMPT,
@@ -834,6 +836,43 @@ describe("compaction checkpoints", () => {
     expect(lastTurnIsOwnReply([userMsg("a"), own("x"), userMsg("b")], "claude1")).toBe(false)
     // `/chrome` toggles are answered by the plugin, not Claude: they don't count.
     expect(lastTurnIsOwnReply([userMsg("a"), own("x"), userMsg("/chrome on")], "claude1")).toBe(true)
+  })
+
+  test("a summary ending with messages Claude Code was given still counts as seen", () => {
+    const withId = (id: string, text: string) => ({ ...userMsg(text), id })
+    const given = new Set(["u2", "w1"])
+    const delivered = (id: string) => given.has(id)
+    // OpenCode keeps the newest messages and summarizes the rest, which ends with the message
+    // the first kept reply answers (here a wake-up, then a user message Claude was given).
+    expect(summarySeenByClaude([withId("u1", "a"), own("x"), withId("w1", BACKGROUND_WAKE_TEXT)], "claude1", delivered)).toBe(true)
+    expect(summarySeenByClaude([withId("u1", "a"), own("x"), withId("u2", "b")], "claude1", delivered)).toBe(true)
+    expect(summarySeenByClaude([withId("u1", "a"), own("x")], "claude1", delivered)).toBe(true)
+    // A message Claude Code never got, or another model's reply, is unseen.
+    expect(summarySeenByClaude([withId("u1", "a"), own("x"), withId("u3", "c")], "claude1", delivered)).toBe(false)
+    expect(summarySeenByClaude([withId("u2", "b"), { role: "assistant", content: [{ type: "text", text: "other model" }] }], "claude1", delivered)).toBe(false)
+    expect(summarySeenByClaude([withId("u1", "a")], "claude1", delivered)).toBe(false)
+    // The first reply in the kept part: everything summarized was given to Claude Code.
+    expect(summarySeenByClaude([withId("u2", "b")], "claude1", delivered)).toBe(true)
+    expect(summarySeenByClaude([withId("u2", "b"), withId("x", "/btw is it ok?")], "claude1", delivered)).toBe(true)
+  })
+
+  test("the bridge remembers the user messages it gave Claude Code, until a reset", async () => {
+    const { bridge } = makeBridge((proc) => {
+      line(proc, { type: "result", subtype: "success", is_error: false, result: "ok" })
+      exit(proc)
+    })
+    const tagged = (id: string, text: string) => ({ ...userMsg(text), providerOptions: { claudeMultiuser: { messageId: id } } })
+    const { stream } = await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({
+      headers: { "x-opencode-session-id": "s-given" },
+      prompt: [tagged("u1", "hello"), own("hi"), tagged("u2", "fix it"), tagged("u3", "and test it")],
+    } as any)
+    await readAll(stream)
+    expect(bridge.wasDelivered("claude1", "s-given", "u2")).toBe(true)
+    expect(bridge.wasDelivered("claude1", "s-given", "u3")).toBe(true)
+    expect(bridge.wasDelivered("claude1", "s-given", "u9")).toBe(false)
+    expect(bridge.wasDelivered("claude1", "other", "u2")).toBe(false)
+    bridge.resetSession("s-given", "claude1")
+    expect(bridge.wasDelivered("claude1", "s-given", "u2")).toBe(false)
   })
 
   test("an annotated foreign checkpoint forces a handoff, recorded only after a completed turn", async () => {

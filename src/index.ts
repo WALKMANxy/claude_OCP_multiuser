@@ -29,7 +29,7 @@ import {
   findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   hasUnseenForeignAssistantHistory,
-  lastTurnIsOwnReply,
+  summarySeenByClaude,
   sanitizeForClaudeModel,
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
@@ -583,7 +583,7 @@ export default Plugin.define({
           !hasUnseenForeignAssistantHistory(messages as any, profileId) &&
           (!foreignCheckpoint ||
             bridge.isCheckpointHandled(profileId, input.sessionID, foreignCheckpoint.replace(/[^A-Za-z0-9_-]/g, "_"))) &&
-          lastTurnIsOwnReply(messages, profileId)
+          summarySeenByClaude(messages, profileId, (id) => bridge.wasDelivered(profileId, input.sessionID, id))
         const owner = seenByClaude ? bridge.checkpointOwner(profileId, input.sessionID) : undefined
         input.result = {
           summary: buildCompactionSummary(messages),

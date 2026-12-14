@@ -489,6 +489,41 @@ function checkpointPath(profile: ClaudeProfileInfo, sessionID: string, claudeSes
   return join(profile.configDir, `opencode-compacted-${checkpointSessionKey(sessionID, claudeSessionId)}`)
 }
 
+/** The synthetic message that wakes an idle chat (never Claude's input as such). */
+function isWakeText(text: string): boolean {
+  return text === BACKGROUND_WAKE_TEXT || text === WAITING_WAKE_TEXT || text === RELAY_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
+}
+
+/** User messages remembered per chat as given to Claude Code (see summarySeenByClaude). */
+const MAX_DELIVERED_USERS = 500
+
+/**
+ * Compaction hook: Claude has seen everything OpenCode is summarizing. OpenCode keeps the newest
+ * messages verbatim and summarizes the older part, which then ends with the message the first
+ * kept reply answers, not with a reply. So after this profile's last reply, a user message counts
+ * as seen when the plugin gave it to Claude Code (`delivered`, by OpenCode message ID), and a
+ * wake-up, a /btw or a /chrome always does. Anything else, or another model's reply, is unseen.
+ */
+export function summarySeenByClaude(
+  messages: readonly any[],
+  profileId: string,
+  delivered: (messageId: string) => boolean,
+): boolean {
+  let deliveredUsers = false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role !== "user" && msg?.role !== "assistant") continue
+    if (isAnyLocalStatus(msg)) continue
+    if (msg.role === "assistant") return hasProfileMarker(msg, profileId)
+    const text = plainMessageText(msg)
+    if (parseChromeCommand(text) || parseSideQuestion(text) !== null || isWakeText(text)) continue
+    const id = typeof msg.id === "string" ? msg.id : taggedUserId(msg)
+    if (!id || !delivered(id)) return false
+    deliveredUsers = true
+  }
+  return deliveredUsers
+}
+
 /** True when the most recent conversation message (ignoring local status) is this profile's reply. */
 export function lastTurnIsOwnReply(messages: readonly any[], profileId: string): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -1641,6 +1676,12 @@ export class ClaudeBridgeManager {
     })
   }
 
+  /** The plugin gave this user message (by OpenCode message ID) to Claude Code in this chat. */
+  wasDelivered(profileId: string, sessionID: string, messageId: string): boolean {
+    const session = this.sessions.get(this.sessionKey(profileId, sessionID))
+    return Boolean(session?.deliveredUsers?.has(messageId) || session?.steeredMessages?.has(messageId))
+  }
+
   checkpointOwner(profileId: string, sessionID: string): { profileId: string; claudeSessionId: string } | undefined {
     const claudeSessionId = this.sessionMaps.get(profileId)?.[sessionID]
     return claudeSessionId ? { profileId, claudeSessionId } : undefined
@@ -2227,6 +2268,8 @@ export class ClaudeBridgeManager {
       throw new Error(`Couldn't reset: the session file in ${profile.name}'s folder could not be updated. Try again.`)
     }
     session.steeredMessages?.clear()
+    // The new Claude session never got them.
+    session.deliveredUsers?.clear()
     session.sideAnswers?.clear()
     session.attemptedCheckpoint = undefined
     if (previousClaudeId) {
@@ -2677,11 +2720,7 @@ export class ClaudeBridgeManager {
         const rawPrompt = options.prompt ?? []
         // The synthetic message that wakes an idle chat is not something to say to Claude. Alone
         // it only asks to show what Claude Code already produced; next to a real message it is dropped.
-        const isWakeMessage = (message: any) => {
-          if (message?.role !== "user") return false
-          const text = plainMessageText(message)
-          return text === BACKGROUND_WAKE_TEXT || text === WAITING_WAKE_TEXT || text === RELAY_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
-        }
+        const isWakeMessage = (message: any) => message?.role === "user" && isWakeText(plainMessageText(message))
         const rawTail = rawPrompt
           .slice(rawPrompt.findLastIndex((m: any) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m)) + 1)
           .filter((m: any) => m.role === "user")
@@ -2762,6 +2801,17 @@ export class ClaudeBridgeManager {
           )
           const tailUsers = promptMessages.slice(lastBoundary + 1).filter((message) => message.role === "user")
           const newUsers = tailUsers.filter((message) => !session.steeredMessages?.has(taggedUserId(message) ?? ""))
+          // Given to Claude Code from here on: a compaction that ends with them still counts as seen.
+          if (requestKind === "primary") {
+            const delivered = (session.deliveredUsers ??= new Set())
+            for (const message of rawTail) {
+              const id = taggedUserId(message)
+              if (!id) continue
+              delivered.delete(id)
+              delivered.add(id)
+            }
+            while (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value as string)
+          }
           if (tailUsers.length > 1 && tailUsers.every(taggedUserId) && newUsers.length) {
             turnPrompt = [...promptMessages.slice(0, lastBoundary + 1), {
               role: "user", content: newUsers.flatMap((message) => message.content),

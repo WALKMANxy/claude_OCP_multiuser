@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- OpenCode's compaction still stopped background work in 0.4.8, in the way it really happens. OpenCode keeps the newest messages as they are and summarizes the older part, which then ends with the message the first kept reply answers (often a wake-up), not with a reply. The plugin read that as turns Claude had never seen and handed the chat to a new Claude Code, stopping everything the running one did. A user message the plugin already gave Claude Code now counts as seen, so the running Claude Code compacts in place and its background work goes on. After a plugin restart, or for messages Claude never got, the chat is handed over as before.
 - Sending a file or image while Claude Code ran background work (a dev server, a subagent) stopped that work, and the next message without a file stopped it again. Only a turn with a file gave Claude Code the folder where attachments are saved, and that folder can only be given when Claude Code starts, so each change started a new Claude Code. The folder is now given on every chat turn, and attachments no longer restart anything.
 
 ## 0.4.8 (2026-12-13)
