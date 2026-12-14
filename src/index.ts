@@ -574,11 +574,15 @@ export default Plugin.define({
     // own only when Claude had already seen everything being compacted; otherwise the next
     // turn treats it as foreign and hands off.
     hookRegs.push(
-      await ctx.session.hook("compaction", (input) => {
+      await ctx.session.hook("compaction", async (input) => {
         bridge.captureToolResults(input.sessionID, input.messages)
         const profileId = input.model.providerID
         if (!bridge.hasProfile(profileId) || input.result) return
         const messages = input.messages as any[]
+        // An earlier checkpoint in what is compacted again: Claude's own when the plugin recorded
+        // it so (and Claude answered after it), as the context hook sees it.
+        const restored = bridge.restoreCheckpointMetadata(input.sessionID, messages, profileId)
+        if (restored) await restored
         const foreignCheckpoint = findForeignCheckpoint(messages, profileId)
         // The messages include the new one that triggered the compaction, which OpenCode then keeps
         // after the checkpoint: Claude not having it yet doesn't make the summary foreign.
