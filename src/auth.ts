@@ -751,6 +751,14 @@ export class AuthLoginManager {
       this.finalizeJob(job, "failed", err instanceof Error ? err.message : String(err))
     })
 
+    // Writing the authorization code to a login process that has gone (EPIPE) fails here, not at
+    // the write: without a listener it would be an uncaught exception.
+    child.stdin?.on("error", (err) => {
+      if (job.settled || job.cancelled || this.disposed) return
+      if (child.exitCode === null && child.signalCode === null) killProcessTree(child, this.platform, this.execFileFn)
+      this.finalizeJob(job, "failed", `The sign-in process stopped accepting input: ${err instanceof Error ? err.message : String(err)}`)
+    })
+
     child.on("close", (code) => {
       if (job.settled || job.cancelled || this.disposed) return
 

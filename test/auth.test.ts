@@ -246,6 +246,25 @@ describe("getProfileAuthStatus & createAuthStatusCache", () => {
 })
 
 describe("AuthLoginManager", () => {
+  test("a sign-in process whose input pipe fails ends the sign-in as failed instead of crashing", async () => {
+    let activeProc: any
+    const manager = new AuthLoginManager({
+      cwd: tempRoot,
+      env: { PATH: "" },
+      resolvedBinary: { command: "claude", prefixArgs: [], kind: "fallback", resolvedPath: null },
+      checkAuthStatus: async () => ({ status: "unauthenticated", checkedAt: 1, message: null }) as any,
+      platform: "linux",
+      spawnFn: (() => (activeProc = makeFakeLoginProc(2101))) as any,
+    })
+    const job = manager.startLogin({ profile: { id: "claude-pipe", configDir: join(tempRoot, ".claude-pipe"), name: "Pipe" } })
+    activeProc.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))
+    const final = await job.completion
+    expect(final.status).toBe("failed")
+    expect(final.message).toContain("EPIPE")
+    expect(activeProc.killed).toBe(true)
+    manager.disposeAll()
+  })
+
   test("streams ANSI-stripped OAuth URL + paste-code prompt, submits code to stdin, and verifies auth", async () => {
     const profileDir = join(tempRoot, ".claude-work")
     const events: LoginProgressEvent[] = []
