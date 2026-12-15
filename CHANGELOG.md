@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- When a Code Mode turn ended while OpenCode was running one of Claude's tools (you stopped it, the long tool wait ran out, or the plugin reloaded), the tool's result resumed Claude Code with your last message again, so Claude redid what you'd asked. The result now ends with a short note, Claude gets nothing until you send a message, and nothing running is stopped.
+- One OpenCode event handler failing (Stop, steer, delete) ended event handling for the rest of the plugin's life, so later Stops and deletes were ignored. Each event is handled on its own now, and a failure is logged.
+- Live reload of the profile registry stopped for good after a file-watcher error (for example when its folder was briefly removed), until a profile was added or removed. The watcher is now started again after 5 seconds.
+- Sending the sign-in code to a sign-in process that had already exited could crash the plugin. The sign-in now ends as failed instead.
+
 ## 0.4.10 (2026-12-14)
 
 ### Fixed
