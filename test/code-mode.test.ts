@@ -1007,3 +1007,61 @@ describe("follow-up turn fixes", () => {
     bridge.disposeAll()
   })
 })
+
+describe("a tool result for a turn that has ended", () => {
+  /** A turn whose relayed call went to OpenCode; returns the call and OpenCode's continuation. */
+  async function relayedTurn(sid: string) {
+    const made = makeBridge()
+    made.bridge.updateToolSnapshot("claude1", sid, TOOLS)
+    const lm = made.bridge.createLanguageModel("claude1", "claude-opus-5-5")
+    const headers = { "x-opencode-session-id": sid }
+    const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+    const reading = readAll(first.stream)
+    await tick()
+    line(made.procs[0], { type: "system", subtype: "init", session_id: `cs-${sid}` })
+    void (made.bridge as any).handleRelayCall(`claude1|${sid}`, "subagent", {}, new AbortController().signal)
+    const parts = await reading
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(parts.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+    // OpenCode echoes the call back with the plugin's metadata as providerOptions.
+    const continuation = (after: any[] = []) => [
+      taggedUser("original", "go"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "subagent", input: {}, providerOptions: call.providerMetadata }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "subagent", output: { type: "text", value: "found" } }] },
+      ...after,
+    ]
+    return { ...made, lm, headers, continuation }
+  }
+
+  test("after the turn ended, the result ends locally and Claude doesn't get the old message again", async () => {
+    const { bridge, procs, spawns, lm, headers, continuation } = await relayedTurn("late-ended")
+    try {
+      bridge.endWaitingRelayTurns("late-ended")
+      expect((bridge as any).relayTurns.size).toBe(0)
+      const late = await lm.doStream({ headers, prompt: continuation() } as any)
+      const parts = await readAll(late.stream)
+      expect(spawns).toHaveLength(1)
+      expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "dead_turn_continuation" } })
+      expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("Send a message to continue")
+      expect(procs).toHaveLength(1)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a message sent after the result still goes to Claude", async () => {
+    const { bridge, spawns, procs, lm, headers, continuation } = await relayedTurn("late-then-message")
+    try {
+      bridge.endWaitingRelayTurns("late-then-message")
+      const next = await lm.doStream({ headers, prompt: continuation([taggedUser("again", "try again")]) } as any)
+      const reading = readAll(next.stream)
+      await tick()
+      expect(spawns).toHaveLength(2)
+      expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("try again")
+      exit(procs[1])
+      expect((await reading).at(-1)?.finishReason?.raw).not.toBe("dead_turn_continuation")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+})

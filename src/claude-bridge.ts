@@ -850,6 +850,22 @@ function hasProfileMarker(msg: LanguageModelV3Prompt[number], profileId: string)
 }
 
 /**
+ * The request ends with results of OpenCode tools this profile's Claude called, with nothing after
+ * them: a turn's continuation (a new message from the user would follow the results).
+ */
+export function endsWithOwnToolResults(prompt: LanguageModelV3Prompt, profileId: string): boolean {
+  const messages = prompt.filter((m) => m.role !== "system")
+  if (messages.at(-1)?.role !== "tool") return false
+  for (let i = messages.length - 2; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg.role === "tool") continue
+    return msg.role === "assistant" && hasProfileMarker(msg, profileId) &&
+      (msg.content as any[]).some((part) => part?.type === "tool-call")
+  }
+  return false
+}
+
+/**
  * Returns true if the prompt contains assistant turns after this profile's last turn
  * (i.e. the user switched to another model or profile and switched back).
  */
@@ -2971,6 +2987,15 @@ export class ClaudeBridgeManager {
                 stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
               }
             }
+          }
+          // Results of tools Claude called in a turn that has since ended (interrupted, timed out, or
+          // the plugin reloaded while OpenCode ran them): no turn waits for them, and resuming would
+          // send Claude the message it already answered. Nothing running is touched.
+          if (endsWithOwnToolResults(promptMessages, profileId)) {
+            return localStatusReply(
+              "Claude's turn ended while OpenCode was running its tool, so the result wasn't passed on. Send a message to continue.",
+              "dead_turn_continuation",
+            )
           }
           // A parked turn (Claude Code kept alive for background work) takes the request
           // below when it can; anything else supersedes a running or waiting turn.
