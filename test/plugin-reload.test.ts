@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
+import * as fs from "node:fs"
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -317,6 +318,26 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     } finally {
       owner.mockRestore()
       await cleanup?.()
+    }
+  })
+
+  test("a registry watcher that fails is started again", async () => {
+    const watchers: EventEmitter[] = []
+    const watchSpy = spyOn(fs, "watch").mockImplementation((() => {
+      const w = Object.assign(new EventEmitter(), { close: () => {} })
+      watchers.push(w)
+      return w
+    }) as any)
+    const harness = createHarness({ homeDir: tempRoot, extraOptions: { watchRetryMs: 5 } })
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      expect(watchers).toHaveLength(1)
+      watchers[0].emit("error", new Error("EPERM"))
+      await new Promise((r) => setTimeout(r, 40))
+      expect(watchers).toHaveLength(2)
+    } finally {
+      await cleanup?.()
+      watchSpy.mockRestore()
     }
   })
 

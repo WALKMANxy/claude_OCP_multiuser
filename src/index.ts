@@ -70,6 +70,8 @@ import { applyRateLimitSnapshot, createClaudeUsageFetcher, liveQuotaFromSnapshot
 
 const PACKAGE_ID = "aisdk:claude-multiuser"
 const DEFAULT_WATCH_DEBOUNCE_MS = 150
+/** How long after a registry watcher fails a new one is started. */
+const REGISTRY_WATCH_RETRY_MS = 5_000
 
 const MODELS = [
   { id: "claude-opus-5-5", name: "Claude Opus 5.5", output: 64_000 },
@@ -317,6 +319,10 @@ export default Plugin.define({
       rawOptions.watchDebounceMs >= 0
         ? rawOptions.watchDebounceMs
         : DEFAULT_WATCH_DEBOUNCE_MS
+    const watchRetryMs =
+      typeof rawOptions.watchRetryMs === "number" && Number.isFinite(rawOptions.watchRetryMs) && rawOptions.watchRetryMs >= 0
+        ? rawOptions.watchRetryMs
+        : REGISTRY_WATCH_RETRY_MS
 
     const bridge = new ClaudeBridgeManager({
       cwd,
@@ -860,6 +866,16 @@ export default Plugin.define({
 
     let watcher: FSWatcher | undefined
     let watchTimer: ReturnType<typeof setTimeout> | undefined
+    let watchRetry: ReturnType<typeof setTimeout> | undefined
+    // A watcher that failed (or couldn't start, e.g. the folder was briefly gone) is tried again.
+    const retryRegistryWatcher = (): void => {
+      if (disposed || watchRetry !== undefined) return
+      watchRetry = setTimeout(() => {
+        watchRetry = undefined
+        ensureRegistryWatcher()
+      }, watchRetryMs)
+      watchRetry.unref?.()
+    }
 
     const matchesRegistryFile = (filename: string | Buffer | null | undefined): boolean => {
       if (!filename) return true
@@ -891,11 +907,18 @@ export default Plugin.define({
           }, watchDebounceMs)
           watchTimer.unref?.()
         })
-        watcher.on("error", () => {
-          // Ignore OS watcher errors (e.g., if directory is deleted while running)
+        const current = watcher
+        current.on("error", () => {
+          // An OS watcher error (e.g. the folder was deleted) ends this watcher: start a new one.
+          try {
+            current.close()
+          } catch {}
+          if (watcher === current) watcher = undefined
+          retryRegistryWatcher()
         })
       } catch {
         watcher = undefined
+        retryRegistryWatcher()
       }
     }
 
@@ -1243,6 +1266,10 @@ export default Plugin.define({
       if (watchTimer !== undefined) {
         clearTimeout(watchTimer)
         watchTimer = undefined
+      }
+      if (watchRetry !== undefined) {
+        clearTimeout(watchRetry)
+        watchRetry = undefined
       }
       try {
         watcher?.close()
