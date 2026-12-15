@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.11 (2026-12-15)
 
 ### Fixed
 - When a Code Mode turn ended while OpenCode was running one of Claude's tools (you stopped it, the long tool wait ran out, or the plugin reloaded), the tool's result resumed Claude Code with your last message again, so Claude redid what you'd asked. The result now ends with a short note, Claude gets nothing until you send a message, and nothing running is stopped.
