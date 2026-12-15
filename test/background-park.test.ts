@@ -1357,3 +1357,68 @@ describe("OpenCode compacts the chat while background work runs", () => {
     bridge.disposeAll()
   })
 })
+
+describe("a subagent's chat (OpenCode gave it a parent)", () => {
+  const subagent = () => setup({ parentOf: async (sid: string) => (sid === "s-park" ? "ses-parent" : undefined) })
+
+  test("the reply waits for its background command and Claude's reaction to it; nothing wakes the chat", async () => {
+    const { bridge, procs, killed, wakes, model, request } = subagent()
+    let ended = false
+    const first = drain((await model().doStream(request("run the full suite"))).stream).then((parts) => {
+      ended = true
+      return parts
+    })
+    await tick()
+    for (const part of text("Started the suite.")) line(procs[0], part)
+    line(procs[0], server)
+    line(procs[0], result("Started the suite."))
+    await tick(150)
+    // A parked turn would have ended here, and the parent would count the subagent finished.
+    expect(ended).toBe(false)
+    expect(bridge.getState("s-park", "claude1").busy).toBe(true)
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    for (const part of text(" All 325 suites passed.")) line(procs[0], part)
+    line(procs[0], result("All 325 suites passed."))
+    const parts = await first
+    expect(textOf(parts)).toContain("All 325 suites passed.")
+    expect(parts.at(-1).type).toBe("finish")
+    expect(procs[0].stdinEnded).toBe(true)
+    expect(wakes).toHaveLength(0)
+    bridge.disposeAll()
+    void killed
+  })
+
+  test("Stop ends its background work too, instead of keeping the process for it", async () => {
+    const { bridge, procs, killed, wakes, model, request } = subagent()
+    const abort = new AbortController()
+    const first = drain((await model().doStream({ ...request("go"), abortSignal: abort.signal })).stream)
+    await tick()
+    line(procs[0], server)
+    for (const part of text("Working")) line(procs[0], part)
+    await tick()
+    abort.abort()
+    await first
+    await tick()
+    expect(procs[0].written.join("")).not.toContain('"subtype":"interrupt"')
+    expect(killed.length + (procs[0].signalCode ? 1 : 0)).toBeGreaterThan(0)
+    // Its command finishing later wakes nothing.
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    await tick(100)
+    expect(wakes).toHaveLength(0)
+    bridge.disposeAll()
+  })
+
+  test("a chat with no parent still parks, and an unanswered lookup counts as no parent", async () => {
+    for (const parentOf of [async () => undefined, async () => { throw new Error("offline") }]) {
+      const { bridge, procs, model, request } = setup({ parentOf })
+      const first = drain((await model().doStream(request("start the dev server"))).stream)
+      await tick()
+      line(procs[0], server)
+      line(procs[0], result("Server is up."))
+      await first
+      expect(procs[0].stdinEnded).toBe(false)
+      expect(bridge.getState("s-park", "claude1").busy).toBe(false)
+      bridge.disposeAll()
+    }
+  })
+})

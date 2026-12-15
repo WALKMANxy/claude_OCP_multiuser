@@ -172,6 +172,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
    * chat has to run a turn to show it.
    */
   readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
+  /** The chat's parent session, if it is a subagent's (OpenCode's `parentID`). */
+  readonly parentOf?: (sessionID: string) => Promise<string | undefined>
   readonly spawnFn?: typeof childProcess.spawn
   readonly execFileFn?: typeof childProcess.execFile
   readonly resolveBinaryFn?: (options?: ResolveClaudeBinaryOptions) => ResolvedClaudeBinary
@@ -1280,6 +1282,9 @@ export class ClaudeBridgeManager {
   readonly parkedSettleMs: number
   /** @internal */
   readonly wakeSession?: ClaudeBridgeManagerOptions["wakeSession"]
+  private readonly parentOf?: ClaudeBridgeManagerOptions["parentOf"]
+  /** Whether each chat is a subagent's: a session's parent never changes. */
+  private readonly subagentChats = new Map<string, boolean>()
   /** @internal */
   readonly readSessionContext?: ClaudeBridgeManagerOptions["readSessionContext"]
   /** @internal */
@@ -1376,6 +1381,7 @@ export class ClaudeBridgeManager {
     this.parkedIdleMs = options?.parkedIdleMs ?? PARKED_IDLE_MS
     this.parkedSettleMs = options?.parkedSettleMs ?? PARKED_SETTLE_MS
     this.wakeSession = options?.wakeSession
+    this.parentOf = options?.parentOf
     this.readSessionContext = options?.readSessionContext
     this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
     this.compactWaitMs = options?.compactWaitMs ?? COMPACTION_WAIT_MS
@@ -2002,6 +2008,27 @@ export class ClaudeBridgeManager {
   /** @internal */
   killProc(proc: ChildProcess): void {
     killProcessTree(proc, this.execFileFn ?? childProcess.execFile, this.platform ?? process.platform)
+  }
+
+  /**
+   * Whether the chat is a subagent's. Its parent counts it finished when a turn ends, so such a
+   * turn waits for its background work, and Stop ends that work too. Unknown (no way to ask, or
+   * the lookup failed): treated as a normal chat, not remembered.
+   */
+  isSubagentSession(sessionID: string): boolean | Promise<boolean> {
+    const known = this.subagentChats.get(sessionID)
+    if (known !== undefined) return known
+    const parentOf = this.parentOf
+    if (!parentOf) return false
+    return (async () => {
+      try {
+        const subagent = Boolean(await parentOf(sessionID))
+        this.subagentChats.set(sessionID, subagent)
+        return subagent
+      } catch {
+        return false
+      }
+    })()
   }
 
   hasSession(sessionID: string): boolean {
@@ -2937,6 +2964,8 @@ export class ClaudeBridgeManager {
         // Titles and other one-off generations must not run inside (or interrupt) the
         // session's resumable Claude conversation.
         const ephemeral = requestKind === "title" || requestKind === "generate"
+        const knownSubagent = ephemeral ? false : bridge.isSubagentSession(sessionID)
+        const subagent = typeof knownSubagent === "boolean" ? knownSubagent : await knownSubagent
 
         const chromeCommand = ephemeral ? null : parseChromeCommand(latestUserMessageText(promptMessages) ?? "")
         if (chromeCommand) {
@@ -3297,6 +3326,7 @@ export class ClaudeBridgeManager {
           session,
           agent,
           ephemeral,
+          subagent,
           initialOptions: options,
           cliArgs,
           env,

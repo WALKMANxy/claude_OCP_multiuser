@@ -66,6 +66,8 @@ export interface SessionHostLaunch {
   readonly session: ManagedSession
   readonly agent: string
   readonly ephemeral: boolean
+  /** A subagent's chat: its turn waits for background work, and Stop ends that work too. */
+  readonly subagent?: boolean
   /** The first request's options (later steps' are `latestOptions`). */
   readonly initialOptions: LanguageModelV3CallOptions
   readonly cliArgs: string[]
@@ -1037,8 +1039,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
    * in a run of its own, once it finishes (that run wakes the chat).
    */
   canPark() {
-    const { ephemeral } = this.ctx
-    return !ephemeral && Boolean(this.ctrl) && Boolean(this.pendingResult) && !this.translator.backgroundIdle &&
+    const { ephemeral, subagent } = this.ctx
+    // A subagent's parent takes the turn's end as the subagent's: it waits for the work instead.
+    return !ephemeral && !subagent && Boolean(this.ctrl) && Boolean(this.pendingResult) && !this.translator.backgroundIdle &&
       this.steerMessages.length === 0 && this.relayPending.size === 0 &&
       this.dispatched.size === 0 && !this.awaitingCompactResult
   }
@@ -1444,7 +1447,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       this.enterParked(current)
       return true
     }
-    if (ephemeral || !current || this.closed || this.finished || this.inputClosed || this.parkedFlag || this.awaitingCompactResult || this.steerMessages.length > 0) return false
+    // A stopped subagent is stopped with its background work (its parent cancelled it).
+    if (ephemeral || this.ctx.subagent || !current || this.closed || this.finished || this.inputClosed || this.parkedFlag || this.awaitingCompactResult || this.steerMessages.length > 0) return false
     if (this.translator.backgroundIdle || this.relayPending.size > 0 || this.dispatched.size > 0) return false
     if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return false
     try {

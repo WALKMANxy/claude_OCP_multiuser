@@ -350,6 +350,13 @@ export default Plugin.define({
             }
           }
         : undefined,
+      // A subagent's chat (OpenCode gave it a parent) never ends a turn ahead of its background work.
+      parentOf: ctx.session.get
+        ? async (sessionID) => {
+            const info = (await ctx.session.get({ sessionID } as any)) as any
+            return typeof info?.parentID === "string" && info.parentID ? info.parentID : undefined
+          }
+        : undefined,
       wakeSession: ctx.session.synthetic
         ? async (sessionID, text) => {
             await ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true } as any)
