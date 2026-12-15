@@ -1,5 +1,6 @@
 import * as childProcess from "node:child_process"
 import { CLAUDE_APPROVAL_ACTIONS, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
+import { redactSecrets } from "./debug-stream.js"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
 import { basename, dirname, resolve } from "node:path"
@@ -1195,34 +1196,40 @@ export default Plugin.define({
             ],
             signal: eventAbort.signal,
           })) {
-            const directory = evt.location?.directory
-            if (directory && !samePath(directory, cwd)) continue
-            const sid = (evt as any)?.data?.sessionID
-            if (typeof sid !== "string" || sid.length === 0) {
-              continue
-            }
-            if (evt.type === "session.inbox.enqueued") {
-              const { item, inboxID } = evt.data
-              if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
-                  !item.payload.skills?.length && !item.payload.agents?.length) {
-                bridge.steerSession(sid, inboxID, item.payload.text)
+            // Each event on its own: a handler that throws is logged, and the next events are still
+            // handled (one failure must not end the subscription for the plugin's life).
+            try {
+              const directory = evt.location?.directory
+              if (directory && !samePath(directory, cwd)) continue
+              const sid = (evt as any)?.data?.sessionID
+              if (typeof sid !== "string" || sid.length === 0) {
+                continue
               }
-            } else if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivery.changed") {
-              // A message Claude already took can't be taken back: switched to "queue", OpenCode
-              // delivers it after this run and that request continues the same Claude turn.
-              if (evt.type === "session.inbox.cancelled") bridge.cancelSteerBoundary(sid, evt.data.inboxID)
-            } else if (!bridge.hasSession(sid)) {
-              continue
-            } else if (evt.type === "session.deleted") {
-              latestUserBySession.delete(sid)
-              bridge.deleteSession(sid)
-            } else if (evt.type === "session.execution.succeeded") {
-              // A Code Mode turn still waiting between steps will never get its next step.
-              bridge.endWaitingRelayTurns(sid)
-            } else if (evt.type === "session.execution.interrupted") {
-              bridge.stopSession(sid)
-            } else {
-              bridge.interruptSession(sid)
+              if (evt.type === "session.inbox.enqueued") {
+                const { item, inboxID } = evt.data
+                if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
+                    !item.payload.skills?.length && !item.payload.agents?.length) {
+                  bridge.steerSession(sid, inboxID, item.payload.text)
+                }
+              } else if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivery.changed") {
+                // A message Claude already took can't be taken back: switched to "queue", OpenCode
+                // delivers it after this run and that request continues the same Claude turn.
+                if (evt.type === "session.inbox.cancelled") bridge.cancelSteerBoundary(sid, evt.data.inboxID)
+              } else if (!bridge.hasSession(sid)) {
+                continue
+              } else if (evt.type === "session.deleted") {
+                latestUserBySession.delete(sid)
+                bridge.deleteSession(sid)
+              } else if (evt.type === "session.execution.succeeded") {
+                // A Code Mode turn still waiting between steps will never get its next step.
+                bridge.endWaitingRelayTurns(sid)
+              } else if (evt.type === "session.execution.interrupted") {
+                bridge.stopSession(sid)
+              } else {
+                bridge.interruptSession(sid)
+              }
+            } catch (err) {
+              console.warn(`claude-opencode-multiuser: handling OpenCode event ${String((evt as any)?.type)} failed: ${redactSecrets(err instanceof Error ? err.message : String(err))}`)
             }
           }
         } catch {

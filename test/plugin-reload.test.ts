@@ -320,6 +320,35 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     }
   })
 
+  test("an event handler that throws doesn't stop the events after it", async () => {
+    const harness = createHarness({ homeDir: tempRoot })
+    const events = [
+      { type: "session.inbox.cancelled", location: { directory: tempRoot }, data: { sessionID: "ses-a", inboxID: "msg_a" } },
+      { type: "session.deleted", location: { directory: tempRoot }, data: { sessionID: "ses-b" } },
+    ]
+    harness.mockCtx.event.subscribe = async function* () { yield* events }
+    const cancel = spyOn(ClaudeBridgeManager.prototype, "cancelSteerBoundary").mockImplementation(() => {
+      throw new Error("boom")
+    })
+    const has = spyOn(ClaudeBridgeManager.prototype, "hasSession").mockReturnValue(true)
+    const deleted: string[] = []
+    const del = spyOn(ClaudeBridgeManager.prototype, "deleteSession").mockImplementation((sid: string) => void deleted.push(sid))
+    const warn = spyOn(console, "warn").mockImplementation(() => {})
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      await new Promise((r) => setTimeout(r, 20))
+      expect(cancel).toHaveBeenCalledTimes(1)
+      expect(deleted).toEqual(["ses-b"])
+      expect(warn.mock.calls.some((args) => String(args[0]).includes("session.inbox.cancelled") && String(args[0]).includes("boom"))).toBe(true)
+    } finally {
+      cancel.mockRestore()
+      has.mockRestore()
+      del.mockRestore()
+      warn.mockRestore()
+      await cleanup?.()
+    }
+  })
+
   test("routes only text steers from this location and tags delivered user messages", async () => {
     const proc = makeFakeProc()
     const harness = createHarness({ homeDir: tempRoot, extraOptions: { spawnFn: () => proc } })
