@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.12 (2026-12-15)
 
 ### Fixed
 - A subagent run on Claude (an OpenCode subagent chat) counted as finished while Claude Code still ran its background work: since 0.4.5 a turn ends once only background commands are left, and in a subagent's chat each end hands the parent another "completed" result, while each wake starts the subagent again. A subagent's turn now stays open until its background work and Claude's reaction to it are done, so its result means done, and nothing wakes it afterwards. Stopping (or cancelling) a subagent now stops its background work too, instead of keeping Claude Code alive for it.
