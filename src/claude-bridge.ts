@@ -126,8 +126,18 @@ export function codeModeNote(relayedTools: readonly string[]): string {
     lines.push("For subagents, prefer `mcp__oc__subagent`: it runs a real OpenCode subagent, on any model.")
   }
   if (has("question")) lines.push("To ask the user something, use `mcp__oc__question`.")
+  if (has("execute")) {
+    lines.push(
+      "To do something later or on a schedule (a reminder, a wake-up to check on work, a recurring job), use OpenCode's " +
+      "automation tools: in `mcp__oc__execute`, search({ query: \"automation\" }). OpenCode runs them and wakes this chat " +
+      "even when Claude Code isn't running. Claude Code's own CronCreate and ScheduleWakeup are unavailable here.",
+    )
+  }
   return lines.join("\n")
 }
+
+/** Claude Code's own timer tools: they only fire inside a running Claude Code (see the spawn arguments). */
+export const CLAUDE_TIMER_TOOLS = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"] as const
 
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
@@ -3231,13 +3241,18 @@ export class ClaudeBridgeManager {
           cliArgs.push("--add-dir", attachmentDir)
         }
 
+        // Claude Code's own timers (crons, wake-ups) fire only inside a running Claude Code, and the
+        // plugin ends it once a turn has nothing left running: they'd never fire. Scheduling goes
+        // through OpenCode's automations (see codeModeNote), which wake the chat themselves.
+        const disallowed: string[] = [...CLAUDE_TIMER_TOOLS]
         if (relayConfigPath) {
           // The relay's tools are always allowed (OpenCode applies its own permissions when it
           // runs them). Claude Code's own question tool can't reach the user under -p.
           cliArgs.push("--mcp-config", relayConfigPath, "--allowedTools", "mcp__oc")
-          if (relayedTools.includes("question")) cliArgs.push("--disallowedTools", "AskUserQuestion")
+          if (relayedTools.includes("question")) disallowed.push("AskUserQuestion")
           if (approvalsNeeded) cliArgs.push("--permission-prompt-tool", APPROVE_TOOL_FULL_NAME)
         }
+        cliArgs.push("--disallowedTools", disallowed.join(","))
 
         // The model and the plain permission modes switch on the running process; the rest is fixed at spawn.
         const liveSettings = { model: String(cliArgs[cliArgs.indexOf("--model") + 1]), mode: String(cliArgs[cliArgs.indexOf("--permission-mode") + 1]) }

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Reminders and wake-ups Claude set for itself never fired: Claude Code's own CronCreate and ScheduleWakeup only run inside a running Claude Code, and the plugin ends it once a turn has nothing left running (a "durable" cron is only noticed by the next Claude Code, after the time has passed). Of 21 such timers in real use, none fired. Those tools are now unavailable, and in Code Mode Claude is told to use OpenCode's automations instead, which OpenCode runs and which wake the chat by themselves. Checked live: Claude set a 2-minute reminder through OpenCode, Claude Code exited, and the reminder woke the chat on time and Claude did the task.
+
 ## 0.4.12 (2026-12-15)
 
 ### Fixed

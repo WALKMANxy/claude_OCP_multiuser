@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { ClaudeBridgeManager, buildClaudePrompt, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
+import { ClaudeBridgeManager, buildClaudePrompt, codeModeNote, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
 import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults } from "../src/code-mode.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
@@ -567,7 +567,7 @@ describe("Code Mode turns", () => {
     expect(configPath.startsWith(join(root, ".claude1"))).toBe(true)
     expect(config.mcpServers.oc.headers.Authorization).toMatch(/^Bearer /)
     expect(args).toContain("--allowedTools")
-    expect(args[args.indexOf("--disallowedTools") + 1]).toBe("AskUserQuestion")
+    expect(args[args.indexOf("--disallowedTools") + 1]).toBe("CronCreate,CronDelete,CronList,ScheduleWakeup,AskUserQuestion")
 
     line(proc, { type: "system", subtype: "init", session_id: "cs-1" })
     text(proc, "Delegating.")
@@ -1063,5 +1063,33 @@ describe("a tool result for a turn that has ended", () => {
     } finally {
       bridge.disposeAll()
     }
+  })
+})
+
+describe("scheduling goes through OpenCode, not Claude Code's own timers", () => {
+  test("Claude Code's cron and wake-up tools are disallowed, with or without OpenCode's tools", async () => {
+    for (const withTools of [false, true]) {
+      const { bridge, procs, spawns } = makeBridge()
+      try {
+        if (withTools) bridge.updateToolSnapshot("claude1", "s-timer", TOOLS)
+        const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+        const step = await lm.doStream({ headers: { "x-opencode-session-id": "s-timer" }, prompt: [user("remind me at 7")] } as any)
+        const reading = readAll(step.stream)
+        await tick()
+        const args = spawns[0]
+        const disallowed = args[args.indexOf("--disallowedTools") + 1].split(",")
+        expect(disallowed).toEqual(expect.arrayContaining(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]))
+        exit(procs[0])
+        await reading
+      } finally {
+        bridge.disposeAll()
+      }
+    }
+  })
+
+  test("with Code Mode, Claude is told to use OpenCode's automations for anything later", () => {
+    expect(codeModeNote(["execute"])).toContain("search({ query: \"automation\" })")
+    expect(codeModeNote(["execute"])).toContain("CronCreate and ScheduleWakeup are unavailable")
+    expect(codeModeNote(["subagent"])).not.toContain("automation")
   })
 })
