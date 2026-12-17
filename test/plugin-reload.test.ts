@@ -239,6 +239,86 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     }
   })
 
+  test("the context hook records what a request gives Claude: the user messages after its last reply", async () => {
+    // The model request itself carries no message IDs (checked live), so this is where they're known.
+    mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
+    const noted = spyOn(ClaudeBridgeManager.prototype, "noteDelivered")
+    const harness = createHarness({ homeDir: tempRoot })
+    harness.mockCtx.session.context = async () => []
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+      const model = harness.providers.get("claude1").models[0]
+      await hook("context")({ sessionID: "noted", model, tools: {}, messages: [
+        { id: "u1", role: "user", content: [{ type: "text", text: "hi" }] },
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { claude1: { claudeMultiuser: true } } }] },
+        { id: "u2", role: "user", content: [{ type: "text", text: "next" }] },
+        { id: "u3", role: "user", content: [{ type: "text", text: "and this" }] },
+      ] })
+      expect(noted).toHaveBeenCalledWith("claude1", "noted", ["u2", "u3"])
+    } finally {
+      noted.mockRestore()
+      await cleanup?.()
+    }
+  })
+
+  describe("OpenCode keeps a stretch of recent messages verbatim (keepID before the new message)", () => {
+    // As in a real chat: the summary request ended with an old message Claude had already answered
+    // ("remove the phrase"); keepID is Claude's reply to it; the kept stretch has a later exchange and
+    // the new message that triggered the compaction.
+    const mine = { providerMetadata: { claude1: { claudeMultiuser: true } } }
+    const wrapperText = (text: string) =>
+      `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${text}\n</summary>\n\n<recent-context>\n[Assistant]: removed\n[User]: next phase?\n[Assistant]: phase 3 ready\n[User]: about channels\n</recent-context>\n</conversation-checkpoint>`
+    const run = async (keptReplyProvider: string) => {
+      const owner = spyOn(ClaudeBridgeManager.prototype, "checkpointOwner").mockReturnValue({ profileId: "claude1", claudeSessionId: "cs-1" })
+      // Claude was given u0 and u_old, and u_mid unless another model answered it.
+      const given = new Set(["u0", "u_old", ...(keptReplyProvider === "claude1" ? ["u_mid"] : [])])
+      const delivered = spyOn(ClaudeBridgeManager.prototype, "wasDelivered").mockImplementation(((_p: string, _s: string, id: string) => given.has(id)) as any)
+      mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
+      const harness = createHarness({ homeDir: tempRoot })
+      harness.mockCtx.session.context = async () => []
+      const cleanup = await plugin.setup(harness.mockCtx)
+      try {
+        const hook = (name: string) => [...harness.activeHooks.values()].find((item) => item.name === name)!.fn
+        const model = harness.providers.get("claude1").models[0]
+        // OpenCode's prompt hook sees each message as it is sent.
+        for (const [id, text] of [["u0", "set up phase 2"], ["u_old", "remove the phrase"], ["u_mid", "next phase?"], ["u_new", "about channels"]]) {
+          await hook("prompt")({ sessionID: "kept-stretch", messageID: id, prompt: { text }, delivery: "queue" })
+        }
+        const compaction: any = { sessionID: "kept-stretch", model, messages: [
+          { id: "u0", role: "user", content: [{ type: "text", text: "set up phase 2" }] },
+          { id: "a0", role: "assistant", content: [{ type: "text", text: "done", ...mine }] },
+          { id: "u_old", role: "user", content: [{ type: "text", text: "remove the phrase" }] },
+        ] }
+        await hook("compaction")(compaction)
+        const summary = compaction.result.summary
+        // The request after it: the checkpoint only, the kept stretch folded in as text.
+        const recent = "[Assistant]: removed\n[User]: next phase?\n[Assistant]: phase 3 ready\n[User]: about channels"
+        const context: any = { sessionID: "kept-stretch", model, tools: {}, messages: [
+          { id: "msg_cp", role: "user", metadata: { keepID: "a_old", recent }, content: [{ type: "text", text: wrapperText(summary) }] },
+        ] }
+        await hook("context")(context)
+        return context.messages
+      } finally {
+        owner.mockRestore()
+        delivered.mockRestore()
+        await cleanup?.()
+      }
+    }
+    test("the new message is put back after the checkpoint, not the old one already answered", async () => {
+      const messages = await run("claude1")
+      expect(messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(messages.map((m: any) => m.id)).toEqual(["msg_cp", "u_new"])
+      expect(messages[1].content[0].text).toBe("about channels")
+    })
+
+    test("another model's reply in the kept stretch: the checkpoint stays foreign (a handoff)", async () => {
+      const messages = await run("codex-default")
+      expect(messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      expect(messages).toHaveLength(1)
+    })
+  })
+
   test("after a plugin restart the new message isn't known: the checkpoint stays foreign (a handoff)", async () => {
     const owner = spyOn(ClaudeBridgeManager.prototype, "checkpointOwner").mockReturnValue({ profileId: "claude1", claudeSessionId: "cs-1" })
     mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
@@ -288,8 +368,9 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     harness.mockCtx.session.context = async () => []
     const cleanup = await plugin.setup(harness.mockCtx)
     // The user's text in the recent context may contain the tags themselves.
-    const wrapper = (summary: string, recent: string) => ({
-      id: "msg_cp", role: "user", metadata: { keepID: "x" },
+    // keepID: the kept message, here the one that triggered the compaction (as OpenCode sets it).
+    const wrapper = (summary: string, recent: string, keepID: string) => ({
+      id: "msg_cp", role: "user", metadata: { keepID },
       content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: ${recent}\n</recent-context>\n</conversation-checkpoint>` }],
     })
     try {
@@ -303,7 +384,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       const first: any = { sessionID: "btw", model, messages: [user("u1", "hi"), reply, user("b1", "/btw status?"), local, user("u2", "why does </summary> break?")] }
       await hook("compaction")(first)
       expect(first.result.metadata).toBeUndefined()
-      const ctx1: any = { sessionID: "btw", model, tools: {}, messages: [wrapper(first.result.summary, "why does </summary> break?")] }
+      const ctx1: any = { sessionID: "btw", model, tools: {}, messages: [wrapper(first.result.summary, "why does </summary> break?", "u2")] }
       await hook("context")(ctx1)
       expect(ctx1.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
       expect(ctx1.messages.map((m: any) => m.id)).toEqual(["msg_cp", "u2"])
@@ -312,7 +393,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       const second: any = { sessionID: "btw2", model, messages: [user("u1", "hi"), reply, user("b2", "/btw is it running?")] }
       await hook("compaction")(second)
       expect(second.result.metadata).toBeUndefined()
-      const ctx2: any = { sessionID: "btw2", model, tools: {}, messages: [wrapper(second.result.summary, "/btw is it running?")] }
+      const ctx2: any = { sessionID: "btw2", model, tools: {}, messages: [wrapper(second.result.summary, "/btw is it running?", "b2")] }
       await hook("context")(ctx2)
       expect(ctx2.messages.map((m: any) => m.id)).toEqual(["msg_cp", "b2"])
     } finally {

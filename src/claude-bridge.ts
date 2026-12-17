@@ -583,6 +583,66 @@ export function summaryTailForClaude(
   return deliveredUsers ? done() : undefined
 }
 
+/** A user prompt as OpenCode received it (the `prompt` hook): what a kept stretch can't carry. */
+export interface RecordedPrompt {
+  readonly id: string
+  readonly text: string
+  readonly attachments: boolean
+}
+
+/** The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries. */
+export function recentEntries(recent: string): { role: "user" | "assistant"; text: string }[] {
+  const entries: { role: "user" | "assistant"; text: string }[] = []
+  for (const part of recent.split(/^\[(User|Assistant)\]: ?/m).slice(1).reduce<string[][]>((pairs, item, i) => {
+    if (i % 2 === 0) pairs.push([item])
+    else pairs[pairs.length - 1].push(item)
+    return pairs
+  }, [])) {
+    entries.push({ role: part[0] === "User" ? "user" : "assistant", text: (part[1] ?? "").trim() })
+  }
+  return entries
+}
+
+/** The kept stretch of a checkpoint: its metadata's `recent`, else the `<recent-context>` in its text. */
+export function checkpointRecent(checkpoint: any, text: string): string | undefined {
+  if (typeof checkpoint?.metadata?.recent === "string") return checkpoint.metadata.recent
+  const match = /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(text)
+  return match?.[1]
+}
+
+const sameStart = (a: string, b: string) => {
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 120)
+  const x = norm(a)
+  const y = norm(b)
+  return x.length > 0 && (x.startsWith(y) || y.startsWith(x))
+}
+
+/**
+ * After a compaction that kept a stretch of recent messages verbatim (from OpenCode's `keepID`),
+ * the summary request ended before them, so the messages recorded with the summary are stale.
+ * OpenCode sends the stretch only as text (`recent`): the messages still to be answered are the
+ * prompts Claude wasn't given, provided they are exactly the stretch's last user entries, after
+ * its last reply. Undefined (a handoff) otherwise: another model's turn in the stretch (its user
+ * messages weren't given to Claude), a message the plugin didn't see (a restart), attachments, or
+ * a message Claude wasn't given that would be left out.
+ */
+export function keptTailFromPrompts(
+  recent: string | undefined,
+  prompts: readonly RecordedPrompt[],
+  pending: readonly string[],
+  delivered: (messageId: string) => boolean,
+): any[] | undefined {
+  if (!recent) return undefined
+  const entries = recentEntries(recent)
+  const lastReply = entries.findLastIndex((entry) => entry.role === "assistant")
+  const trailing = entries.slice(lastReply + 1)
+  const unseen = prompts.filter((prompt) => !delivered(prompt.id))
+  if (!trailing.length || unseen.length !== trailing.length) return undefined
+  if (unseen.some((prompt, i) => prompt.attachments || !sameStart(prompt.text, trailing[i].text))) return undefined
+  const ids = new Set(unseen.map((prompt) => prompt.id))
+  if (!pending.every((id) => ids.has(id) || delivered(id))) return undefined
+  return unseen.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
+}
 /** True when the most recent conversation message (ignoring local status) is this profile's reply. */
 export function lastTurnIsOwnReply(messages: readonly any[], profileId: string): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -1799,6 +1859,33 @@ export class ClaudeBridgeManager {
   }
 
   /** The plugin gave this user message (by OpenCode message ID) to Claude Code in this chat. */
+  /** A chat's latest prompts as OpenCode received them (the `prompt` hook), by chat. */
+  private readonly recordedPrompts = new Map<string, RecordedPrompt[]>()
+
+  /** Remembers a prompt sent in a chat (the latest few): a compaction may keep it only as text. */
+  rememberPrompt(sessionID: string, prompt: RecordedPrompt): void {
+    const key = sessionID
+    const list = (this.recordedPrompts.get(key) ?? []).filter((x) => x.id !== prompt.id)
+    list.push(prompt)
+    this.recordedPrompts.set(key, list.slice(-MAX_PENDING_IDS))
+    while (this.recordedPrompts.size > MAX_SUMMARY_TAILS) this.recordedPrompts.delete(this.recordedPrompts.keys().next().value as string)
+  }
+
+  /**
+   * The user messages a request to this profile carries after its last reply (the context hook
+   * sees their IDs; the model call doesn't): Claude is given them from here on.
+   */
+  noteDelivered(profileId: string, sessionID: string, messageIds: readonly string[]): void {
+    const profile = this.profiles.get(profileId)
+    if (!profile || !messageIds.length) return
+    const delivered = (this.getOrCreateSession(sessionID, profile).deliveredUsers ??= new Set())
+    for (const id of messageIds) {
+      delivered.delete(id)
+      delivered.add(id)
+    }
+    while (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value as string)
+  }
+
   wasDelivered(profileId: string, sessionID: string, messageId: string): boolean {
     const session = this.sessions.get(this.sessionKey(profileId, sessionID))
     return Boolean(session?.deliveredUsers?.has(messageId) || session?.steeredMessages?.has(messageId))
@@ -1879,7 +1966,17 @@ export class ClaudeBridgeManager {
       const rest = messages.slice(index + 1).filter((message) => message?.role === "user" || message?.role === "assistant")
       const tailIds = record.tail ?? []
       const kept = this.summaryTails.get(`${profileId}\u0000${sessionID}\u0000${summaryHash(summary)}`)
-      if (rest.length === 0) {
+      const keepID = typeof checkpoint.metadata?.keepID === "string" ? checkpoint.metadata.keepID : undefined
+      if (rest.length === 0 && keepID !== undefined && !tailIds.includes(keepID)) {
+        // OpenCode kept recent messages verbatim from keepID, which the summary request never had:
+        // the recorded messages are stale (an old message already answered there). What is still
+        // to be answered: the prompts Claude wasn't given, checked against the kept stretch's text.
+        const tail = keptTailFromPrompts(checkpointRecent(checkpoint, text), this.recordedPrompts.get(sessionID) ?? [],
+          record.pending ?? [], (id) => this.wasDelivered(profileId, sessionID, id))
+        if (!tail) return
+        messages.splice(index + 1, 0, ...tail)
+        claudeSessionId = record.claudeSessionId
+      } else if (rest.length === 0) {
         // The request right after the compaction: nothing follows the checkpoint yet.
         if (tailIds.length === 0) {
           claudeSessionId = record.claudeSessionId

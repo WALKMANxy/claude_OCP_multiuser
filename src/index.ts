@@ -34,6 +34,7 @@ import {
   sanitizeForClaudeModel,
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
+import { isCheckpointMessage } from "./bridge-shared.js"
 import {
   addProfileToRegistry,
   readRegistry,
@@ -537,6 +538,21 @@ export default Plugin.define({
         if (input.kind === "primary" && latestUser) input.headers["x-opencode-user-message-id"] = latestUser
       }),
     )
+    // Each prompt as OpenCode receives it: after a compaction that keeps recent messages verbatim,
+    // the new message reaches the plugin only as text, and this is where its ID and text are known.
+    if (ctx.session.hook) {
+      hookRegs.push(
+        await ctx.session.hook("prompt", (input: any) => {
+          const prompt = input?.prompt
+          if (typeof input?.sessionID !== "string" || typeof input?.messageID !== "string" || typeof prompt?.text !== "string") return
+          bridge.rememberPrompt(input.sessionID, {
+            id: input.messageID,
+            text: prompt.text,
+            attachments: Boolean(prompt.files?.length || prompt.agents?.length || prompt.skills?.length),
+          })
+        }),
+      )
+    }
     hookRegs.push(
       await ctx.session.hook("context", async (input) => {
         if (bridge.hasProfile(input.model.providerID)) {
@@ -558,6 +574,11 @@ export default Plugin.define({
           const latestUser = input.messages.findLast((message) => message.role === "user")?.id
           if (latestUser) latestUserBySession.set(input.sessionID, latestUser)
           else latestUserBySession.delete(input.sessionID)
+          // What this request gives Claude: the user messages after the last reply or checkpoint
+          // (the model call itself carries no message IDs).
+          const boundary = (input.messages as any[]).findLastIndex((message) => message.role === "assistant" || isCheckpointMessage(message))
+          bridge.noteDelivered(profileId, input.sessionID, (input.messages as any[]).slice(boundary + 1)
+            .filter((message) => message.role === "user" && typeof message.id === "string").map((message) => message.id))
           input.system = []
           // Code Mode: Claude gets OpenCode's tools over MCP, and OpenCode must still know them
           // to run the calls the bridge emits; otherwise Claude Code uses only its own tools.
