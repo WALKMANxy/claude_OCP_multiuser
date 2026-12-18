@@ -35,6 +35,7 @@ import {
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
 import { isCheckpointMessage, providerDisplayName } from "./bridge-shared.js"
+import { claudeModelRunner, createModelCatalog, type CatalogModel, type ModelCatalogRunner } from "./model-catalog.js"
 import {
   addProfileToRegistry,
   readRegistry,
@@ -74,25 +75,23 @@ const DEFAULT_WATCH_DEBOUNCE_MS = 150
 /** How long after a registry watcher fails a new one is started. */
 const REGISTRY_WATCH_RETRY_MS = 5_000
 
-const MODELS = [
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5", output: 64_000 },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", output: 64_000 },
-] as const
+/** Output limit declared for every model (Claude Code manages the real one). */
+const MODEL_OUTPUT = 64_000
 
-const VARIANTS = [
-  { id: "medium" },
-  { id: "low" },
-  { id: "high" },
-  { id: "xhigh" },
-  { id: "max" },
-] as const
+/** The order OpenCode lists a model's effort levels in (medium, Claude Code's default, first). */
+const VARIANT_ORDER = ["medium", "low", "high", "xhigh", "max"]
+
+function variantsFor(efforts: readonly string[]): { id: string }[] {
+  const known = VARIANT_ORDER.filter((id) => efforts.includes(id))
+  return [...known, ...efforts.filter((id) => !VARIANT_ORDER.includes(id))].map((id) => ({ id }))
+}
 
 interface HookRegistrationLike {
   readonly dispose?: () => Promise<void> | void
 }
 
-function buildModelEntries(providerID: string, bridgeGeneration: string, autoCompactWindow: number): any[] {
-  return MODELS.map((m) => ({
+function buildModelEntries(providerID: string, bridgeGeneration: string, autoCompactWindow: number, models: readonly CatalogModel[]): any[] {
+  return models.map((m) => ({
     id: m.id,
     modelID: m.id,
     providerID,
@@ -109,14 +108,14 @@ function buildModelEntries(providerID: string, bridgeGeneration: string, autoCom
       input: ["text", "image", "pdf"],
       output: ["text"],
     },
-    variants: VARIANTS.map((v) => ({ id: v.id })),
+    variants: variantsFor(m.efforts),
     time: { released: 0 },
     cost: [],
     status: "active",
     enabled: true,
     limit: {
       context: claudeContextWindow(autoCompactWindow),
-      output: m.output,
+      output: MODEL_OUTPUT,
     },
   }))
 }
@@ -426,6 +425,28 @@ export default Plugin.define({
       nextProfileGeneration(profile.id)
     }
 
+    // Each profile's models: what its Claude Code offers the account (asked in the background, kept
+    // in the profile's folder), the current Opus and Sonnet until then. A new list reloads the picker.
+    const modelCatalogRunnerOpt =
+      typeof rawOptions.modelCatalogRunner === "function" ? (rawOptions.modelCatalogRunner as ModelCatalogRunner) : undefined
+    const modelCatalog = createModelCatalog({
+      runner: modelCatalogRunnerOpt ?? ((profile) => claudeModelRunner({
+        cwd,
+        env: envOpt,
+        claudePath: effectiveClaudePath,
+        platform: platformOpt,
+        homeDir,
+        spawnFn: spawnFnOpt,
+        resolveBinaryFn: resolveBinaryFnOpt,
+      })(profile)),
+      onChanged: () => {
+        if (disposed) return
+        void enqueueSync(async () => {
+          if (!disposed) await ctx.provider.reload()
+        }).catch(() => {})
+      },
+    })
+
     const managedProviderIds = new Set<string>()
     const transformReg = await ctx.provider.transform((editor) => {
       const currentProfiles = bridge.getProfiles()
@@ -450,7 +471,7 @@ export default Plugin.define({
             activation: "enabled",
             package: PACKAGE_ID,
           } as any,
-          models: buildModelEntries(profile.id, getProfileGeneration(profile.id), profile.autoCompactWindow) as any,
+          models: buildModelEntries(profile.id, getProfileGeneration(profile.id), profile.autoCompactWindow, modelCatalog.models(profile)) as any,
         })
       }
     })

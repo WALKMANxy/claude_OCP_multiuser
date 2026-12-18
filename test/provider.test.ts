@@ -706,7 +706,8 @@ describe("OpenCode 2.4+ Promise API entrypoint", () => {
 
     const mockCtx: any = {
       location: { directory: tempRoot },
-      options: { homeDir: tempRoot },
+      // Never a real Claude Code: the model list is the fallback.
+      options: { homeDir: tempRoot, modelCatalogRunner: async () => undefined },
       provider: {
         transform: async (cb: (e: any) => void) => {
           cb(editor)

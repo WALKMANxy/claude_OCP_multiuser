@@ -77,6 +77,8 @@ function createHarness(options: {
     location: { directory: options.homeDir },
     options: {
       homeDir: options.homeDir,
+      // Never a real Claude Code: the model list is the fallback unless a test gives one.
+      modelCatalogRunner: async () => undefined,
       ...(options.extraOptions ?? {}),
     },
     provider: {
@@ -235,6 +237,33 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       expect(other.messages).toHaveLength(1)
     } finally {
       owner.mockRestore()
+      await cleanup?.()
+    }
+  })
+
+  test("the model picker lists what the profile's Claude Code offers, once it has answered", async () => {
+    mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
+    let answer!: (models: any) => void
+    const asked = new Promise<any>((resolve) => { answer = resolve })
+    const harness = createHarness({ homeDir: tempRoot, extraOptions: { modelCatalogRunner: () => asked } })
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const ids = () => harness.providers.get("claude1").models.map((m: any) => m.id)
+      // Until Claude Code answers: the current Opus and Sonnet.
+      expect(ids()).toEqual(["claude-opus-5-5", "claude-sonnet-5-5"])
+      answer([
+        { id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "medium", "high", "xhigh", "max"] },
+        { id: "claude-fable-5-2", name: "Claude Fable 5.2", efforts: ["low", "medium", "high", "xhigh", "max"] },
+        { id: "claude-haiku-4-5-20251001", name: "Claude Haiku 4.5", efforts: [] },
+      ])
+      await new Promise((r) => setTimeout(r, 30))
+      expect(harness.getReloadCount()).toBe(1)
+      expect(ids()).toEqual(["claude-opus-5-5", "claude-fable-5-2", "claude-haiku-4-5-20251001"])
+      const models = harness.providers.get("claude1").models
+      expect(models[1].name).toBe("Claude Fable 5.2")
+      expect(models[1].variants.map((v: any) => v.id)).toEqual(["medium", "low", "high", "xhigh", "max"])
+      expect(models[2].variants).toEqual([])
+    } finally {
       await cleanup?.()
     }
   })

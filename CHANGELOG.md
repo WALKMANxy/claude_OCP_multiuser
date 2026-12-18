@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Each profile lists the models its account has in OpenCode's model picker, instead of a fixed Opus 5.5 and Sonnet 5.5: the plugin asks the profile's Claude Code for its list (no model call), in the background, keeps it in the profile's folder and asks again every 6 hours. That adds Fable and Haiku, and the older versions Claude Code offers the account (for example Opus 4.6 to 5, Sonnet 5, Haiku 4.5). Each model gets the effort levels Claude Code reports for it. Until the first answer, and if Claude Code can't be asked, the list is Opus 5.5 and Sonnet 5.5 as before. Claude Code lists the older versions only with its feature flags, so this one call runs with telemetry on; chats keep it off.
+
 ## 0.4.14 (2026-12-18)
 
 ### Changed
