@@ -161,6 +161,31 @@ describe("rate-limit notice scope", () => {
       ).stream,
     )
 
+  test("a rejected profile blocks new chats until recovery without dispatching", async () => {
+    const bridge = makeBridge([{ type: "result", subtype: "success", result: "ok" }])
+    const reject = () => bridge.recordRateLimit("claude1", {
+      status: "rejected", rateLimitType: "seven_day", resetsAt: Date.now() / 1000 + 300,
+    })
+    reject()
+    expect((await run(bridge, "blocked")).at(-1).finishReason.raw).toBe("rate_limited")
+    bridge.recordRateLimit("claude1", { status: "allowed" })
+    expect((await run(bridge, "allowed")).at(-1).finishReason.raw).toBe("success")
+    reject()
+    bridge.clearRateLimit("claude1")
+    expect((await run(bridge, "signed-in")).at(-1).finishReason.raw).toBe("success")
+    bridge.recordRateLimit("claude1", { status: "rejected", resetsAt: Date.now() / 1000 - 1 })
+    expect((await run(bridge, "expired")).at(-1).finishReason.raw).toBe("success")
+  })
+
+  test("text-only terminal limits stop retries and mark blocked child work as failed", async () => {
+    const bridge = makeBridge([{ type: "result", is_error: true, result: "You've hit your 5-hour limit · resets 10:10pm (Europe/Rome)" }])
+    const parts = await run(bridge, "first")
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    expect(parts.at(-1).finishReason).toEqual({ unified: "stop", raw: "rate_limited" })
+    bridge.isSubagentSession = () => true
+    expect((await run(bridge, "child")).at(-1).finishReason).toEqual({ unified: "error", raw: "rate_limited" })
+  })
+
   test("a rejection from an earlier turn does not relabel a later, unrelated error", async () => {
     let turn = 0
     const bridge = new ClaudeBridgeManager({
@@ -172,7 +197,7 @@ describe("rate-limit notice scope", () => {
         const proc = capturePrompt(makeFakeProc())
         const lines =
           turn++ === 0
-            ? [{ type: "rate_limit_event", rate_limit_info: recordedInfo(1, 0.5, "rejected") }, { type: "result", is_error: true, result: "limit" }]
+            ? [{ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: Date.now() / 1000 - 1 } }, { type: "result", is_error: true, result: "limit" }]
             : [{ type: "result", is_error: true, result: "API Error: 500 overloaded" }]
         queueMicrotask(() => {
           for (const l of lines) proc.stdout.write(`${JSON.stringify(l)}\n`)

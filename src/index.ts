@@ -1050,7 +1050,14 @@ export default Plugin.define({
           return applyRateLimitSnapshot(cached, bridge.getRateLimitSnapshot(profileId))
         }
         // Session and weekly bars from the latest stream snapshot when it is newer.
-        return applyRateLimitSnapshot(await getUsage(profileId, Boolean(force)), bridge.getRateLimitSnapshot(profileId))
+        const summary = await getUsage(profileId, Boolean(force))
+        const snapshot = bridge.getRateLimitSnapshot(profileId)
+        if (snapshot?.status === "rejected" && summary.fetchedAt > snapshot.at &&
+            ["current-session", "current-week-all-models"].every((id) =>
+              summary.buckets.some((bucket) => bucket.id === id && bucket.remainingPercent > 0))) {
+          bridge.clearRateLimit(profileId)
+        }
+        return applyRateLimitSnapshot(summary, snapshot)
       },
 
       getLiveQuota: async (input) => {

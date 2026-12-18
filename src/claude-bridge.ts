@@ -2747,12 +2747,30 @@ export class ClaudeBridgeManager {
   }
 
   /**
-   * A clear message when Claude Code rejected this turn on a usage limit, else null. Only the
-   * snapshot this turn's own process reported, with an overall `rejected` status, counts.
+   * Classify this turn from its own rejected snapshot or an explicit terminal CLI limit.
+   * Never relabel an unrelated error using a previous turn's quota state.
    * @internal
    */
-  rateLimitMessage(profile: ClaudeProfileInfo, snapshot: ClaudeRateLimitSnapshot | null): string | null {
-    if (!snapshot || snapshot.status !== "rejected") return null
+  rateLimitMessage(profile: ClaudeProfileInfo, snapshot: ClaudeRateLimitSnapshot | null, result?: unknown): string | null {
+    if (snapshot?.status !== "rejected") {
+      // Some CLI versions return only the terminal error. Never classify assistant text.
+      const text = typeof result === "string" ? result.trim() : ""
+      const hit = /^you['\u2019]ve hit your (5-hour|weekly|usage) limit(?:\s*[\u00b7\u2014-]?\s*resets [^\r\n]{1,100})?\.?$/i.exec(text)
+      const legacy = /^Claude AI usage limit reached(?:\|(\d{10}))?$/i.exec(text)
+      if (!hit && !legacy) return null
+      const type = hit?.[1].toLowerCase()
+      const info = {
+        status: "rejected",
+        rateLimitType: type === "5-hour" ? "five_hour" : type === "weekly" ? "seven_day" : undefined,
+        resetsAt: legacy?.[1] ? Number(legacy[1]) : undefined,
+      }
+      this.recordRateLimit(profile.id, info)
+      snapshot = parseRateLimitInfo(info)!
+    }
+    return this.limitNotice(profile, snapshot)
+  }
+
+  private limitNotice(profile: ClaudeProfileInfo, snapshot: ClaudeRateLimitSnapshot, checkExpiry = false): string | null {
     const names: Record<string, string> = { five_hour: "5-hour limit", seven_day: "weekly limit" }
     const typed = snapshot.rateLimitType ? snapshot.windows[snapshot.rateLimitType] : undefined
     const rejected: [string, { resetsAt?: number }] | undefined =
@@ -2762,6 +2780,8 @@ export class ClaudeBridgeManager {
     const [name, window] = rejected ?? [snapshot.rateLimitType ?? "", { resetsAt: snapshot.resetsAt }]
     const label = names[name] ?? "usage limit"
     const resetsAt = window.resetsAt ?? snapshot.resetsAt
+    const until = resetsAt === undefined ? snapshot.at + 60_000 : resetsAt * 1000
+    if (checkExpiry && until <= Date.now()) return null
     let when = ""
     if (resetsAt !== undefined) {
       const minutes = Math.max(0, Math.round((resetsAt * 1000 - Date.now()) / 60_000))
@@ -2769,6 +2789,11 @@ export class ClaudeBridgeManager {
       when = `, resets ${formatResetTime(resetsAt)} (in ${relative})`
     }
     return `${profile.name}: ${label} reached${when}. Switch to another Claude profile to continue.`
+  }
+
+  private blockedByQuota(profile: ClaudeProfileInfo): string | null {
+    const snapshot = this.rateLimits.get(profile.id)
+    return snapshot?.status === "rejected" ? this.limitNotice(profile, snapshot, true) : null
   }
 
   /** The foreign checkpoint this request must hand off for (annotated by its context hook). */
@@ -2837,6 +2862,7 @@ export class ClaudeBridgeManager {
       message: string,
       raw: string,
       meta: SharedV3ProviderMetadata = localStatusMeta,
+      unified: "stop" | "error" = "stop",
     ) => {
       const stream = new ReadableStream<LanguageModelV3StreamPart>({
         start(controller) {
@@ -2847,7 +2873,7 @@ export class ClaudeBridgeManager {
           controller.enqueue({ type: "text-end", id: textId, providerMetadata: meta })
           controller.enqueue({
             type: "finish",
-            finishReason: { unified: "stop", raw },
+            finishReason: { unified, raw },
             usage: emptyUsage(),
             providerMetadata: meta,
           })
@@ -2910,6 +2936,8 @@ export class ClaudeBridgeManager {
       const continuation = Boolean(relayTurn?.detached &&
         (extractToolResultsFromPrompt(cleaned.prompt, relayTurn.dispatched).size > 0 || relayTurn.isContinuation(cleaned)))
       const ask = (question: string): Promise<string> => {
+        const blocked = bridge.blockedByQuota(activeProfile)
+        if (blocked) return Promise.resolve(blocked)
         const live = bridge.relayTurns.get(key)
         const fork = () => bridge.forkSideQuestion(activeProfile, sessionID, modelID, question, options.abortSignal)
         // A process that has just closed its input can't answer: a one-off copy does.
@@ -3133,6 +3161,18 @@ export class ClaudeBridgeManager {
               "dead_turn_continuation",
             )
           }
+        }
+
+        // Let existing tool continuations and background output drain. Reject new work
+        // before interrupting the owner or marking any user messages as delivered.
+        const blocked = bridge.blockedByQuota(activeProfile)
+        if (blocked) {
+          if (!ephemeral) session.lastError = blocked
+          return localStatusReply(blocked, "rate_limited", localStatusMeta, subagent ? "error" : "stop")
+        }
+
+        if (!ephemeral) {
+          const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
           // A parked turn (Claude Code kept alive for background work) takes the request
           // below when it can; anything else supersedes a running or waiting turn.
           if (relayTurn?.detached) relayTurn.releaseRelayWake()

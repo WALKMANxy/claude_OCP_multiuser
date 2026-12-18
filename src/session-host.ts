@@ -1665,7 +1665,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       const ownRun = msg.subtype !== "error_during_execution"
       if (ownRun || this.wakeRequested) {
         if (ownRun) {
-          const text = bridge.rateLimitMessage(activeProfile, this.turnRateLimit) ??
+          const text = bridge.rateLimitMessage(activeProfile, this.turnRateLimit, msg.result) ??
             redactSecrets(String(msg.result || `${activeProfile.name} run failed`))
           if (!ephemeral) session.lastError = text
           this.translator.closeOpenBlocks()
@@ -1684,7 +1684,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     if (msg.is_error) {
       this.finished = true
       this.translator.finalize("failed")
-      const limitText = bridge.rateLimitMessage(activeProfile, this.turnRateLimit)
+      const limitText = bridge.rateLimitMessage(activeProfile, this.turnRateLimit, msg.result || this.stderrBuf)
       if (limitText) {
         // A usage limit, not a failure: say which limit and when it resets.
         if (!ephemeral) session.lastError = limitText
@@ -1694,7 +1694,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         this.safeEnqueue({ type: "text-end", id: noticeId, providerMetadata: localStatusMeta })
         this.safeEnqueue({
           type: "finish",
-          finishReason: { unified: "stop", raw: "rate_limited" },
+          finishReason: { unified: this.ctx.subagent ? "error" : "stop", raw: "rate_limited" },
           usage: emptyUsage(),
           providerMetadata: this.translator.emittedAnyText ? profileMeta : localStatusMeta,
         })
