@@ -34,7 +34,7 @@ import {
   sanitizeForClaudeModel,
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
-import { isCheckpointMessage } from "./bridge-shared.js"
+import { isCheckpointMessage, providerDisplayName } from "./bridge-shared.js"
 import {
   addProfileToRegistry,
   readRegistry,
@@ -446,7 +446,7 @@ export default Plugin.define({
         editor.add({
           info: {
             id: profile.id as any,
-            name: profile.name,
+            name: providerDisplayName("Claude", profile.name),
             activation: "enabled",
             package: PACKAGE_ID,
           } as any,
