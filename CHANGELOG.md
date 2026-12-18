@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.13 (2026-12-18)
 
 ### Fixed
 - After an automatic compaction that kept several recent messages word for word (OpenCode keeps the latest stretch of a chat when it compacts), Claude could get an old message it had already answered instead of your new one, and act on it again. The plugin took the last message of what OpenCode summarized as the one still to be answered; OpenCode had kept that message's answer, and your new message, outside the summary. The plugin now remembers each message as you send it, and when the kept stretch goes past what it recorded, it gives Claude the messages Claude hasn't had, checked against the kept stretch: Claude compacts in place and gets your new message. If another model replied in the kept stretch, or a message can't be rebuilt (attachments, or a plugin restart in between), the chat is handed over as before. Checked live: Claude stayed in its session through the compaction and answered the new question.
