@@ -180,14 +180,8 @@ function formatAutoCompactChip(tokens: number | undefined): string {
 }
 
 function formatResetText(raw: string | null | undefined): string {
-  const trimmed = (raw ?? "").trim().replace(/^resets\s+/i, "")
-  if (!trimmed) return ""
-  let cleaned = trimmed
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""
-    const suffix = tz ? ` (${tz})` : ""
-    if (suffix && cleaned.toLowerCase().endsWith(suffix.toLowerCase())) cleaned = cleaned.slice(0, -suffix.length).trim()
-  } catch {}
+  // Drop the timezone suffix, e.g. "Dec 19, 6:30pm (Europe/Rome)": the times are already local.
+  const cleaned = (raw ?? "").trim().replace(/^resets\s+/i, "").replace(/\s*\([^()]*\)\s*$/, "").trim()
   return cleaned ? `resets ${cleaned}` : ""
 }
 
@@ -974,7 +968,7 @@ export default plugin.defineWindow((ctx) => {
             onPress: () => onPick(opt.id),
           },
           [
-            ui.text(opt.label, { size: 13, weight: selected ? 540 : "regular", color: selected ? "text-base" : "text-weak" }),
+            ui.text(opt.label, { size: 13, weight: selected ? 540 : "regular", color: selected ? "text-strong" : "text-weak" }),
             saving === opt.id ? ui.loader({ size: 12 }) : selected ? ui.icon("check-small", { size: 14, color: "status-success" }) : null,
           ],
         )
@@ -984,7 +978,7 @@ export default plugin.defineWindow((ctx) => {
   const switchRow = (label: string, description: string, checked: boolean, disabled: boolean, onChange: (v: boolean) => void) =>
     ui.row({ gap: 12, px: 10, py: 9, radius: 7, align: "center", fill: "bg-base", border: "border-weak", borderWidth: 0.5 }, [
       ui.text(label, { size: 11.5, lineHeight: 15, color: "text-weak", w: 90, wrap: true }),
-      ui.text(description, { size: 13, weight: 540, lineHeight: 18, color: "text-base", wrap: true, grow: 1, shrink: true }),
+      ui.text(description, { size: 13, weight: 540, lineHeight: 18, color: "text-strong", wrap: true, grow: 1, shrink: true }),
       ui.switch({ checked, disabled, label, onChange: (e) => onChange(Boolean(e.checked)) }),
     ])
 
@@ -1006,7 +1000,7 @@ export default plugin.defineWindow((ctx) => {
           : "neutral"
     const fill: Color = tone === "info" ? "status-info-bg" : tone === "danger" ? "status-danger-bg" : tone === "warning" ? "status-warning-bg" : "bg-base"
     const border: Color = tone === "info" ? "status-info" : tone === "danger" ? "status-danger" : tone === "warning" ? "status-warning" : "border-weak"
-    const ink: Color = tone === "danger" ? "status-danger" : tone === "warning" ? "status-warning" : "text-base"
+    const ink: Color = tone === "danger" ? "status-danger" : tone === "warning" ? "status-warning" : "text-strong"
     const head = (icon: UiNode, main: string, sub?: string | null) =>
       ui.row({ gap: 7, align: "start" }, [
         icon,
@@ -1106,9 +1100,9 @@ export default plugin.defineWindow((ctx) => {
           ui.row({ gap: 8, align: "end", justify: "between", wrap: true }, [
             ui.row({ gap: 5, align: "end", shrink: true }, [
               ui.text(b.label, { size: 11.5, lineHeight: 15, color: "text-weak", wrap: true, shrink: true }),
-              ui.text(`${used}% used`, { size: 11.5, lineHeight: 15, weight: 560, color: "text-base", noWrap: true }),
+              ui.text(`${used}% used`, { size: 11.5, lineHeight: 15, weight: 560, color: "text-strong", noWrap: true }),
             ]),
-            reset ? ui.text(reset, { size: 11, lineHeight: 15, color: "text-weaker", noWrap: true, truncate: true, shrink: true }) : null,
+            reset ? ui.text(reset, { size: 11, lineHeight: 15, color: "text-weaker", noWrap: true }) : null,
           ]),
           ui.progressBar({ value: used, max: 100, tone: barTone(used), height: 4 }),
         ])
@@ -1264,7 +1258,7 @@ export default plugin.defineWindow((ctx) => {
         [
           ui.row({ gap: 7, align: "center", shrink: true }, [
             ui.box({ w: 7, h: 7, radius: 4, fill: dot, loop: st?.busy ? "blink:1.2:0.35" : undefined }),
-            ui.text(profileName(pid), { size: 12.5, weight: 530, truncate: true }),
+            ui.text(profileName(pid), { size: 12.5, weight: 530, color: "text-strong", truncate: true }),
           ]),
           ui.row({ gap: 4, align: "center" }, [
             auth?.subscriptionType ? chip(auth.subscriptionType) : null,
@@ -1491,7 +1485,7 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ gap: 10, align: "start", justify: "between", wrap: true }, [
           ui.col({ gap: 4, grow: 1, shrink: true, minW: 0 }, [
             ui.row({ gap: 6, align: "center", wrap: true }, [
-              ui.text(p.name, { size: 13, weight: 560 }),
+              ui.text(p.name, { size: 13, weight: 560, color: "text-strong" }),
               chip(p.id, true),
               ui.badge({ text: badge.label, variant: badge.variant }),
               source ? chip(source) : null,
