@@ -1082,7 +1082,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   // -------------------------------------------------------------------------- popover UI
-  function renderUsage(pid: string, dir: string): UiNode {
+  function renderUsage(pid: string, dir?: string): UiNode {
     const usage = usageMap.get(pid)
     const loading = usageLoading.has(pid)
     let body: (UiNode | null)[]
@@ -1365,6 +1365,40 @@ export default plugin.defineWindow((ctx) => {
     switching: null as string | null,
     defaultsSaving: false,
     defaultsError: null as string | null,
+    usageOpen: new Set<string>(),
+  }
+
+  // Manage's "Check usage": the cached figures first, then a live fetch when there are none.
+  async function openProfileUsage(pid: string) {
+    const dir = currentDirectory()
+    const cached = usageMap.get(pid) ?? (await loadUsage(pid, dir, false))
+    if (!cached || (!cached.error && cached.buckets.length === 0)) await loadUsage(pid, dir, true)
+  }
+
+  function renderUsageToggle(p: ProfileInfo): UiNode {
+    const open = manage.usageOpen.has(p.id)
+    return ui.col({ gap: 6 }, [
+      ui.row(
+        {
+          gap: 8,
+          align: "center",
+          cursor: "pointer",
+          role: "button",
+          label: `Check usage for ${p.name}`,
+          hoverGroup: true,
+          onPress: () => {
+            if (open) manage.usageOpen.delete(p.id)
+            else {
+              manage.usageOpen.add(p.id)
+              void openProfileUsage(p.id)
+            }
+            bump()
+          },
+        },
+        [ui.text(`${open ? "▾" : "▸"} Check usage`, { size: 11, weight: 530, color: "text-weaker", hoverGroupColor: "text-weak" })],
+      ),
+      open ? renderUsage(p.id, currentDirectory()) : null,
+    ])
   }
 
   const refreshAllProfiles = async (forceAuth: boolean) => {
@@ -1527,6 +1561,7 @@ export default plugin.defineWindow((ctx) => {
         ]),
         removeDisabled ? hint(isConfig ? "Defined in opencode.jsonc — edit your OpenCode config to remove." : "This profile cannot be removed.") : null,
         inlineLogin ? renderAuthBlock(p.id) : null,
+        renderUsageToggle(p),
       ],
     )
   }
