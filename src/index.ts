@@ -27,6 +27,7 @@ import {
   annotateForeignCheckpoint,
   buildCompactionSummary,
   claudeContextWindow,
+  setClaudeContextCap,
   findForeignCheckpoint,
   flattenClaudeToolPartsForForeignModel,
   hasUnseenForeignAssistantHistory,
@@ -70,6 +71,7 @@ import {
 } from "./rpc.js"
 import { applyRateLimitSnapshot, createClaudeUsageFetcher, liveQuotaFromSnapshot, type ClaudeUsageRunner } from "./usage.js"
 import { ensureGuiExport } from "./gui-compat.js"
+import { detectClaudeContextCap } from "./context-caps.js"
 
 const PACKAGE_ID = "aisdk:claude-multiuser"
 const DEFAULT_WATCH_DEBOUNCE_MS = 150
@@ -769,6 +771,16 @@ export default Plugin.define({
       )
       return run
     }
+
+    // OpenCode 2.6+ caps Claude models at 432k (unless the user opted out): report, and have Claude
+    // Code compact at, what OpenCode allows. Asked after setup (never awaited here), so plugin
+    // loading can't wait on itself; the models are re-published if the cap changes them.
+    void detectClaudeContextCap(ctx.plugin?.list ? () => ctx.plugin.list() : undefined).then((cap) => {
+      if (disposed || !setClaudeContextCap(cap)) return
+      void enqueueSync(async () => {
+        if (!disposed) await ctx.provider.reload()
+      }).catch(() => {})
+    })
 
     const loginManager = new AuthLoginManager({
       cwd,

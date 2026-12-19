@@ -348,9 +348,21 @@ export function buildClaudeSpawnEnv(
   return env
 }
 
+/** The context cap OpenCode applies to Claude models (432k on 2.6+, unless the user opted out). */
+let claudeContextCap: number | undefined
+
+/** Sets the cap OpenCode applies (`undefined`: none); returns whether it changed. */
+export function setClaudeContextCap(cap: number | undefined): boolean {
+  const next = typeof cap === "number" && Number.isFinite(cap) && cap > 0 ? cap : undefined
+  if (next === claudeContextCap) return false
+  claudeContextCap = next
+  return true
+}
+
 export function claudeContextWindow(configured: number): number {
-  // Claude Code clamps the configured window to at least 100k and the model's limit.
-  return Math.min(1_000_000, Math.max(100_000, configured))
+  // Claude Code clamps the configured window to at least 100k and the model's limit. On OpenCode
+  // 2.6+ OpenCode itself caps Claude models (432k): report, and compact at, what it allows.
+  return Math.min(1_000_000, claudeContextCap ?? Infinity, Math.max(100_000, configured))
 }
 
 /** How long to wait for the CLI to exit (or continue) after a successful `result` line. */
@@ -2163,7 +2175,7 @@ export class ClaudeBridgeManager {
       busy,
       connected: busy || Boolean(claudeSessionId),
       claudeSessionId,
-      autoCompactWindow: profile.autoCompactWindow,
+      autoCompactWindow: claudeContextWindow(profile.autoCompactWindow),
       lastError: session.lastError,
     }
   }

@@ -167,7 +167,7 @@ Each OpenCode thread maps to one Claude Code session per profile in `<configDir>
 
 Each turn reports the last API call's input as the context size. Claude Code's own `result` usage sums every call in a turn, which inflated tool-heavy turns and could trigger unnecessary OpenCode compactions.
 
-Each profile reports its `autoCompactWindow` to OpenCode as the model's context window (kept between 100k and 1M, as Claude Code does), so OpenCode's meter and its compaction trigger follow the point where Claude Code compacts.
+Each profile reports its `autoCompactWindow` to OpenCode as the model's context window (kept between 100k and 1M, as Claude Code does), so OpenCode's meter and its compaction trigger follow the point where Claude Code compacts. OpenCode 2.6 and newer cap Claude models at 432k (unless you opt out with `"-opencode.provider.claude-context-caps"` in `plugins`); the plugin asks OpenCode whether that cap is on and, if so, reports and compacts at no more than 432k.
 
 Claude Code keeps the full context in its resumable session and compacts it itself (`autoCompactWindow`). OpenCode's compaction requests are answered locally with a plain-text digest of recent turns (used if you later switch to another model), without a model call. Once OpenCode applies that checkpoint, the next turn first has Claude Code compact its session (`/compact`, shown as "Compacting context…"), once per checkpoint, then sends your message. A Claude Code still running background work compacts in place, so that work runs on. If Claude Code can't confirm the compaction, your message goes ahead anyway. A turn waiting for OpenCode tool results keeps them when a compaction hides them from the chat.
 
