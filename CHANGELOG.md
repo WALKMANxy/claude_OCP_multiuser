@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-19)
 
 ### Added
 - OpenCode Desktop 2.6+ support for the desktop GUI. 2.6 replaced Electron with Rune and no longer loads the `dist/gui-experimental.cjs` bundle (OpenCode logged "legacy Electron .cjs GUI bundle is no longer supported" and the composer pill and Claude Controls popover were gone). The package now also ships a Psychoscript GUI in `gui/` (`plugin.toml` + `init.ts`, no build step): the composer pill (mode, running agents, quota circle), the Claude Controls popover (status, sign-in, approval mode, Running now with Stop/Background, quota & resets, Reset session), the profile manager with settings for new chats (OpenCode tools is set there), the Add profile dialog, and the `/claude-add-profile`, `/claude-profiles`, `/claude-reset` and `/claude-usage` commands.
