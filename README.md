@@ -240,7 +240,7 @@ Each shim strips API keys, auth tokens, and routing overrides (`ANTHROPIC_BASE_U
 ## Development
 
 ```bash
-npm run typecheck   # tsc --noEmit
-npm run build       # compile src/gui.tsx -> dist/gui-experimental.cjs and src/cli.ts -> dist/cli.mjs
+npm run typecheck   # tsc --noEmit for src/ and, against the 2.6 GUI SDK (@opencode/plugin-psychoscript/gui-experimental), for gui/
+npm run build       # compile src/gui.tsx -> dist/gui-experimental.cjs (OpenCode <= 2.5) and src/cli.ts -> dist/cli.mjs; gui/ (2.6+) needs no build
 bun test            # run unit, bridge, stream-translator, binary, auth, reload & CLI test suites
 ```
