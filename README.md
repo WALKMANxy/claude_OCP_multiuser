@@ -34,7 +34,7 @@ npm install
 npm run build
 ```
 
-`npm run build` compiles `src/gui.tsx` to `dist/gui-experimental.cjs` (loaded by OpenCode Desktop) and `src/cli.ts` to `dist/cli.mjs` (a zero-dependency Node ESM bundle exposed through `bin/cli.mjs` as `claude-multiuser`). Run `npm link` to put `claude-multiuser` on your global `PATH`, or invoke `node ./bin/cli.mjs` directly.
+The package carries two desktop GUIs: `dist/gui-experimental.cjs` (built from `src/gui.tsx`) for OpenCode 2.5 and older, and `gui/` (a Psychoscript plugin, `gui/plugin.toml` + `gui/init.ts`, no build step) for OpenCode 2.6 and newer. `./gui-experimental` ships pointing at `gui/plugin.toml`; on OpenCode 2.5 and older the plugin points it at the bundle and restarts OpenCode's background service once (only within a minute of the service starting, once per plugin version; off with `"guiAutoRestart": false`, after which `opencode service restart` applies it). Installed packages only; in a checkout, set it yourself: `./dist/gui-experimental.cjs` for 2.5 and older. `npm run build` compiles `src/gui.tsx` to `dist/gui-experimental.cjs` and `src/cli.ts` to `dist/cli.mjs` (a zero-dependency Node ESM bundle exposed through `bin/cli.mjs` as `claude-multiuser`). Run `npm link` to put `claude-multiuser` on your global `PATH`, or invoke `node ./bin/cli.mjs` directly.
 
 Add the checkout to `~/.config/opencode/opencode.jsonc`:
 

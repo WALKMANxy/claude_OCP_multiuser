@@ -5,4 +5,4 @@ node_modules/
 .env.*
 coverage/
 package-lock.json
-# Keep dist/gui-experimental.cjs tracked so OpenCode loads the prebuilt GUI bundle without a build step.
+# Keep dist/gui-experimental.cjs tracked: on OpenCode <= 2.5 the plugin switches to this prebuilt GUI bundle, loaded without a build step (2.6+ loads gui/plugin.toml).

@@ -69,6 +69,7 @@ import {
   type ClaudeSubmitLoginCodeOutput,
 } from "./rpc.js"
 import { applyRateLimitSnapshot, createClaudeUsageFetcher, liveQuotaFromSnapshot, type ClaudeUsageRunner } from "./usage.js"
+import { ensureGuiExport } from "./gui-compat.js"
 
 const PACKAGE_ID = "aisdk:claude-multiuser"
 const DEFAULT_WATCH_DEBOUNCE_MS = 150
@@ -268,6 +269,12 @@ export default Plugin.define({
     let disposed = false
     const cwd = ctx.location?.directory || process.cwd()
     const rawOptions = ctx.options ?? {}
+    // Desktop GUI: point ./gui-experimental at the format this OpenCode loads (Psychoscript plugin.toml
+    // from 2.6, the default; legacy .cjs before, applied with one automatic service restart, off with
+    // `guiAutoRestart: false`). Off entirely with `guiAutoSwitch: false`, and under tests.
+    if (rawOptions.guiAutoSwitch !== false && process.env.NODE_ENV !== "test") {
+      void ensureGuiExport("claude-opencode-multiuser", { autoRestart: rawOptions.guiAutoRestart !== false })
+    }
 
     const homeDir = typeof rawOptions.homeDir === "string" ? rawOptions.homeDir : undefined
     const registryPathOption =
