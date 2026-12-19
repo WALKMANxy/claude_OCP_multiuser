@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process"
 import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, extname, join, sep } from "node:path"
+import { basename, dirname, extname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 export const GUI_EXPORT = "./gui-experimental"
@@ -67,7 +67,7 @@ export interface GuiSyncResult {
   readonly format: GuiFormat | undefined
   /** The export was rewritten: the other GUI loads from OpenCode's next start. */
   readonly switched: boolean
-  readonly reason?: "undetected" | "dev-checkout" | "missing-target" | "unchanged" | "error"
+  readonly reason?: "undetected" | "missing-target" | "unchanged" | "error"
   readonly error?: string
 }
 
@@ -75,8 +75,6 @@ export interface GuiSyncOptions {
   /** The package root (holding package.json). Defaults to the folder above this file's `src/`. */
   readonly packageRoot?: string
   readonly detect?: () => Promise<GuiFormat | undefined>
-  /** Rewrite a git checkout's package.json too (normally left alone, so a dev tree stays clean). */
-  readonly allowDevCheckout?: boolean
 }
 
 const defaultPackageRoot = () => dirname(dirname(fileURLToPath(import.meta.url)))
@@ -89,7 +87,7 @@ const exists = (path: string) => {
   }
 }
 
-/** Points the installed package's `./gui-experimental` export at the GUI the running OpenCode loads. */
+/** Points the package's `./gui-experimental` export at the GUI the running OpenCode loads. */
 export async function syncGuiExport(opts: GuiSyncOptions = {}): Promise<GuiSyncResult> {
   const format = await (opts.detect ?? (() => detectHostGuiFormat()))()
   if (!format) return { format, switched: false, reason: "undetected" }
@@ -102,11 +100,8 @@ export async function syncGuiExport(opts: GuiSyncOptions = {}): Promise<GuiSyncR
     const want = format === "psychoscript" ? PSYCHOSCRIPT_GUI_TARGET : LEGACY_GUI_TARGET
     if (pkg.exports[GUI_EXPORT] === want) return { format, switched: false, reason: "unchanged" }
     if (!exists(join(root, want))) return { format, switched: false, reason: "missing-target" }
-    // A working tree (not an npm install): leave the tracked package.json to the developer.
-    const installed = root.split(sep).includes("node_modules") || root.split("/").includes("node_modules")
-    if (!installed && exists(join(root, ".git")) && !opts.allowDevCheckout) {
-      return { format, switched: false, reason: "dev-checkout" }
-    }
+    // A git checkout (`file://` install) is rewritten too: on 2.6+ it already matches the tracked
+    // default, so only a checkout running on older OpenCode shows package.json as changed.
     pkg.exports = { ...pkg.exports, [GUI_EXPORT]: want }
     const tmp = `${pkgPath}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(tmp, `${JSON.stringify(pkg, null, 2)}\n`)
@@ -223,10 +218,6 @@ export function ensureGuiExport(label: string, opts: EnsureGuiOptions = {}): Pro
       } else if (res.switched) {
         console.warn(
           `${label}: this OpenCode loads ${res.format === "psychoscript" ? "Psychoscript (plugin.toml)" : "legacy (.cjs)"} desktop GUIs; switched the plugin's GUI to it. Restart OpenCode once to load it.`,
-        )
-      } else if (res.reason === "dev-checkout") {
-        console.warn(
-          `${label}: running from a git checkout; set "${GUI_EXPORT}" in package.json to "${res.format === "psychoscript" ? PSYCHOSCRIPT_GUI_TARGET : LEGACY_GUI_TARGET}" for this OpenCode's desktop GUI.`,
         )
       } else if (res.reason === "error") {
         console.warn(`${label}: could not switch the desktop GUI: ${res.error}`)

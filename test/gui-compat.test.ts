@@ -104,15 +104,10 @@ describe("syncGuiExport", () => {
     expect(exportOf(root)).toBe(LEGACY_GUI_TARGET)
   })
 
-  test("a git checkout is left alone unless allowed", async () => {
-    const root = makePackage(LEGACY_GUI_TARGET, { dev: true })
-    expect(await syncGuiExport({ packageRoot: root, detect: async () => "psychoscript" })).toMatchObject({
-      switched: false,
-      reason: "dev-checkout",
-    })
+  test("a git checkout (file:// install) switches too", async () => {
+    const root = makePackage(PSYCHOSCRIPT_GUI_TARGET, { dev: true })
+    expect((await syncGuiExport({ packageRoot: root, detect: async () => "legacy-cjs" })).switched).toBe(true)
     expect(exportOf(root)).toBe(LEGACY_GUI_TARGET)
-    expect((await syncGuiExport({ packageRoot: root, detect: async () => "psychoscript", allowDevCheckout: true })).switched).toBe(true)
-    expect(exportOf(root)).toBe(PSYCHOSCRIPT_GUI_TARGET)
   })
 })
 
