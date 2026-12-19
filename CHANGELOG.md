@@ -3,11 +3,15 @@
 ## Unreleased
 
 ### Added
-- OpenCode Desktop 2.6+ support for the desktop GUI. 2.6 replaced Electron with Rune and no longer loads the `dist/gui-experimental.cjs` bundle (OpenCode logged "legacy Electron .cjs GUI bundle is no longer supported" and the composer pill and Claude Controls popover were gone). The package now also ships a Psychoscript GUI in `gui/` (`plugin.toml` + `init.ts`, no build step): the composer pill (mode, running agents, quota circle), the Claude Controls popover (status, sign-in, approval mode, OpenCode tools, Running now with Stop/Background, quota & resets, Reset session), the profile manager with settings for new chats, the Add profile dialog, and the `/claude-add-profile`, `/claude-profiles`, `/claude-reset` and `/claude-usage` commands.
+- OpenCode Desktop 2.6+ support for the desktop GUI. 2.6 replaced Electron with Rune and no longer loads the `dist/gui-experimental.cjs` bundle (OpenCode logged "legacy Electron .cjs GUI bundle is no longer supported" and the composer pill and Claude Controls popover were gone). The package now also ships a Psychoscript GUI in `gui/` (`plugin.toml` + `init.ts`, no build step): the composer pill (mode, running agents, quota circle), the Claude Controls popover (status, sign-in, approval mode, Running now with Stop/Background, quota & resets, Reset session), the profile manager with settings for new chats (OpenCode tools is set there), the Add profile dialog, and the `/claude-add-profile`, `/claude-profiles`, `/claude-reset` and `/claude-usage` commands.
 - Both GUIs ship in one package and the plugin picks the one the running OpenCode loads. OpenCode reads a GUI from a single `./gui-experimental` export, and no target serves both versions, so the package ships the 2.6+ GUI (`gui/plugin.toml`) and the server half asks the running OpenCode's own resolver which format it loads. On OpenCode 2.5 and older it points the installed package's export at the legacy bundle and, because OpenCode only re-reads that export when its server starts, restarts the background service (`opencode service restart`) once: only within a minute of the service starting, so no session is interrupted, and once per plugin version. Turn the restart off with `"guiAutoRestart": false` (then restart OpenCode yourself once), or the whole switch with `"guiAutoSwitch": false`. A git checkout used as a `file://` plugin switches too.
+- Each profile in Manage has a Check usage fold that shows its quota & resets, so you can check the other profiles without switching to them.
 
 ### Changed
 - On OpenCode 2.6+, profiles whose `autoCompactWindow` is above 432k report 432k and Claude Code compacts there. OpenCode 2.6 caps every Claude model at 432k whatever we report, so a 1M profile showed 1M in the popover while OpenCode compacted near 367k, and Claude Code never reached its own threshold. The plugin asks OpenCode whether its `opencode.provider.claude-context-caps` plugin is active (it isn't on 2.5 and older, or when you opt out), so the cap applies only where OpenCode applies it.
+
+### Fixed
+- A profile that hit its usage limit no longer starts new turns until the limit resets: the chat gets the limit notice at once, instead of Claude Code being started again and rejected each time. Some Claude Code versions report the limit only as their final message ("You've hit your 5-hour limit · resets ..."); that is now recognised too, and only that exact message, so Claude's own replies are never mistaken for it. A usage refresh that shows quota left again lifts the block early. A subagent that hits the limit ends with an error, so the main chat knows it failed.
 
 ## 0.4.15 (2026-12-18)
 
@@ -88,7 +92,6 @@
 - The model is switched on the process kept for a background command, and so is the switch from Auto to Plan (Claude Code only enters Auto on a process started in it, so Plan to Auto starts a new one). Changing the effort, the Ask or Accept edits modes, the OpenCode tools or attaching a file starts a new process and stops the command; the chat says so. Reset, deleting the chat and closing OpenCode stop it too, and so does two hours without the chat. When every command has ended and Claude doesn't react, the process exits by itself.
 - Running now has a Stop button for each background command and subagent (foreground or background): it stops just that one through Claude Code, without a model turn, and Claude carries on.
 - Stopping a request while only background commands are left running interrupts Claude's current run and keeps the process and its commands, instead of killing everything.
-
 
 ## 0.4.4 (2026-12-11)
 
