@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Messages Claude never got were lost. When the plugin answered a request itself (a usage-limit notice, for example), the next turn sent Claude only the newest message, so everything in between was dropped: in a real chat, four subagents finished while the profile was at its limit, their results never reached Claude, and it reported them as still running for an hour. With 0.5.0's usage-limit guard every message during a limit would have been lost this way. The plugin now keeps a record of which messages it gave Claude Code (kept in the profile's folder, so a restart doesn't forget it) and every turn sends, before the new message and in order, each message since Claude's last real reply that Claude hasn't had. A local notice no longer counts as a reply. A message sent into a running turn, or with a follow-up, counts as given only once it is written to Claude Code.
+- An OpenCode compaction after a plugin or service restart, or one OpenCode prepared in the background and applied minutes later, started a new Claude session from the plugin's digest instead of continuing Claude's own, which has the whole conversation: the plugin couldn't prove the summary was Claude's own, because the proof was kept in memory. The compaction now also records, in OpenCode's own record of it, that only Claude's turns were summarized, the Claude session they belong to, and the messages Claude hadn't been given. When the checkpoint comes back, that is enough: Claude compacts its own session in place and gets those messages with the next one. A checkpoint after another model's turns, or from before a reset, is handed over as before.
+- The compaction digest (kept for other models, and given to a new Claude session after a handoff) nested the previous digest in its objective, cut to 300 characters, so after a few compactions it held a summary of a summary and little else. It now carries the previous digest's objective forward and keeps the newest part of its context under "Earlier (from the previous summary)", ahead of what was said since.
+
 ## 0.5.0 (2026-12-19)
 
 ### Added
