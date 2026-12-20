@@ -293,6 +293,13 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.ctx.bridge.markGivenToClaude(this.ctx.activeProfile.id, this.ctx.sessionID, ids)
   }
 
+  /** Writes a user message to Claude Code's input; its IDs count as given once the pipe takes it. */
+  writeGiven(line: string, ids: readonly string[]): void {
+    this.child.stdin!.write(line, "utf8", (err?: Error | null) => {
+      if (!err) this.markGiven(ids)
+    })
+  }
+
   resumeParked(
     userText: string | undefined,
     abortSignal: AbortSignal | undefined,
@@ -376,8 +383,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
               this.compactTimer = setTimeout(() => this.serial(() => this.sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), bridge.compactWaitMs)
               this.compactTimer.unref?.()
             } else {
-              this.child.stdin.write(userInputLine(userText), "utf8")
-              this.markGiven(givenIds)
+              this.writeGiven(userInputLine(userText), givenIds)
             }
             if (compact) {
               // Sending /compact spends the attempt, even if Claude later fails (as at spawn).
@@ -478,7 +484,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       if (this.closed || this.finished || this.inputClosed || this.awaitingCompactResult || this.pendingResult ||
           !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return
       try {
-        this.child.stdin.write(userInputLine(text), "utf8")
+        this.writeGiven(userInputLine(text), [id])
       } catch {
         return
       }
@@ -743,6 +749,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         env,
         userInputLine(compactFirst ? "/compact" : promptText),
         true,
+        // Written with the spawn; after /compact, once it is sent (sendAfterCompaction).
+        compactFirst ? undefined : () => host.markGiven(host.ctx.givenIds),
       )
       if (host.child.stdin && toCompact && compactPath) {
         // Sending /compact spends the attempt, even if Claude later fails or exits.
@@ -752,8 +760,6 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(path, checkpoint))
       }
       if (!ephemeral) bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
-      // Written with the spawn; after /compact, once it is sent (sendAfterCompaction).
-      if (!compactFirst) host.markGiven(host.ctx.givenIds)
     } catch (err) {
       const errObj = err instanceof Error ? err : new Error(String(err))
       session.lastError = errObj.message
@@ -1283,8 +1289,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     }
     try {
       if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
-      this.child.stdin.write(userInputLine(promptText), "utf8")
-      this.markGiven(this.compactIds ?? this.ctx.givenIds)
+      this.writeGiven(userInputLine(promptText), this.compactIds ?? this.ctx.givenIds)
       this.promptSent = true
       this.compactPrompt = undefined
       this.compactIds = undefined
@@ -1414,9 +1419,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       this.steerMessages.length = 0
       try {
         if (!text || !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
-        this.child.stdin.write(userInputLine(text), "utf8")
         // Only once written: messages that couldn't be sent are caught up by the next turn.
-        this.ctx.bridge.markGivenToClaude(this.ctx.activeProfile.id, this.ctx.sessionID, ids)
+        this.writeGiven(userInputLine(text), ids.filter((id): id is string => Boolean(id)))
         this.armSilence()
         return false
       } catch {

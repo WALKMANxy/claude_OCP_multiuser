@@ -631,7 +631,21 @@ export function undeliveredForClaude(
   profileId: string,
   given: (messageId: string) => boolean,
 ): any[] {
-  const lastReply = messages.findLastIndex((message) => message?.role === "assistant" && hasProfileMarker(message, profileId))
+  // A reply to a CLI command (/context) isn't an answer to what waited behind it: the window
+  // reaches back past such replies (a few) to Claude's last reply to a message.
+  let lastReply = -1
+  let commandReplies = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message?.role !== "assistant" || !hasProfileMarker(message, profileId)) continue
+    lastReply = i
+    let asked = i - 1
+    while (asked >= 0 && messages[asked]?.role !== "user") asked--
+    if (asked < 0 || commandReplies >= 5 || !isCliSlashCommand(plainMessageText(messages[asked]))) break
+    commandReplies++
+    lastReply = -1
+    i = asked
+  }
   const lastCheckpoint = messages.findLastIndex(isCheckpointMessage)
   const after = messages.slice(Math.max(lastReply, lastCheckpoint) + 1)
   if (after.some((message) => message?.role === "assistant" && !isWhollyLocal(message, profileId) && !hasProfileMarker(message, profileId))) return []
@@ -2291,14 +2305,17 @@ export class ClaudeBridgeManager {
     env: NodeJS.ProcessEnv,
     stdinText?: string,
     keepInputOpen = false,
+    /** Called once `stdinText` is handed to the pipe (not on a write error). */
+    onWritten?: () => void,
   ): ChildProcess {
     const stdio: ["pipe" | "ignore", "pipe", "pipe"] = [stdinText === undefined ? "ignore" : "pipe", "pipe", "pipe"]
     const feed = (child: ChildProcess): ChildProcess => {
       if (stdinText !== undefined && child.stdin) {
         child.stdin.on("error", () => {})
         // Streaming input stays open until the caller ends it (see the turn's closeInput).
-        if (keepInputOpen) child.stdin.write(stdinText, "utf8")
-        else child.stdin.end(stdinText, "utf8")
+        const written = (err?: Error | null) => { if (!err) onWritten?.() }
+        if (keepInputOpen) child.stdin.write(stdinText, "utf8", written)
+        else child.stdin.end(stdinText, "utf8", written)
       }
       return child
     }
@@ -2769,11 +2786,8 @@ export class ClaudeBridgeManager {
     if (!id || !text?.trim() || (isCliSlashCommand(text) && parseSideQuestion(text) === null)) return false
     for (const profile of this.profileList) {
       const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
-      if (turn?.steer(id, text)) {
-        // Written to the running Claude Code (a /btw is answered beside it and is no message).
-        if (parseSideQuestion(text) === null) this.markGivenToClaude(profile.id, sessionID, [id])
-        return true
-      }
+      // Recorded as given by the turn once written (a /btw is answered beside it and is no message).
+      if (turn?.steer(id, text)) return true
     }
     return false
   }
@@ -3334,8 +3348,10 @@ export class ClaudeBridgeManager {
         let turnPrompt = promptMessages
         /** Earlier user messages Claude Code hasn't been given, sent ahead of this turn's (resumed only). */
         let catchUp: any[] = []
-        /** This request's own user messages that go to Claude Code when resumed (default: the latest). */
-        let sentTail: any[] | undefined
+        /** This request's own user messages Claude Code hasn't had (resumed only). */
+        let newUsers: any[] = []
+        /** The prompt up to this request's own user messages (primary, non-ephemeral requests). */
+        let resumeTail: any[] | undefined
 
         if (requestKind === "compaction") {
           // Claude Code keeps the full context in its own resumable session and compacts it
@@ -3436,7 +3452,8 @@ export class ClaudeBridgeManager {
           // Already with Claude Code: written into its running turn, or handed over by an earlier
           // request (one that failed after, or before a restart). Untagged messages can't be told apart.
           const isGiven = (id: string | undefined) => Boolean(id && (session.steeredMessages?.has(id) || given.has(id)))
-          const newUsers = tailUsers.filter((message) => !isGiven(taggedUserId(message)) && (tailUsers.length === 1 || !isPluginControlMessage(message)))
+          // This request's own messages Claude Code hasn't had (plugin commands among several are handled apart).
+          newUsers = tailUsers.filter((message) => !isGiven(taggedUserId(message)) && (tailUsers.length === 1 || !isPluginControlMessage(message)))
           if (requestKind === "primary") {
             // Earlier messages Claude Code hasn't been given: answered locally (a usage limit), or
             // left before a local notice, or kept on the checkpoint that summarized them. A slash
@@ -3449,7 +3466,7 @@ export class ClaudeBridgeManager {
               .filter((entry) => !skip(entry.id) && !inPrompt.has(entry.id))
               .map((entry) => ({ role: "user", content: [{ type: "text", text: entry.text }], providerOptions: { claudeMultiuser: { messageId: entry.id } } }))
             catchUp = [...folded, ...undeliveredForClaude(promptMessages, activeProfile.id, skip)]
-              .filter((message) => !plainMessageText(message).trimStart().startsWith("/"))
+              .filter((message) => !isCliSlashCommand(plainMessageText(message)))
           }
           // Given to Claude Code from here on: a compaction that ends with them still counts as seen.
           if (requestKind === "primary") {
@@ -3462,15 +3479,9 @@ export class ClaudeBridgeManager {
             }
             while (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value as string)
           }
-          if (tailUsers.length > 1 && tailUsers.every(taggedUserId) && newUsers.length) {
-            turnPrompt = [...promptMessages.slice(0, lastBoundary + 1), {
-              role: "user", content: newUsers.flatMap((message) => message.content),
-            }]
-            sentTail = newUsers
-          } else if (userId && session.steeredMessages?.has(userId)) {
-            // Claude Code has this one already: only what it hasn't had goes (or nothing).
-            sentTail = []
-            if (!catchUp.length) return {
+          if (!newUsers.length && !catchUp.length && userId && session.steeredMessages?.has(userId)) {
+            // Written into the running turn already, with nothing else Claude Code hasn't had.
+            return {
               stream: new ReadableStream<LanguageModelV3StreamPart>({
                 start(controller) {
                   controller.enqueue({ type: "stream-start", warnings: [] })
@@ -3480,6 +3491,7 @@ export class ClaudeBridgeManager {
               }),
             }
           }
+          resumeTail = promptMessages.slice(0, lastBoundary + 1)
         }
 
         // A foreign compaction checkpoint (annotated in this request's prompt by the context
@@ -3496,27 +3508,32 @@ export class ClaudeBridgeManager {
         // arrives (it replaces it), so a handoff that fails early loses nothing.
         if (resumeSessionId && needsHandoff) resumeSessionId = null
 
-        // Resuming, Claude gets only this turn's message: what it hasn't had yet goes first, in order.
-        // A new session gets the whole history instead (see buildClaudePrompt).
-        const lastTurnMessage = turnPrompt.at(-1)
-        sentTail ??= lastTurnMessage?.role === "user" ? [lastTurnMessage] : []
-        // A CLI command (/compact) stays a command: what Claude hasn't had waits for the next turn.
-        const isCommand = lastTurnMessage?.role === "user" && sentTail.length > 0 && plainMessageText(lastTurnMessage).trimStart().startsWith("/")
-        if (resumeSessionId && catchUp.length && lastTurnMessage?.role === "user" && !isCommand) {
+        // Resuming, Claude Code gets only what it hasn't had, in order, as one message: earlier
+        // messages first (catch-up), then this request's. A new session gets the whole history
+        // instead (see buildClaudePrompt).
+        let handed: any[] = []
+        const latest = turnPrompt.at(-1)
+        if (resumeSessionId && resumeTail && latest?.role === "user") {
+          const latestText = plainMessageText(latest)
+          if (isCliSlashCommand(latestText) && !isPluginControlMessage(latest)) {
+            // A CLI command (/compact, /context) runs alone, as typed; everything else waits for the
+            // next turn (still eligible: a reply to a command doesn't end the catch-up window).
+            handed = [latest]
+          } else {
+            // A command among several is left out: it would be plain text in a batch.
+            handed = [...catchUp, ...newUsers].filter((message) => !isCliSlashCommand(plainMessageText(message)) || message === latest)
+            // Claude Code had all of it, but no reply came (a failed or lost turn): the latest goes
+            // again, as a retry, rather than an empty turn.
+            if (!handed.length) handed = [latest]
+          }
           const content = (message: any) => (Array.isArray(message.content) ? message.content : [{ type: "text", text: String(message.content ?? "") }])
-          turnPrompt = [...turnPrompt.slice(0, -1), {
-            ...lastTurnMessage,
-            // The latest message already written to Claude Code's running turn isn't sent again.
-            content: [...catchUp.flatMap(content), ...(sentTail.length ? content(lastTurnMessage) : [])],
-          } as LanguageModelV3Prompt[number]]
-        } else {
-          catchUp = []
+          turnPrompt = [...resumeTail, { ...latest, content: handed.flatMap(content) } as LanguageModelV3Prompt[number]]
         }
         // The user messages this turn hands to Claude Code: recorded as given only once written
         // to it (see SessionHost), so a turn that fails first leaves them to the next one.
         const givenNow: string[] = ephemeral
           ? []
-          : (resumeSessionId ? [...catchUp, ...sentTail] : promptMessages.filter((message) => message.role === "user"))
+          : (resumeSessionId ? handed : promptMessages.filter((message) => message.role === "user"))
               .map((message) => taggedUserId(message) ?? (message as any).id)
               .filter((id): id is string => typeof id === "string" && id.length > 0)
 

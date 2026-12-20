@@ -246,11 +246,10 @@ describe("a compaction summarizing only Claude's turns stays Claude's after a re
       line(procs[0], { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 1000 } })
       line(procs[0], { type: "result", usage: { input_tokens: 0 } })
       expect(writes).toHaveLength(1)
-      // The messages themselves, ahead of the checkpoint (whose digest mentions them too).
-      const checkpointAt = writes[0].indexOf("<conversation-checkpoint>")
-      expect(writes[0].indexOf("Generic data + J1939")).toBeGreaterThanOrEqual(0)
-      expect(writes[0].indexOf("Generic data + J1939")).toBeLessThan(checkpointAt)
-      expect(writes[0].indexOf("and then?")).toBeLessThan(checkpointAt)
+      // The messages themselves, in order, and not the digest: Claude has its own conversation.
+      expect(writes[0]).toContain("Generic data + J1939")
+      expect(writes[0].indexOf("Generic data + J1939")).toBeLessThan(writes[0].indexOf("and then?"))
+      expect(writes[0]).not.toContain("<conversation-checkpoint>")
       line(procs[0], { type: "result", result: "ok" })
       exit(procs[0])
       await readAll(response.stream)
@@ -361,6 +360,84 @@ describe("what a checkpoint keeps", () => {
         user("u2", "and now?"),
       ]
       expect(bridge.undeliveredCheckpointRecord("claude1", sessionID, messages)?.messages).toEqual([{ id: "u1", text: "Wave A done" }, { id: "u2", text: "and now?" }])
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+})
+
+describe("one list of what a resumed turn sends", () => {
+  /** A Claude reply that answered a CLI command. */
+  const commandReply = (text: string) => reply(text)
+
+  test("a new message without an ID still goes, next to one Claude already had (which doesn't)", async () => {
+    const { bridge, spawns, procs } = makeBridge()
+    const sessionID = "s-mixed"
+    try {
+      const { lm, headers } = await firstTurn(bridge, procs, sessionID)
+      await turn(lm, headers, procs, [user("u0", "start the waves"), reply("started"), user("u1", "first")])
+      const untagged = { role: "user", content: [{ type: "text", text: "fresh, no id" }] }
+      await turn(lm, headers, procs, [user("u0", "start the waves"), reply("started"), user("u1", "first"), untagged])
+      expect(promptOf(spawns[2])).toBe("fresh, no id")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("when Claude had everything but never answered, the latest goes again (a retry, not an empty turn)", async () => {
+    const { bridge, spawns, procs } = makeBridge()
+    const sessionID = "s-retry"
+    try {
+      const { lm, headers } = await firstTurn(bridge, procs, sessionID)
+      const prompt = [user("u0", "start the waves"), reply("started"), user("u1", "first")]
+      await turn(lm, headers, procs, prompt)
+      await turn(lm, headers, procs, prompt)
+      expect(promptOf(spawns[2])).toBe("first")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("what waited behind a command is sent after Claude answers the command", async () => {
+    const { bridge, spawns, procs } = makeBridge()
+    const sessionID = "s-after-cmd"
+    try {
+      const { lm, headers } = await firstTurn(bridge, procs, sessionID)
+      const before = [user("u0", "start the waves"), reply("started"), user("u1", result("ses_a", "Wave A")), limitNotice(), user("u2", "/context")]
+      await turn(lm, headers, procs, before)
+      expect(promptOf(spawns[1])).toBe("/context")
+      await turn(lm, headers, procs, [...before, commandReply("Context: 40% used"), user("u3", "go on")])
+      expect(promptOf(spawns[2])).toContain("Wave A")
+      expect(promptOf(spawns[2])).toContain("go on")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a command after a message in the same request runs alone; the message goes next turn", async () => {
+    const { bridge, spawns, procs } = makeBridge()
+    const sessionID = "s-batch-cmd"
+    try {
+      const { lm, headers } = await firstTurn(bridge, procs, sessionID)
+      const prompt = [user("u0", "start the waves"), reply("started"), user("u1", "ordinary message"), user("u2", "/context")]
+      await turn(lm, headers, procs, prompt)
+      expect(promptOf(spawns[1])).toBe("/context")
+      await turn(lm, headers, procs, [...prompt, commandReply("Context: 40% used"), user("u3", "thanks")])
+      expect(promptOf(spawns[2])).toContain("ordinary message")
+      expect(promptOf(spawns[2])).toContain("thanks")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a message starting with a path is not a command", async () => {
+    const { bridge, spawns, procs } = makeBridge()
+    const sessionID = "s-path"
+    try {
+      const { lm, headers } = await firstTurn(bridge, procs, sessionID)
+      await turn(lm, headers, procs, [user("u0", "start the waves"), reply("started"), user("u1", "/tmp/report.txt has the results"), limitNotice(), user("u2", "read it")])
+      expect(promptOf(spawns[1])).toContain("/tmp/report.txt has the results")
+      expect(promptOf(spawns[1])).toContain("read it")
     } finally {
       bridge.disposeAll()
     }

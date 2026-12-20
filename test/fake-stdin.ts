@@ -14,8 +14,11 @@ export function capturePrompt<P extends Record<string, any>>(proc: P, args?: str
     on() {
       return this
     },
-    write(chunk: unknown) {
+    write(chunk: unknown, ...rest: unknown[]) {
       add(chunk)
+      // As Node does: the callback runs once the data is handed to the pipe (here: always).
+      const done = rest.find((arg) => typeof arg === "function") as (() => void) | undefined
+      if (done) queueMicrotask(() => done())
       // Streaming input: the first complete user message is the prompt.
       const line = text.split("\n")[0]
       if (args && !inserted && text.includes("\n")) {
