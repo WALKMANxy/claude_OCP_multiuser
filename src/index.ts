@@ -549,8 +549,8 @@ export default Plugin.define({
               description: SUBAGENTS_TOOL_DESCRIPTION,
               input: SUBAGENTS_TOOL_INPUT as any,
               execute: async (input: any, context) => {
-                const entries = await listSubagents((query) => ctx.session.list(query as any), String(context.sessionID))
-                return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only)) }
+                const { entries, truncated } = await listSubagents((query) => ctx.session.list(query as any), String(context.sessionID))
+                return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only), truncated) }
               },
             })
           })) as any,

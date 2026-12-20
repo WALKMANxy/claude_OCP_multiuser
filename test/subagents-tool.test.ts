@@ -28,12 +28,13 @@ describe("subagents tool", () => {
       { data: [child("ses_old", "Review BMW", { created: NOW - 7_200_000, busy: NOW - 7_200_000, idle: NOW - 3_000_000 }, "succeeded")], cursor: { next: "c2" } },
       { data: [child("ses_new", "Fix Fiat", { created: NOW - 600_000, busy: NOW - 600_000 })], cursor: {} },
     ]
-    const entries = await listSubagents(async (input) => {
+    const { entries, truncated } = await listSubagents(async (input) => {
       calls.push(input)
       return pages[calls.length - 1]
     }, "ses_parent")
     expect(calls.map((c) => [c.parentID, c.cursor])).toEqual([["ses_parent", undefined], ["ses_parent", "c2"]])
     expect(entries.map((e) => e.sessionID)).toEqual(["ses_new", "ses_old"])
+    expect(truncated).toBe(false)
     const text = formatSubagents(entries, NOW)
     expect(text).toContain("2 subagents (1 running, 1 succeeded):")
     expect(text).toContain("- [running] Fix Fiat | agent=general | sessionID=ses_new | started 10m ago")

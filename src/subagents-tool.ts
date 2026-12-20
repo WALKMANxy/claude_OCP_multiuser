@@ -27,6 +27,9 @@ export interface SubagentEntry {
   readonly title?: string
   readonly agent?: string
   readonly state: SubagentState
+  /** When the session was created (the order). */
+  readonly createdAt?: number
+  /** When its latest run started. */
   readonly startedAt?: number
   readonly endedAt?: number
 }
@@ -68,7 +71,8 @@ export function subagentEntry(info: any): SubagentEntry | undefined {
     ...(typeof info.title === "string" && info.title ? { title: info.title } : {}),
     ...(typeof info.agent === "string" && info.agent ? { agent: info.agent } : {}),
     state,
-    ...(toMillis(info.time?.created) !== undefined ? { startedAt: toMillis(info.time?.created) } : {}),
+    ...(toMillis(info.time?.created) !== undefined ? { createdAt: toMillis(info.time?.created) } : {}),
+    ...(busy !== undefined ? { startedAt: busy } : {}),
     ...(!running && idle !== undefined ? { endedAt: idle } : {}),
   }
 }
@@ -84,7 +88,7 @@ function ago(ms: number | undefined, now: number): string | undefined {
 }
 
 /** The tool's answer: one line per subagent and a count by state. */
-export function formatSubagents(entries: readonly SubagentEntry[], now = Date.now(), runningOnly = false): string {
+export function formatSubagents(entries: readonly SubagentEntry[], now = Date.now(), runningOnly = false, truncated = false): string {
   const shown = runningOnly ? entries.filter((e) => e.state === "running") : entries
   if (entries.length === 0) return "This chat has started no subagents."
   const counts = new Map<SubagentState, number>()
@@ -101,13 +105,14 @@ export function formatSubagents(entries: readonly SubagentEntry[], now = Date.no
     if (ended) parts.push(`ended ${ended}`)
     return `- ${parts.join(" | ")}`
   })
-  return [`${entries.length} subagent${entries.length === 1 ? "" : "s"} (${summary}):`, ...lines].join("\n")
+  const more = truncated ? ["(Only the newest are listed: this chat has more subagents.)"] : []
+  return [`${entries.length} subagent${entries.length === 1 ? "" : "s"} (${summary}):`, ...lines, ...more].join("\n")
 }
 
 type ListSessions = (input: { parentID: string; limit?: number; order?: "asc" | "desc"; cursor?: unknown }) => Promise<any>
 
-/** Every child session of the chat (a few pages at most), as entries, newest first. */
-export async function listSubagents(list: ListSessions, sessionID: string, maxPages = 5): Promise<SubagentEntry[]> {
+/** The chat's child sessions (a few pages at most), newest first; `truncated` when there are more. */
+export async function listSubagents(list: ListSessions, sessionID: string, maxPages = 5): Promise<{ entries: SubagentEntry[]; truncated: boolean }> {
   const entries: SubagentEntry[] = []
   let cursor: unknown
   for (let page = 0; page < maxPages; page++) {
@@ -118,7 +123,10 @@ export async function listSubagents(list: ListSessions, sessionID: string, maxPa
       if (entry) entries.push(entry)
     }
     cursor = Array.isArray(result) ? undefined : result?.cursor?.next
-    if (!cursor || data.length === 0) break
+    if (!cursor || data.length === 0) {
+      cursor = undefined
+      break
+    }
   }
-  return entries.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+  return { entries: entries.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)), truncated: Boolean(cursor) }
 }
