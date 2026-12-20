@@ -45,5 +45,7 @@ describe("subagents tool", () => {
   test("no children, and none running", () => {
     expect(formatSubagents([], NOW)).toBe("This chat has started no subagents.")
     expect(formatSubagents([{ sessionID: "x", state: "succeeded" }], NOW, true)).toBe("No subagent is running (1 succeeded).")
+    // Only some pages were read: no definite answer.
+    expect(formatSubagents([{ sessionID: "x", state: "succeeded" }], NOW, true, true)).toContain("more subagents than were listed")
   })
 })

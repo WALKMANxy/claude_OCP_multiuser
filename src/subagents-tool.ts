@@ -94,7 +94,9 @@ export function formatSubagents(entries: readonly SubagentEntry[], now = Date.no
   const counts = new Map<SubagentState, number>()
   for (const e of entries) counts.set(e.state, (counts.get(e.state) ?? 0) + 1)
   const summary = [...counts].map(([state, n]) => `${n} ${state}`).join(", ")
-  if (shown.length === 0) return `No subagent is running (${summary}).`
+  if (shown.length === 0) return truncated
+    ? `No subagent is running among the newest ${entries.length} (${summary}); this chat has more subagents than were listed.`
+    : `No subagent is running (${summary}).`
   const lines = shown.map((e) => {
     const parts = [`[${e.state}] ${e.title ?? "(untitled)"}`]
     if (e.agent) parts.push(`agent=${e.agent}`)
