@@ -414,6 +414,14 @@ describe("one list of what a resumed turn sends", () => {
     }
   })
 
+  test("however many commands Claude answers in between", () => {
+    const messages: any[] = [user("u0", "start"), reply("started"), user("u1", result("ses_a", "Wave A")), limitNotice()]
+    for (let i = 0; i < 8; i++) messages.push(user(`c${i}`, "/context"), commandReply("Context: 40% used"))
+    messages.push(user("u9", "go on"))
+    const given = new Set(Array.from({ length: 8 }, (_, i) => `c${i}`))
+    expect(undeliveredForClaude(messages, "claude1", (id) => given.has(id)).map((m) => m.id ?? m.providerOptions?.claudeMultiuser?.messageId)).toEqual(["u1", "u9"])
+  })
+
   test("a command after a message in the same request runs alone; the message goes next turn", async () => {
     const { bridge, spawns, procs } = makeBridge()
     const sessionID = "s-batch-cmd"
@@ -438,6 +446,37 @@ describe("one list of what a resumed turn sends", () => {
       await turn(lm, headers, procs, [user("u0", "start the waves"), reply("started"), user("u1", "/tmp/report.txt has the results"), limitNotice(), user("u2", "read it")])
       expect(promptOf(spawns[1])).toContain("/tmp/report.txt has the results")
       expect(promptOf(spawns[1])).toContain("read it")
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+})
+
+describe("a message sent into a running turn", () => {
+  test("whose write fails after all is sent by the next request, not taken as delivered", async () => {
+    const { bridge, spawns, procs } = makeBridge()
+    const sessionID = "s-steer-fail"
+    const headers = { "x-opencode-session-id": sessionID }
+    try {
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [user("u0", "start the waves")] } as any)
+      const proc = procs[0]
+      const parts = readAll(first.stream)
+      line(proc, { type: "system", subtype: "init", session_id: "cs-1" })
+      line(proc, { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: {} }] } })
+      // The pipe takes the write, then reports it failed (the process is going away).
+      proc.stdin.write = (_data: string, _enc: string, done?: (err?: Error | null) => void) => {
+        queueMicrotask(() => done?.(Object.assign(new Error("write EPIPE"), { code: "EPIPE" })))
+        return true
+      }
+      expect(bridge.steerSession(sessionID, "u1", "the steered result")).toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(bridge.givenToClaude("claude1", sessionID).has("u1")).toBe(false)
+      exit(proc, 1)
+      await parts
+      await turn(lm, headers, procs, [user("u0", "start the waves"), user("u1", "the steered result")])
+      expect(spawns).toHaveLength(2)
+      expect(promptOf(spawns[1])).toBe("the steered result")
     } finally {
       bridge.disposeAll()
     }

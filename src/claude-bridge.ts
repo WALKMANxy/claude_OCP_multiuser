@@ -632,17 +632,15 @@ export function undeliveredForClaude(
   given: (messageId: string) => boolean,
 ): any[] {
   // A reply to a CLI command (/context) isn't an answer to what waited behind it: the window
-  // reaches back past such replies (a few) to Claude's last reply to a message.
+  // reaches back past such replies to Claude's last reply to a message.
   let lastReply = -1
-  let commandReplies = 0
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
     if (message?.role !== "assistant" || !hasProfileMarker(message, profileId)) continue
     lastReply = i
     let asked = i - 1
     while (asked >= 0 && messages[asked]?.role !== "user") asked--
-    if (asked < 0 || commandReplies >= 5 || !isCliSlashCommand(plainMessageText(messages[asked]))) break
-    commandReplies++
+    if (asked < 0 || !isCliSlashCommand(plainMessageText(messages[asked]))) break
     lastReply = -1
     i = asked
   }

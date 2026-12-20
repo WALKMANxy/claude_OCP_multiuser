@@ -293,10 +293,14 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.ctx.bridge.markGivenToClaude(this.ctx.activeProfile.id, this.ctx.sessionID, ids)
   }
 
-  /** Writes a user message to Claude Code's input; its IDs count as given once the pipe takes it. */
-  writeGiven(line: string, ids: readonly string[]): void {
+  /**
+   * Writes a user message to Claude Code's input; its IDs count as given once the pipe takes it.
+   * `onError`: the write failed after all (the process went away), so nothing was given.
+   */
+  writeGiven(line: string, ids: readonly string[], onError?: () => void): void {
     this.child.stdin!.write(line, "utf8", (err?: Error | null) => {
       if (!err) this.markGiven(ids)
+      else onError?.()
     })
   }
 
@@ -484,7 +488,11 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       if (this.closed || this.finished || this.inputClosed || this.awaitingCompactResult || this.pendingResult ||
           !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return
       try {
-        this.writeGiven(userInputLine(text), [id])
+        // Failed after all: no longer steered, so the next request sends it as a message.
+        this.writeGiven(userInputLine(text), [id], () => {
+          seen.delete(id)
+          this.awaitingDelivery.delete(id)
+        })
       } catch {
         return
       }
