@@ -24,6 +24,7 @@ import {
 import {
   ClaudeBridgeManager,
   CLAUDE_COMPACTION_METADATA_KEY,
+  CLAUDE_UNDELIVERED_METADATA_KEY,
   annotateForeignCheckpoint,
   buildCompactionSummary,
   claudeContextWindow,
@@ -662,11 +663,17 @@ export default Plugin.define({
         // Whether the summary is Claude's own is settled when the checkpoint comes back (the new
         // message must follow it): the plugin keeps a record, found again by the summary's text.
         if (owner && seen) bridge.rememberOwnedSummary(profileId, input.sessionID, summary, owner.claudeSessionId, seen.pending, seen.tail)
-        input.result = {
-          summary,
+        // Kept in OpenCode's record of the compaction, so it outlives this process: when only
+        // Claude's own turns are summarized, the checkpoint stays Claude's even if the records
+        // above are gone by the time it comes back, and what Claude hadn't been given goes with
+        // the next turn instead of being lost inside the summary.
+        const undelivered = bridge.undeliveredCheckpointRecord(profileId, input.sessionID, messages)
+        const metadata = {
           // Marked here only with no messages to put back: the restore puts them back otherwise.
-          ...(owner && seen?.tail.length === 0 ? { metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: owner } } : {}),
+          ...(owner && seen?.tail.length === 0 ? { [CLAUDE_COMPACTION_METADATA_KEY]: owner } : {}),
+          ...(undelivered ? { [CLAUDE_UNDELIVERED_METADATA_KEY]: undelivered } : {}),
         }
+        input.result = { summary, ...(Object.keys(metadata).length ? { metadata } : {}) }
       }),
     )
     const getUsage = createClaudeUsageFetcher({

@@ -1390,10 +1390,13 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         .map((message) => (Array.isArray(message.content) ? extractCurrentUserPromptText(message.content, saver) : plainMessageText(message)))
         .filter(Boolean)
         .join(PARA)
+      const ids = this.steerMessages.map((message) => taggedUserId(message))
       this.steerMessages.length = 0
       try {
         if (!text || !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
         this.child.stdin.write(userInputLine(text), "utf8")
+        // Only once written: messages that couldn't be sent are caught up by the next turn.
+        this.ctx.bridge.markGivenToClaude(this.ctx.activeProfile.id, this.ctx.sessionID, ids)
         this.armSilence()
         return false
       } catch {

@@ -595,6 +595,79 @@ export function summaryTailForClaude(
   return deliveredUsers ? done() : undefined
 }
 
+/**
+ * Metadata key on a compaction checkpoint: the user messages Claude Code hadn't been given when
+ * the summary was made (by the plugin's delivery record), with the Claude session they belong to.
+ * Kept in OpenCode's own record of the compaction, so a plugin or service restart doesn't lose it:
+ * when ownership can't be proven otherwise, the checkpoint stays Claude's own and these are sent.
+ */
+export const CLAUDE_UNDELIVERED_METADATA_KEY = "claudeMultiuserUndelivered"
+
+/** A message Claude Code wasn't given, as kept on a checkpoint (text only). */
+export interface UndeliveredMessage {
+  readonly id: string
+  readonly text: string
+}
+
+/** Most messages and characters a checkpoint keeps of what Claude Code wasn't given. */
+const MAX_UNDELIVERED_MESSAGES = 40
+const MAX_UNDELIVERED_CHARS = 60_000
+
+/** User messages that are plugin commands or wake-ups, never conversation to pass on. */
+function isPluginControlMessage(message: any): boolean {
+  const text = plainMessageText(message)
+  return parseChromeCommand(text) !== null || parseSideQuestion(text) !== null || isWakeText(text)
+}
+
+/**
+ * The user messages since Claude's last real reply (a local notice, such as a usage-limit reply,
+ * is not one) that Claude Code hasn't been given, oldest first. OpenCode can put several of them in
+ * one request (subagent results that finished together), and requests the plugin answered locally
+ * leave theirs behind. Nothing when another model answered since (that is a handoff), and messages
+ * without an OpenCode ID are left to the request's own delivery.
+ */
+export function undeliveredForClaude(
+  messages: readonly any[],
+  profileId: string,
+  given: (messageId: string) => boolean,
+): any[] {
+  const lastReply = messages.findLastIndex((message) => message?.role === "assistant" && hasProfileMarker(message, profileId))
+  const lastCheckpoint = messages.findLastIndex(isCheckpointMessage)
+  const after = messages.slice(Math.max(lastReply, lastCheckpoint) + 1)
+  if (after.some((message) => message?.role === "assistant" && !isWhollyLocal(message, profileId) && !hasProfileMarker(message, profileId))) return []
+  return after.filter((message) => {
+    if (message?.role !== "user" || isCheckpointMessage(message) || isPluginControlMessage(message)) return false
+    const id = typeof message.id === "string" ? message.id : taggedUserId(message)
+    return Boolean(id) && !given(id!)
+  })
+}
+
+/** What a checkpoint keeps of the messages Claude Code wasn't given: text only, newest kept within the limits. */
+export function undeliveredRecord(messages: readonly any[]): UndeliveredMessage[] {
+  const out: UndeliveredMessage[] = []
+  let chars = 0
+  for (const message of [...messages].reverse()) {
+    const id = typeof message.id === "string" ? message.id : taggedUserId(message)
+    const parts = Array.isArray(message.content) ? message.content : []
+    const files = parts.filter((part: any) => part?.type === "file").length
+    const text = [plainMessageText(message), ...(files ? [`[${files} attached file(s) not available after the compaction]`] : [])].filter(Boolean).join("\n")
+    if (!id || !text) continue
+    if (out.length >= MAX_UNDELIVERED_MESSAGES || (out.length > 0 && chars + text.length > MAX_UNDELIVERED_CHARS)) break
+    out.unshift({ id, text: text.slice(0, MAX_UNDELIVERED_CHARS) })
+    chars += text.length
+  }
+  return out
+}
+
+/** The messages a checkpoint recorded as not given to Claude Code, for this profile and Claude session. */
+export function checkpointUndelivered(checkpoint: any, profileId: string, claudeSessionId: string | null): UndeliveredMessage[] {
+  const record = checkpoint?.metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY]
+  if (!record || record.profileId !== profileId || !claudeSessionId || record.claudeSessionId !== claudeSessionId) return []
+  return Array.isArray(record.messages)
+    ? record.messages.filter((m: any) => m && typeof m.id === "string" && typeof m.text === "string" && m.text)
+    : []
+}
+
 /** A user prompt as OpenCode received it (the `prompt` hook): what a kept stretch can't carry. */
 export interface RecordedPrompt {
   readonly id: string
@@ -778,6 +851,12 @@ function updateJsonFile(configDir: string, filename: string, mutate: (onDisk: Re
   }
 }
 const SESSION_SETTINGS_FILENAME = "opencode-session-settings.json"
+/** Per chat: the OpenCode user messages handed to Claude Code (see ClaudeBridgeManager.givenToClaude). */
+const DELIVERED_FILENAME = "opencode-delivered.json"
+// Only messages since Claude's last reply are looked up: a short record per chat is enough, and it
+// is read on every turn.
+const MAX_GIVEN_IDS = 200
+const MAX_GIVEN_CHATS = 100
 
 /** Per-session settings that must survive plugin reloads and service restarts. */
 interface StoredSessionSettings {
@@ -1898,6 +1977,62 @@ export class ClaudeBridgeManager {
     while (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value as string)
   }
 
+  /** This process's copy of the delivery record (the file is the shared one; a failed write keeps this). */
+  private readonly givenIds = new Map<string, Set<string>>()
+
+  /**
+   * The OpenCode user messages this chat handed to Claude Code (a turn's prompt, a message sent
+   * into a running turn, a follow-up). Unlike `deliveredUsers` (what a request carried, even when
+   * the plugin answered it locally), it is written when the text goes to Claude Code, and kept on
+   * disk: after a restart, the next turn still knows what Claude hasn't had.
+   */
+  givenToClaude(profileId: string, sessionID: string): ReadonlySet<string> {
+    const key = this.sessionKey(profileId, sessionID)
+    const ids = new Set(this.givenIds.get(key) ?? [])
+    const profile = this.profiles.get(profileId)
+    if (profile) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(profile.configDir, DELIVERED_FILENAME), "utf8"))
+        const stored = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed[sessionID] : undefined
+        if (Array.isArray(stored)) for (const id of stored) if (typeof id === "string") ids.add(id)
+      } catch {}
+    }
+    return ids
+  }
+
+  /** @internal Records user messages as handed to Claude Code (see givenToClaude). */
+  markGivenToClaude(profileId: string, sessionID: string, messageIds: readonly (string | undefined)[]): void {
+    const fresh = [...new Set(messageIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
+    if (!fresh.length) return
+    const key = this.sessionKey(profileId, sessionID)
+    const mine = this.givenIds.get(key) ?? new Set<string>()
+    for (const id of fresh) {
+      mine.delete(id)
+      mine.add(id)
+    }
+    while (mine.size > MAX_GIVEN_IDS) mine.delete(mine.values().next().value as string)
+    this.givenIds.set(key, mine)
+    const profile = this.profiles.get(profileId)
+    if (!profile) return
+    updateJsonFile(profile.configDir, DELIVERED_FILENAME, (onDisk) => {
+      const current: string[] = Array.isArray(onDisk[sessionID]) ? onDisk[sessionID].filter((id: unknown) => typeof id === "string") : []
+      // Re-added last, so the least recently used chats are the ones dropped.
+      delete onDisk[sessionID]
+      onDisk[sessionID] = [...current.filter((id) => !fresh.includes(id)), ...fresh].slice(-MAX_GIVEN_IDS)
+      const chats = Object.keys(onDisk)
+      for (const chat of chats.slice(0, Math.max(0, chats.length - MAX_GIVEN_CHATS))) delete onDisk[chat]
+    })
+  }
+
+  /** A deleted chat: its delivery record goes too. */
+  private forgetGiven(profile: ClaudeProfileInfo, sessionID: string): void {
+    this.givenIds.delete(this.sessionKey(profile.id, sessionID))
+    updateJsonFile(profile.configDir, DELIVERED_FILENAME, (onDisk) => {
+      if (!(sessionID in onDisk)) return false
+      delete onDisk[sessionID]
+    })
+  }
+
   wasDelivered(profileId: string, sessionID: string, messageId: string): boolean {
     const session = this.sessions.get(this.sessionKey(profileId, sessionID))
     return Boolean(session?.deliveredUsers?.has(messageId) || session?.steeredMessages?.has(messageId))
@@ -1985,9 +2120,10 @@ export class ClaudeBridgeManager {
         // to be answered: the prompts Claude wasn't given, checked against the kept stretch's text.
         const tail = keptTailFromPrompts(checkpointRecent(checkpoint, text), this.recordedPrompts.get(sessionID) ?? [],
           record.pending ?? [], (id) => this.wasDelivered(profileId, sessionID, id))
-        if (!tail) return
-        messages.splice(index + 1, 0, ...tail)
-        claudeSessionId = record.claudeSessionId
+        if (tail) {
+          messages.splice(index + 1, 0, ...tail)
+          claudeSessionId = record.claudeSessionId
+        }
       } else if (rest.length === 0) {
         // The request right after the compaction: nothing follows the checkpoint yet.
         if (tailIds.length === 0) {
@@ -2005,6 +2141,11 @@ export class ClaudeBridgeManager {
         claudeSessionId = record.claudeSessionId
       }
     }
+    // No proof from this process's records (a restart since, or OpenCode applied a summary it made
+    // earlier): the compaction hook kept on the checkpoint that only Claude's own turns were
+    // summarized, and what Claude hadn't been given, which the next turn sends. So Claude keeps its
+    // session, rather than a new one starting from the digest.
+    if (profileId && !claudeSessionId) claudeSessionId = this.recordedOwner(profileId, sessionID, checkpoint.metadata)
     if (profileId && claudeSessionId) {
       messages[index] = {
         ...checkpoint,
@@ -2021,14 +2162,50 @@ export class ClaudeBridgeManager {
       const applied = (stored as readonly any[] | undefined)?.findLast((message) =>
         message?.type === "compaction" && message.status === "completed",
       )
-      const owner = applied?.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
-      if (owner && applied.id && typeof applied.summary === "string" && applied.summary.trim() === summary) {
-        messages[index] = {
-          ...checkpoint,
-          metadata: { ...checkpoint.metadata, [CLAUDE_COMPACTION_METADATA_KEY]: { ...owner, checkpointId: applied.id } },
-        }
+      if (!applied?.id || typeof applied.summary !== "string" || applied.summary.trim() !== summary) return
+      const owner = applied.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
+      const recorded = profileId ? this.recordedOwner(profileId, sessionID, applied.metadata) : undefined
+      if (!owner && !recorded) return
+      messages[index] = {
+        ...checkpoint,
+        metadata: {
+          ...checkpoint.metadata,
+          ...(applied.metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY] ? { [CLAUDE_UNDELIVERED_METADATA_KEY]: applied.metadata[CLAUDE_UNDELIVERED_METADATA_KEY] } : {}),
+          [CLAUDE_COMPACTION_METADATA_KEY]: owner
+            ? { ...owner, checkpointId: applied.id }
+            : { profileId, claudeSessionId: recorded, checkpointId: applied.id },
+        },
       }
     })
+  }
+
+  /**
+   * Compaction hook: what the checkpoint keeps (CLAUDE_UNDELIVERED_METADATA_KEY) when only Claude's
+   * own turns are summarized: this chat's Claude session, and the messages Claude Code hasn't been
+   * given. Undefined when another model answered since Claude's last reply, an earlier foreign
+   * checkpoint wasn't handed off yet, or the chat has no Claude session.
+   */
+  undeliveredCheckpointRecord(profileId: string, sessionID: string, messages: readonly any[]):
+    { profileId: string; claudeSessionId: string; messages: UndeliveredMessage[] } | undefined {
+    const claudeSessionId = this.getStoredClaudeSessionId(profileId, sessionID)
+    if (!claudeSessionId || hasUnseenForeignAssistantHistory(messages as any, profileId)) return undefined
+    const foreign = findForeignCheckpoint(messages, profileId)
+    if (foreign && !this.isCheckpointHandled(profileId, sessionID, foreign.replace(/[^A-Za-z0-9_-]/g, "_"))) return undefined
+    const given = this.givenToClaude(profileId, sessionID)
+    const steered = this.sessions.get(this.sessionKey(profileId, sessionID))?.steeredMessages
+    const pending = undeliveredForClaude(messages, profileId, (id) => given.has(id) || Boolean(steered?.has(id)))
+    return { profileId, claudeSessionId, messages: undeliveredRecord(pending) }
+  }
+
+  /**
+   * The Claude session a checkpoint's compaction hook recorded as the only one summarized (see
+   * CLAUDE_UNDELIVERED_METADATA_KEY), when it is still this chat's: a reset or another session since
+   * makes it foreign.
+   */
+  private recordedOwner(profileId: string, sessionID: string, metadata: any): string | undefined {
+    const record = metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY]
+    if (record?.profileId !== profileId || typeof record.claudeSessionId !== "string" || !record.claudeSessionId) return undefined
+    return record.claudeSessionId === this.getStoredClaudeSessionId(profileId, sessionID) ? record.claudeSessionId : undefined
   }
 
   annotateOwnedCheckpoint(profileId: string, sessionID: string, messages: any[]): void {
@@ -2542,7 +2719,11 @@ export class ClaudeBridgeManager {
     if (!id || !text?.trim() || (isCliSlashCommand(text) && parseSideQuestion(text) === null)) return false
     for (const profile of this.profileList) {
       const turn = this.relayTurns.get(relayKey(profile.id, sessionID))
-      if (turn?.steer(id, text)) return true
+      if (turn?.steer(id, text)) {
+        // Written to the running Claude Code (a /btw is answered beside it and is no message).
+        if (parseSideQuestion(text) === null) this.markGivenToClaude(profile.id, sessionID, [id])
+        return true
+      }
     }
     return false
   }
@@ -2827,6 +3008,7 @@ export class ClaudeBridgeManager {
       this.clearStoredClaudeSessionId(profile, sessionID)
       this.clearSettings(profile, sessionID)
       this.forgetOwnedSummaries(profile, sessionID)
+      this.forgetGiven(profile, sessionID)
       this.sessions.delete(this.sessionKey(profile.id, sessionID))
       removeRelayMcpConfig(sessionID, profile.configDir)
       removeAttachments(profile.configDir, sessionID)
@@ -3100,6 +3282,8 @@ export class ClaudeBridgeManager {
         const wakeOnly = rawTail.length > 0 && rawTail.every(isWakeMessage)
         const promptMessages = wakeOnly ? rawPrompt : rawPrompt.filter((m: any) => !isWakeMessage(m))
         let turnPrompt = promptMessages
+        /** Earlier user messages Claude Code hasn't been given, sent ahead of this turn's (resumed only). */
+        let catchUp: any[] = []
 
         if (requestKind === "compaction") {
           // Claude Code keeps the full context in its own resumable session and compacts it
@@ -3197,6 +3381,19 @@ export class ClaudeBridgeManager {
           )
           const tailUsers = promptMessages.slice(lastBoundary + 1).filter((message) => message.role === "user")
           const newUsers = tailUsers.filter((message) => !session.steeredMessages?.has(taggedUserId(message) ?? ""))
+          if (requestKind === "primary") {
+            // Earlier messages Claude Code hasn't been given: answered locally (a usage limit), or
+            // left before a local notice, or kept on the checkpoint that summarized them.
+            const given = bridge.givenToClaude(activeProfile.id, sessionID)
+            const inTurn = new Set(tailUsers.map((message) => taggedUserId(message) ?? (message as any).id))
+            const skip = (id: string) => given.has(id) || inTurn.has(id) || Boolean(session.steeredMessages?.has(id))
+            const inPrompt = new Set(promptMessages.map((message) => taggedUserId(message) ?? (message as any).id).filter(Boolean))
+            const checkpoint = promptMessages.findLast(isCheckpointMessage)
+            const folded = checkpointUndelivered(checkpoint, activeProfile.id, bridge.getStoredClaudeSessionId(activeProfile.id, sessionID))
+              .filter((entry) => !skip(entry.id) && !inPrompt.has(entry.id))
+              .map((entry) => ({ role: "user", content: [{ type: "text", text: entry.text }], providerOptions: { claudeMultiuser: { messageId: entry.id } } }))
+            catchUp = [...folded, ...undeliveredForClaude(promptMessages, activeProfile.id, skip)]
+          }
           // Given to Claude Code from here on: a compaction that ends with them still counts as seen.
           if (requestKind === "primary") {
             const delivered = (session.deliveredUsers ??= new Set())
@@ -3212,7 +3409,7 @@ export class ClaudeBridgeManager {
             turnPrompt = [...promptMessages.slice(0, lastBoundary + 1), {
               role: "user", content: newUsers.flatMap((message) => message.content),
             }]
-          } else if (userId && session.steeredMessages?.has(userId)) {
+          } else if (userId && session.steeredMessages?.has(userId) && !catchUp.length) {
             return {
               stream: new ReadableStream<LanguageModelV3StreamPart>({
                 start(controller) {
@@ -3238,6 +3435,29 @@ export class ClaudeBridgeManager {
         // A handoff starts a new Claude session; the stored one is kept until the new one's id
         // arrives (it replaces it), so a handoff that fails early loses nothing.
         if (resumeSessionId && needsHandoff) resumeSessionId = null
+
+        // Resuming, Claude gets only this turn's message: what it hasn't had yet goes first, in order.
+        // A new session gets the whole history instead (see buildClaudePrompt).
+        const lastTurnMessage = turnPrompt.at(-1)
+        if (resumeSessionId && catchUp.length && lastTurnMessage?.role === "user") {
+          const content = (message: any) => (Array.isArray(message.content) ? message.content : [{ type: "text", text: String(message.content ?? "") }])
+          turnPrompt = [...turnPrompt.slice(0, -1), {
+            ...lastTurnMessage,
+            content: [...catchUp.flatMap(content), ...content(lastTurnMessage)],
+          } as LanguageModelV3Prompt[number]]
+        } else {
+          catchUp = []
+        }
+        // The user messages this turn hands to Claude Code (recorded as given when it does).
+        const givenNow: (string | undefined)[] = ephemeral
+          ? []
+          : resumeSessionId
+            ? [...catchUp, ...promptMessages.slice(promptMessages.findLastIndex((message) =>
+                message.role === "assistant" || message.role === "tool" || isCheckpointMessage(message)) + 1)]
+              .filter((message) => message.role === "user")
+              .map((message) => taggedUserId(message) ?? (message as any).id)
+            : promptMessages.filter((message) => message.role === "user").map((message) => taggedUserId(message) ?? (message as any).id)
+        const handToClaude = () => bridge.markGivenToClaude(activeProfile.id, sessionID, givenNow)
 
         const startup = new AbortController()
         if (!ephemeral) {
@@ -3418,6 +3638,7 @@ export class ClaudeBridgeManager {
           // is still running (and keeps the background work alive).
           if (parkedTurn?.parked && !needsHandoff && parkedTurn.spawnKey === spawnKey && parkedTurn.acceptsMode(liveSettings.mode)) {
             if (session.starting === startup) session.starting = undefined
+            handToClaude()
             return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings, compactInPlace) }
           }
           // A change that needs a new process would stop the background work running now: the
@@ -3437,6 +3658,7 @@ export class ClaudeBridgeManager {
             if (keep && bridge.relayTurns.get(key) === parkedTurn && parkedTurn.parked) {
               session.keptProcess = parkedTurn
               if (session.starting === startup) session.starting = undefined
+              handToClaude()
               return {
                 stream: withLeadingNotice(
                   parkedTurn.resumeParked(promptText, options.abortSignal, options, {
@@ -3479,6 +3701,7 @@ export class ClaudeBridgeManager {
 
         const relayActive = relayConfigPath !== null
         if (session.starting === startup) session.starting = undefined
+        handToClaude()
 
         const host = new ClaudeSessionHost({
           bridge,
