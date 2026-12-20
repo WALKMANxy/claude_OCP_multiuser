@@ -758,22 +758,33 @@ export function buildCompactionSummary(
     while (lastUserIdx >= 0 && conversational[lastUserIdx].role !== "user") lastUserIdx--
     if (lastUserIdx >= 0) history = conversational.slice(0, lastUserIdx)
   }
+  // An earlier checkpoint is the summary of what came before it, not a user message: its
+  // objective carries over and the newest part of its context is kept (no summary inside a summary).
+  const previous = previousDigest(history.findLast(isCheckpointMessage))
   const turns = history
-    .filter((m) => !isAnyLocalStatus(m))
+    .filter((m) => !isAnyLocalStatus(m) && !isCheckpointMessage(m))
     .map((m) => ({ role: m.role as string, text: plainMessageText(m) }))
     .filter((t) => t.text)
   const users = turns.filter((t) => t.role === "user")
-  const objective = users[0] ? oneLine(users[0].text, 300) : "(none)"
-  const latest = users.length > 0 ? oneLine(users[users.length - 1].text, 300) : "(none)"
+  const objective = previous?.objective ?? (users[0] ? oneLine(users[0].text, 300) : "(none)")
+  const latest = users.length > 0 ? oneLine(users[users.length - 1].text, 300) : (previous?.active ?? "(none)")
   const lines = turns.map((t) => `${t.role === "user" ? "[User]" : "[Assistant]"}: ${t.text}`)
+  // At most a quarter of the room for the earlier summary: the new turns come first.
+  const earlierRoom = previous?.context ? Math.floor(maxChars / 4) : 0
   const kept: string[] = []
   let total = 0
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].length > maxChars ? `${lines[i].slice(0, maxChars)}${HANDOFF_TRUNCATION_MARKER}` : lines[i]
-    if (kept.length > 0 && total + line.length + 2 > maxChars) break
+    if (kept.length > 0 && total + line.length + 2 > maxChars - earlierRoom) break
     kept.unshift(line)
     total += line.length + 2
   }
+  const earlierBudget = Math.max(0, maxChars - total - 64)
+  const earlier = previous?.context && earlierBudget > 200
+    ? previous.context.length > earlierBudget
+      ? `[...]${previous.context.slice(previous.context.length - earlierBudget)}`
+      : previous.context
+    : undefined
   return [
     "## Objective",
     `- ${objective}`,
@@ -802,8 +813,28 @@ export function buildCompactionSummary(
     "",
     "## Important Context",
     `- ${COMPACTION_NOTE}`,
-    ...(kept.length > 0 ? ["", ...kept] : []),
+    ...(earlier ? ["", "### Earlier (from the previous summary)", earlier] : []),
+    ...(kept.length > 0 ? ["", ...(earlier ? ["### Since the previous summary"] : []), ...kept] : []),
   ].join("\n")
+}
+
+/**
+ * The parts of an earlier checkpoint's digest that carry over into the next one: its objective
+ * (unless it is itself a nested checkpoint, as digests before 0.5.1 made), its active request and
+ * the context after the note. Undefined for no checkpoint or one another model wrote in another form.
+ */
+function previousDigest(checkpoint: any): { objective?: string; active?: string; context?: string } | undefined {
+  if (!checkpoint) return undefined
+  const text = plainMessageText(checkpoint)
+  const summary = text.includes("<summary>") ? checkpointSummaryText(text) : text
+  const section = (name: string) => new RegExp(`^${name}\\n- (.*)$`, "m").exec(summary)?.[1]?.trim()
+  const usable = (value: string | undefined) =>
+    value && value !== "(none)" && !value.includes("<conversation-checkpoint>") && !value.startsWith("(see ") ? value : undefined
+  const noteAt = summary.indexOf(COMPACTION_NOTE)
+  const context = (noteAt >= 0 ? summary.slice(noteAt + COMPACTION_NOTE.length) : summary.split(/^## Important Context$/m)[1] ?? "")
+    .replace(/^### (Earlier \(from the previous summary\)|Since the previous summary)$/gm, "")
+    .trim()
+  return { objective: usable(section("## Objective")), active: usable(section("### Active")), context: context || undefined }
 }
 
 function loadSessionMap(configDir: string): Record<string, string> {
