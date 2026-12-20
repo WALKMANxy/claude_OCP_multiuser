@@ -285,6 +285,40 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     }
   })
 
+  test("registers the subagents tool, listing the calling chat's children; keeps one another plugin registered", async () => {
+    const harness = createHarness({ homeDir: tempRoot })
+    const tools = new Map<string, any>()
+    const editor = { get: (id: string) => tools.get(id), add: (tool: any) => tools.set(tool.name, tool) }
+    harness.mockCtx.tool = { transform: async (cb: (e: any) => void) => (cb(editor), { dispose: async () => {} }) }
+    const asked: any[] = []
+    harness.mockCtx.session.list = async (input: any) => {
+      asked.push(input)
+      return { data: [{ id: "ses_child", title: "Review BMW", agent: "general", time: { created: Date.now() - 5000, busy: Date.now() - 5000 } }], cursor: {} }
+    }
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const tool = tools.get("subagents")
+      expect(tool).toBeDefined()
+      const result = await tool.execute({}, { sessionID: "ses_parent" })
+      expect(asked[0]).toMatchObject({ parentID: "ses_parent" })
+      expect(result.content).toContain("[running] Review BMW")
+    } finally {
+      await cleanup?.()
+    }
+    // Already there (the Codex plugin's): left as it is.
+    const other = { name: "subagents", description: "theirs" }
+    tools.set("subagents", other)
+    const second = createHarness({ homeDir: tempRoot })
+    second.mockCtx.tool = harness.mockCtx.tool
+    second.mockCtx.session.list = harness.mockCtx.session.list
+    const cleanup2 = await plugin.setup(second.mockCtx)
+    try {
+      expect(tools.get("subagents")).toBe(other)
+    } finally {
+      await cleanup2?.()
+    }
+  })
+
   test("the model picker lists what the profile's Claude Code offers, once it has answered", async () => {
     mkdirSync(join(tempRoot, ".claude1"), { recursive: true })
     let answer!: (models: any) => void

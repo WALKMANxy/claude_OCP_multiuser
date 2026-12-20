@@ -1,5 +1,6 @@
 import * as childProcess from "node:child_process"
 import { CLAUDE_APPROVAL_ACTIONS, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
+import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
 import { redactSecrets } from "./debug-stream.js"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
@@ -534,6 +535,26 @@ export default Plugin.define({
           })) as any,
         )
         void ctx.agent.reload?.().catch(() => {})
+      } catch {}
+    }
+    // `subagents`: the chat's subagent sessions and their state, for any model. The Codex and
+    // Antigravity plugins may register the same tool: the first one registered is kept.
+    if (typeof ctx.tool?.transform === "function" && typeof ctx.session?.list === "function") {
+      try {
+        hookRegs.push(
+          (await ctx.tool.transform((editor) => {
+            if (editor.get(SUBAGENTS_TOOL_NAME)) return
+            editor.add({
+              name: SUBAGENTS_TOOL_NAME,
+              description: SUBAGENTS_TOOL_DESCRIPTION,
+              input: SUBAGENTS_TOOL_INPUT as any,
+              execute: async (input: any, context) => {
+                const entries = await listSubagents((query) => ctx.session.list(query as any), String(context.sessionID))
+                return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only)) }
+              },
+            })
+          })) as any,
+        )
       } catch {}
     }
     hookRegs.push(
