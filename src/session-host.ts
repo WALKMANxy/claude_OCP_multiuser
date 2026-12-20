@@ -73,6 +73,8 @@ export interface SessionHostLaunch {
   readonly cliArgs: string[]
   readonly env: NodeJS.ProcessEnv
   readonly promptText: string
+  /** The OpenCode IDs of the user messages promptText hands over: recorded as given once written. */
+  readonly givenIds: readonly string[]
   readonly compactFirst: boolean
   readonly toCompact: string | undefined
   readonly compactPath: string | undefined
@@ -111,6 +113,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   compactTimer: ReturnType<typeof setTimeout> | undefined
   /** The message a parked process gets once its compaction ends (see resumeParked). */
   compactPrompt: string | undefined
+  /** The message IDs that message carries (see markGiven). */
+  compactIds: readonly string[] | undefined
   /** The rate-limit snapshot this turn's own process reported last. */
   turnRateLimit: ClaudeRateLimitSnapshot | null = null
   resultGraceTimer: ReturnType<typeof setTimeout> | undefined
@@ -280,12 +284,22 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     return this.wakeRequested
   }
 
+  /**
+   * Records user messages as given to Claude Code (the delivery record the next turns' catch-up
+   * reads): called right after they are written to its input, never before.
+   */
+  markGiven(ids: readonly string[]): void {
+    if (this.ctx.ephemeral || ids.length === 0) return
+    this.ctx.bridge.markGivenToClaude(this.ctx.activeProfile.id, this.ctx.sessionID, ids)
+  }
+
   resumeParked(
     userText: string | undefined,
     abortSignal: AbortSignal | undefined,
     stepOptions: LanguageModelV3CallOptions,
     settings?: { readonly model: string; readonly mode?: string },
     compact?: { readonly checkpoint: string; readonly path: string; readonly first: boolean },
+    givenIds: readonly string[] = [],
   ): ReadableStream<LanguageModelV3StreamPart> {
     const { localStatusMeta, liveSettings, bridge, session } = this.ctx
     let owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>
@@ -358,10 +372,12 @@ export class ClaudeSessionHost implements RelayTurnHandle {
               this.promptSent = false
               this.sawCompactBoundary = false
               this.compactPrompt = userText
+              this.compactIds = givenIds
               this.compactTimer = setTimeout(() => this.serial(() => this.sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), bridge.compactWaitMs)
               this.compactTimer.unref?.()
             } else {
               this.child.stdin.write(userInputLine(userText), "utf8")
+              this.markGiven(givenIds)
             }
             if (compact) {
               // Sending /compact spends the attempt, even if Claude later fails (as at spawn).
@@ -736,6 +752,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(path, checkpoint))
       }
       if (!ephemeral) bridge.openToolUses.delete(relayKey(activeProfile.id, sessionID))
+      // Written with the spawn; after /compact, once it is sent (sendAfterCompaction).
+      if (!compactFirst) host.markGiven(host.ctx.givenIds)
     } catch (err) {
       const errObj = err instanceof Error ? err : new Error(String(err))
       session.lastError = errObj.message
@@ -1266,8 +1284,10 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     try {
       if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
       this.child.stdin.write(userInputLine(promptText), "utf8")
+      this.markGiven(this.compactIds ?? this.ctx.givenIds)
       this.promptSent = true
       this.compactPrompt = undefined
+      this.compactIds = undefined
       this.armSilence()
     } catch {
       this.failCompaction("Claude Code closed its input before your message could be sent.")

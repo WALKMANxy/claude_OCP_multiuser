@@ -642,26 +642,36 @@ export function undeliveredForClaude(
   })
 }
 
-/** What a checkpoint keeps of the messages Claude Code wasn't given: text only, newest kept within the limits. */
-export function undeliveredRecord(messages: readonly any[]): UndeliveredMessage[] {
+/**
+ * What a checkpoint keeps of the messages Claude Code wasn't given (text only, oldest first), with
+ * `earlier` (an earlier checkpoint's, still not given) ahead of them. Undefined when they don't all
+ * fit the limits: then the checkpoint can't stand in for them, and isn't claimed as Claude's own.
+ */
+export function undeliveredRecord(messages: readonly any[], earlier: readonly UndeliveredMessage[] = []): UndeliveredMessage[] | undefined {
   const out: UndeliveredMessage[] = []
-  let chars = 0
-  for (const message of [...messages].reverse()) {
+  const seen = new Set<string>()
+  for (const entry of earlier) {
+    if (seen.has(entry.id)) continue
+    seen.add(entry.id)
+    out.push(entry)
+  }
+  for (const message of messages) {
     const id = typeof message.id === "string" ? message.id : taggedUserId(message)
     const parts = Array.isArray(message.content) ? message.content : []
     const files = parts.filter((part: any) => part?.type === "file").length
     const text = [plainMessageText(message), ...(files ? [`[${files} attached file(s) not available after the compaction]`] : [])].filter(Boolean).join("\n")
-    if (!id || !text) continue
-    if (out.length >= MAX_UNDELIVERED_MESSAGES || (out.length > 0 && chars + text.length > MAX_UNDELIVERED_CHARS)) break
-    out.unshift({ id, text: text.slice(0, MAX_UNDELIVERED_CHARS) })
-    chars += text.length
+    if (!id || !text || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, text })
   }
-  return out
+  const chars = out.reduce((sum, entry) => sum + entry.text.length, 0)
+  return out.length > MAX_UNDELIVERED_MESSAGES || chars > MAX_UNDELIVERED_CHARS ? undefined : out
 }
 
 /** The messages a checkpoint recorded as not given to Claude Code, for this profile and Claude session. */
 export function checkpointUndelivered(checkpoint: any, profileId: string, claudeSessionId: string | null): UndeliveredMessage[] {
-  const record = checkpoint?.metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY]
+  // In the model call, as the context hook passes it on (message metadata doesn't get there).
+  const record = checkpoint?.providerOptions?.claudeMultiuser?.undelivered ?? checkpoint?.metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY]
   if (!record || record.profileId !== profileId || !claudeSessionId || record.claudeSessionId !== claudeSessionId) return []
   return Array.isArray(record.messages)
     ? record.messages.filter((m: any) => m && typeof m.id === "string" && typeof m.text === "string" && m.text)
@@ -2194,7 +2204,10 @@ export class ClaudeBridgeManager {
         message?.type === "compaction" && message.status === "completed",
       )
       if (!applied?.id || typeof applied.summary !== "string" || applied.summary.trim() !== summary) return
-      const owner = applied.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
+      // An owner from before a reset (another Claude session since) is no longer this chat's.
+      const marked = applied.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]
+      const current = profileId ? this.getStoredClaudeSessionId(profileId, sessionID) : null
+      const owner = marked && (!current || marked.claudeSessionId === current) ? marked : undefined
       const recorded = profileId ? this.recordedOwner(profileId, sessionID, applied.metadata) : undefined
       if (!owner && !recorded) return
       messages[index] = {
@@ -2220,12 +2233,18 @@ export class ClaudeBridgeManager {
     { profileId: string; claudeSessionId: string; messages: UndeliveredMessage[] } | undefined {
     const claudeSessionId = this.getStoredClaudeSessionId(profileId, sessionID)
     if (!claudeSessionId || hasUnseenForeignAssistantHistory(messages as any, profileId)) return undefined
-    const foreign = findForeignCheckpoint(messages, profileId)
+    // An earlier checkpoint is Claude's own when this hook recorded it so (in OpenCode's record of it).
+    const previous = messages.findLast(isCheckpointMessage)
+    const foreign = previous && this.recordedOwner(profileId, sessionID, previous.metadata) ? undefined : findForeignCheckpoint(messages, profileId)
     if (foreign && !this.isCheckpointHandled(profileId, sessionID, foreign.replace(/[^A-Za-z0-9_-]/g, "_"))) return undefined
     const given = this.givenToClaude(profileId, sessionID)
     const steered = this.sessions.get(this.sessionKey(profileId, sessionID))?.steeredMessages
-    const pending = undeliveredForClaude(messages, profileId, (id) => given.has(id) || Boolean(steered?.has(id)))
-    return { profileId, claudeSessionId, messages: undeliveredRecord(pending) }
+    const isGiven = (id: string) => given.has(id) || Boolean(steered?.has(id))
+    const pending = undeliveredForClaude(messages, profileId, isGiven)
+    // A compaction after an earlier one: what that one kept and Claude still hasn't had carries over.
+    const earlier = checkpointUndelivered(messages.findLast(isCheckpointMessage), profileId, claudeSessionId).filter((entry) => !isGiven(entry.id))
+    const kept = undeliveredRecord(pending, earlier)
+    return kept ? { profileId, claudeSessionId, messages: kept } : undefined
   }
 
   /**
@@ -3315,6 +3334,8 @@ export class ClaudeBridgeManager {
         let turnPrompt = promptMessages
         /** Earlier user messages Claude Code hasn't been given, sent ahead of this turn's (resumed only). */
         let catchUp: any[] = []
+        /** This request's own user messages that go to Claude Code when resumed (default: the latest). */
+        let sentTail: any[] | undefined
 
         if (requestKind === "compaction") {
           // Claude Code keeps the full context in its own resumable session and compacts it
@@ -3411,19 +3432,24 @@ export class ClaudeBridgeManager {
             message.role === "assistant" || message.role === "tool" || isCheckpointMessage(message),
           )
           const tailUsers = promptMessages.slice(lastBoundary + 1).filter((message) => message.role === "user")
-          const newUsers = tailUsers.filter((message) => !session.steeredMessages?.has(taggedUserId(message) ?? ""))
+          const given = requestKind === "primary" ? bridge.givenToClaude(activeProfile.id, sessionID) : new Set<string>()
+          // Already with Claude Code: written into its running turn, or handed over by an earlier
+          // request (one that failed after, or before a restart). Untagged messages can't be told apart.
+          const isGiven = (id: string | undefined) => Boolean(id && (session.steeredMessages?.has(id) || given.has(id)))
+          const newUsers = tailUsers.filter((message) => !isGiven(taggedUserId(message)) && (tailUsers.length === 1 || !isPluginControlMessage(message)))
           if (requestKind === "primary") {
             // Earlier messages Claude Code hasn't been given: answered locally (a usage limit), or
-            // left before a local notice, or kept on the checkpoint that summarized them.
-            const given = bridge.givenToClaude(activeProfile.id, sessionID)
+            // left before a local notice, or kept on the checkpoint that summarized them. A slash
+            // command among them isn't run again later, and would be one again at the front.
             const inTurn = new Set(tailUsers.map((message) => taggedUserId(message) ?? (message as any).id))
-            const skip = (id: string) => given.has(id) || inTurn.has(id) || Boolean(session.steeredMessages?.has(id))
+            const skip = (id: string) => isGiven(id) || inTurn.has(id)
             const inPrompt = new Set(promptMessages.map((message) => taggedUserId(message) ?? (message as any).id).filter(Boolean))
             const checkpoint = promptMessages.findLast(isCheckpointMessage)
             const folded = checkpointUndelivered(checkpoint, activeProfile.id, bridge.getStoredClaudeSessionId(activeProfile.id, sessionID))
               .filter((entry) => !skip(entry.id) && !inPrompt.has(entry.id))
               .map((entry) => ({ role: "user", content: [{ type: "text", text: entry.text }], providerOptions: { claudeMultiuser: { messageId: entry.id } } }))
             catchUp = [...folded, ...undeliveredForClaude(promptMessages, activeProfile.id, skip)]
+              .filter((message) => !plainMessageText(message).trimStart().startsWith("/"))
           }
           // Given to Claude Code from here on: a compaction that ends with them still counts as seen.
           if (requestKind === "primary") {
@@ -3440,8 +3466,11 @@ export class ClaudeBridgeManager {
             turnPrompt = [...promptMessages.slice(0, lastBoundary + 1), {
               role: "user", content: newUsers.flatMap((message) => message.content),
             }]
-          } else if (userId && session.steeredMessages?.has(userId) && !catchUp.length) {
-            return {
+            sentTail = newUsers
+          } else if (userId && session.steeredMessages?.has(userId)) {
+            // Claude Code has this one already: only what it hasn't had goes (or nothing).
+            sentTail = []
+            if (!catchUp.length) return {
               stream: new ReadableStream<LanguageModelV3StreamPart>({
                 start(controller) {
                   controller.enqueue({ type: "stream-start", warnings: [] })
@@ -3470,25 +3499,26 @@ export class ClaudeBridgeManager {
         // Resuming, Claude gets only this turn's message: what it hasn't had yet goes first, in order.
         // A new session gets the whole history instead (see buildClaudePrompt).
         const lastTurnMessage = turnPrompt.at(-1)
-        if (resumeSessionId && catchUp.length && lastTurnMessage?.role === "user") {
+        sentTail ??= lastTurnMessage?.role === "user" ? [lastTurnMessage] : []
+        // A CLI command (/compact) stays a command: what Claude hasn't had waits for the next turn.
+        const isCommand = lastTurnMessage?.role === "user" && sentTail.length > 0 && plainMessageText(lastTurnMessage).trimStart().startsWith("/")
+        if (resumeSessionId && catchUp.length && lastTurnMessage?.role === "user" && !isCommand) {
           const content = (message: any) => (Array.isArray(message.content) ? message.content : [{ type: "text", text: String(message.content ?? "") }])
           turnPrompt = [...turnPrompt.slice(0, -1), {
             ...lastTurnMessage,
-            content: [...catchUp.flatMap(content), ...content(lastTurnMessage)],
+            // The latest message already written to Claude Code's running turn isn't sent again.
+            content: [...catchUp.flatMap(content), ...(sentTail.length ? content(lastTurnMessage) : [])],
           } as LanguageModelV3Prompt[number]]
         } else {
           catchUp = []
         }
-        // The user messages this turn hands to Claude Code (recorded as given when it does).
-        const givenNow: (string | undefined)[] = ephemeral
+        // The user messages this turn hands to Claude Code: recorded as given only once written
+        // to it (see SessionHost), so a turn that fails first leaves them to the next one.
+        const givenNow: string[] = ephemeral
           ? []
-          : resumeSessionId
-            ? [...catchUp, ...promptMessages.slice(promptMessages.findLastIndex((message) =>
-                message.role === "assistant" || message.role === "tool" || isCheckpointMessage(message)) + 1)]
-              .filter((message) => message.role === "user")
+          : (resumeSessionId ? [...catchUp, ...sentTail] : promptMessages.filter((message) => message.role === "user"))
               .map((message) => taggedUserId(message) ?? (message as any).id)
-            : promptMessages.filter((message) => message.role === "user").map((message) => taggedUserId(message) ?? (message as any).id)
-        const handToClaude = () => bridge.markGivenToClaude(activeProfile.id, sessionID, givenNow)
+              .filter((id): id is string => typeof id === "string" && id.length > 0)
 
         const startup = new AbortController()
         if (!ephemeral) {
@@ -3669,8 +3699,7 @@ export class ClaudeBridgeManager {
           // is still running (and keeps the background work alive).
           if (parkedTurn?.parked && !needsHandoff && parkedTurn.spawnKey === spawnKey && parkedTurn.acceptsMode(liveSettings.mode)) {
             if (session.starting === startup) session.starting = undefined
-            handToClaude()
-            return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings, compactInPlace) }
+            return { stream: parkedTurn.resumeParked(promptText, options.abortSignal, options, liveSettings, compactInPlace, givenNow) }
           }
           // A change that needs a new process would stop the background work running now: the
           // user decides (once per process). Kept, the request goes to it with its own settings.
@@ -3689,13 +3718,12 @@ export class ClaudeBridgeManager {
             if (keep && bridge.relayTurns.get(key) === parkedTurn && parkedTurn.parked) {
               session.keptProcess = parkedTurn
               if (session.starting === startup) session.starting = undefined
-              handToClaude()
               return {
                 stream: withLeadingNotice(
                   parkedTurn.resumeParked(promptText, options.abortSignal, options, {
                     model: liveSettings.model,
                     mode: liveSettings.mode,
-                  }, compactInPlace),
+                  }, compactInPlace, givenNow),
                   `kept-${randomUUID()}`,
                   KEPT_PROCESS_NOTICE,
                   localStatusMeta,
@@ -3732,7 +3760,6 @@ export class ClaudeBridgeManager {
 
         const relayActive = relayConfigPath !== null
         if (session.starting === startup) session.starting = undefined
-        handToClaude()
 
         const host = new ClaudeSessionHost({
           bridge,
@@ -3749,6 +3776,7 @@ export class ClaudeBridgeManager {
           cliArgs,
           env,
           promptText,
+          givenIds: givenNow,
           compactFirst,
           toCompact,
           compactPath,

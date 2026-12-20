@@ -619,9 +619,19 @@ export default Plugin.define({
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )
           bridge.annotateOwnedCheckpoint(profileId, input.sessionID, input.messages as any[])
+          // A message's metadata doesn't reach the model call: what a checkpoint recorded as not
+          // given to Claude Code goes with it here (read by doStream), as the message IDs do.
           input.messages = input.messages.map((message) => message.role === "user" && message.id ? {
             ...message,
-            providerMetadata: { ...message.providerMetadata, claudeMultiuser: { messageId: message.id } },
+            providerMetadata: {
+              ...message.providerMetadata,
+              claudeMultiuser: {
+                messageId: message.id,
+                ...((message as any).metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY] && isCheckpointMessage(message)
+                  ? { undelivered: (message as any).metadata[CLAUDE_UNDELIVERED_METADATA_KEY] }
+                  : {}),
+              },
+            },
           } : message)
           const latestUser = input.messages.findLast((message) => message.role === "user")?.id
           if (latestUser) latestUserBySession.set(input.sessionID, latestUser)

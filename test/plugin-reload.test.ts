@@ -280,6 +280,8 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       }
       await [...harness.activeHooks.values()].find((item) => item.name === "context")!.fn(context)
       expect(context.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      // Metadata doesn't reach the model call: the record goes on as provider metadata.
+      expect(context.messages[0].providerMetadata.claudeMultiuser).toEqual({ messageId: "msg_cp", undelivered: record })
     } finally {
       await cleanup?.()
     }

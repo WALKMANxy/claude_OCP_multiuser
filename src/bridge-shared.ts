@@ -126,6 +126,8 @@ export interface RelayTurnHandle {
     options: LanguageModelV3CallOptions,
     settings?: { readonly model: string; readonly mode?: string },
     compact?: { readonly checkpoint: string; readonly path: string; readonly first: boolean },
+    /** The OpenCode IDs of the user messages in `userText`: recorded as given once it is written. */
+    givenIds?: readonly string[],
   ): ReadableStream<LanguageModelV3StreamPart>
 
   /**
