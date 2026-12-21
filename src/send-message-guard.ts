@@ -7,7 +7,7 @@
 // (crossSessionInbound), and ListAgents, which lists those sessions, is turned off.
 
 import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs"
-import { isAbsolute, relative } from "node:path"
+import { basename, isAbsolute, relative } from "node:path"
 
 /** Transcripts beyond this are read only from their end (recent subagents are what matter). */
 const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
@@ -19,12 +19,17 @@ export const SEND_MESSAGE_DENIED = [
   "To message another OpenCode session of this project, use mcp__oc__session_send. Claude Code sessions outside OpenCode can't be reached from here.",
 ].join(" ")
 
-/** Names and agent IDs of the subagents a transcript started (its Agent/Task calls and results). */
+/**
+ * Agent IDs and names of the subagents a transcript started: the ID Claude Code recorded in the
+ * structured result of an Agent/Task call, and that call's name. Text is never searched for IDs,
+ * so one quoted in a message or a file doesn't count.
+ */
 export function ownSubagentRefs(transcript: string): Set<string> {
   const refs = new Set<string>()
-  for (const match of transcript.matchAll(/agentId:\s*(a[0-9a-f]{16})/gi)) refs.add(match[1].toLowerCase())
+  /** Agent/Task calls by tool use ID, with the name the subagent was given. */
+  const calls = new Map<string, string | undefined>()
   for (const line of transcript.split("\n")) {
-    if (!line.includes("tool_use") || !/"name":"(Agent|Task)"/.test(line)) continue
+    if (!line.includes('"tool_use')) continue
     let entry: any
     try {
       entry = JSON.parse(line)
@@ -34,9 +39,16 @@ export function ownSubagentRefs(transcript: string): Set<string> {
     const content = entry?.message?.content
     if (!Array.isArray(content)) continue
     for (const block of content) {
-      if (block?.type !== "tool_use" || (block.name !== "Agent" && block.name !== "Task")) continue
-      const name = block.input?.name
-      if (typeof name === "string" && name.trim()) refs.add(name.trim().toLowerCase())
+      if (entry.type === "assistant" && block?.type === "tool_use" && typeof block.id === "string" && (block.name === "Agent" || block.name === "Task")) {
+        const name = block.input?.name
+        calls.set(block.id, typeof name === "string" && name.trim() ? name.trim().toLowerCase() : undefined)
+      } else if (entry.type === "user" && block?.type === "tool_result" && calls.has(block.tool_use_id)) {
+        const agentId = entry.toolUseResult?.agentId
+        if (typeof agentId !== "string" || !agentId) continue
+        refs.add(agentId.toLowerCase())
+        const name = calls.get(block.tool_use_id)
+        if (name) refs.add(name)
+      }
     }
   }
   return refs
@@ -86,11 +98,21 @@ const DENY = {
  * subagent the chat's own transcript started (its agent ID or the name it was given); anything
  * else, a malformed request or a failure is denied.
  */
-export function sendMessageVerdict(body: any, transcript: (path: unknown) => string | undefined): Record<string, unknown> {
+export function sendMessageVerdict(
+  body: any,
+  /** The Claude Code session of the chat whose token the request carried. */
+  claudeSessionId: string | null | undefined,
+  transcript: (path: unknown) => string | undefined,
+): Record<string, unknown> {
   try {
     if (body?.tool_name !== SEND_MESSAGE_TOOL) return body && typeof body === "object" && typeof body.tool_name === "string" ? {} : DENY
     const to = String(body?.tool_input?.to ?? "").trim()
     if (!to) return DENY
+    // A background subagent writing to its own chat.
+    if (to === "main" && typeof body.agent_id === "string" && body.agent_id) return {}
+    // Only the chat's own transcript says which subagents are its own.
+    if (!claudeSessionId || body.session_id !== claudeSessionId) return DENY
+    if (typeof body.transcript_path !== "string" || basename(body.transcript_path) !== `${claudeSessionId}.jsonl`) return DENY
     const text = transcript(body?.transcript_path)
     return text && ownSubagentRefs(text).has(to.toLowerCase()) ? {} : DENY
   } catch {

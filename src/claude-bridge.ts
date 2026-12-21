@@ -50,10 +50,12 @@ import {
   steerMessagesAfterResults,
   extractToolResultsFromPrompt,
   relayKey,
+  relayKeySessionID,
   removeAllRelayMcpConfigs,
   removeRelayMcpConfig,
   writeRelayMcpConfig,
   writeClaudeSettings,
+  INBOUND_REFUSED_SETTINGS,
   RELAY_TOOL_PREFIX,
   type RelayToolInfo,
   type RelayToolSnapshot,
@@ -1622,7 +1624,8 @@ export class ClaudeBridgeManager {
       callTool: (key, toolName, args, signal) => this.handleRelayCall(key, toolName, args, signal),
       preToolUse: (key, body) => {
         const profile = this.profiles.get(key.slice(0, key.indexOf("|")))
-        return sendMessageVerdict(body, (path) => (profile ? readTranscript(path, profile.configDir) : undefined))
+        const claudeSessionId = profile ? this.getStoredClaudeSessionId(profile.id, relayKeySessionID(key)) : null
+        return sendMessageVerdict(body, claudeSessionId, (path) => (profile ? readTranscript(path, profile.configDir) : undefined))
       },
     })
     this.spawnFn = options?.spawnFn
@@ -3708,18 +3711,20 @@ export class ClaudeBridgeManager {
           // Claude Code sessions outside OpenCode can't message this chat, and each SendMessage is
           // checked by the plugin first: it only continues the chat's own subagents. Without the
           // check (the relay or the settings file unavailable) SendMessage is off for the process.
-          try {
-            const key = relayKey(activeProfile.id, sessionID)
-            const settingsPath = writeClaudeSettings(
-              sessionID,
-              activeProfile.configDir,
-              relayStarted ? { url: bridge.relay.hookUrlForSession(key), authorization: bridge.relay.authHeaders(key)[0].value } : undefined,
-            )
-            cliArgs.push("--settings", settingsPath)
-            sendMessageGuarded = relayStarted
-          } catch {
-            // The settings file couldn't be written: the turn runs without them.
+          // The file always has the check in it: a running process may read it again.
+          let settings = INBOUND_REFUSED_SETTINGS
+          if (relayStarted) {
+            try {
+              const key = relayKey(activeProfile.id, sessionID)
+              settings = writeClaudeSettings(sessionID, activeProfile.configDir, {
+                url: bridge.relay.hookUrlForSession(key), authorization: bridge.relay.authHeaders(key)[0].value,
+              })
+              sendMessageGuarded = true
+            } catch {
+              // The file couldn't be written: messages from outside are still refused.
+            }
           }
+          cliArgs.push("--settings", settings)
           // The chat's OpenCode session, and what "session" means here (the session tools).
           if (relayedTools.includes(SESSION_SPAWN_TOOL)) {
             cliArgs.push("--append-system-prompt", sessionLinkNote(sessionID, (name) => `${RELAY_TOOL_PREFIX}${name}`, CLAUDE_SESSION_LINK_NOTE))

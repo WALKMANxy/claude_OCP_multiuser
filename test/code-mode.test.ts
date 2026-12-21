@@ -549,6 +549,26 @@ describe("Code Mode turns", () => {
     })
   }
 
+  for (const failure of ["settings", "relay"] as const) {
+    test(`without the SendMessage check (${failure} unavailable) it is off, and outside messages are still refused`, async () => {
+      const { bridge, spawns } = makeBridge()
+      // A folder where the settings file goes makes the write fail.
+      if (failure === "settings") mkdirSync(join(root, ".claude1", "opencode-mcp", "s1.settings.json"), { recursive: true })
+      else (bridge as any).relay.start = async () => { throw new Error("no port") }
+      try {
+        const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+        const step = await lm.doStream({ headers: { "x-opencode-session-id": "s1" }, prompt: [user("go")] } as any)
+        void readAll(step.stream).catch(() => {})
+        await tick()
+        const args = spawns[0]
+        expect(JSON.parse(args[args.indexOf("--settings") + 1])).toEqual({ crossSessionInbound: "refuse" })
+        expect(args[args.indexOf("--disallowedTools") + 1].split(",")).toContain("SendMessage")
+      } finally {
+        bridge.disposeAll()
+      }
+    })
+  }
+
   test("a relayed call ends the step as an OpenCode tool call; the next step returns the result to the same turn", async () => {
     const { bridge, procs, spawns } = makeBridge()
     bridge.updateToolSnapshot("claude1", "s1", TOOLS)

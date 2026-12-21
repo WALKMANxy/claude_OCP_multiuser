@@ -10,38 +10,62 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
+const CLAUDE = "11111111-2222-3333-4444-555555555555"
+const use = (id: string, name: string, input: unknown) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } })
+const result = (id: string, text: string, toolUseResult?: unknown) =>
+  JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text }] }] }, toolUseResult })
+// The shape Claude Code 2.1.348 writes.
 const transcriptLines = [
-  JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Agent", input: { name: "researcher", prompt: "x" } }] } }),
-  JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: [{ type: "text", text: "done\nagentId: a0123456789abcdef (use SendMessage ...)" }] }] } }),
-  JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { name: "not-an-agent" } }] } }),
+  use("t1", "Agent", { name: "researcher", prompt: "x" }),
+  result("t1", "done", { status: "completed", agentId: "a0123456789abcdef" }),
+  use("t2", "Bash", { name: "not-an-agent" }),
+  result("t2", "agentId: afedcba9876543210 (quoted)", { stdout: "agentId: afedcba9876543210", agentId: "abbbbbbbbbbbbbbbb" }),
+  use("t3", "Agent", { name: "never-started", prompt: "x" }),
+  result("t3", "failed", "Error: no such agent type"),
 ].join("\n")
 
-const send = (to: string, transcript_path?: string) => ({ tool_name: "SendMessage", tool_input: { to, message: "hi" }, ...(transcript_path ? { transcript_path } : {}) })
-const denied = (verdict: any) => verdict?.hookSpecificOutput?.permissionDecision === "deny"
+const send = (to: string, transcript_path = `/p/${CLAUDE}.jsonl`, extra = {}) => ({
+  tool_name: "SendMessage", session_id: CLAUDE, transcript_path, tool_input: { to, message: "hi" }, ...extra,
+})
+const verdict = (body: any, read: (path: unknown) => string | undefined, claude: string | null = CLAUDE) => sendMessageVerdict(body, claude, read)
+const denied = (answer: any) => answer?.hookSpecificOutput?.permissionDecision === "deny"
 
 describe("SendMessage guard", () => {
   test("collects the names and agent IDs of the chat's own subagents", () => {
     const refs = ownSubagentRefs(transcriptLines)
     expect(refs.has("researcher")).toBe(true)
     expect(refs.has("a0123456789abcdef")).toBe(true)
-    expect(refs.has("not-an-agent")).toBe(false)
+    // Not from other tools, not from text that quotes an ID, not from a call that started nothing.
+    expect([...refs].sort()).toEqual(["a0123456789abcdef", "researcher"])
   })
 
   test("an agent ID or an own subagent's name runs; anything else is denied", () => {
     const read = () => transcriptLines
-    expect(sendMessageVerdict(send("a0123456789abcdef"), read)).toEqual({})
-    expect(sendMessageVerdict(send("Researcher"), read)).toEqual({})
-    const verdict: any = sendMessageVerdict(send("Garage-logbook builds and test fixes"), read)
-    expect(denied(verdict)).toBe(true)
-    expect(verdict.hookSpecificOutput.permissionDecisionReason).toBe(SEND_MESSAGE_DENIED)
-    expect(denied(sendMessageVerdict(send(""), read))).toBe(true)
+    expect(verdict(send("a0123456789abcdef"), read)).toEqual({})
+    expect(verdict(send("Researcher"), read)).toEqual({})
+    const outside: any = verdict(send("Garage-logbook builds and test fixes"), read)
+    expect(denied(outside)).toBe(true)
+    expect(outside.hookSpecificOutput.permissionDecisionReason).toBe(SEND_MESSAGE_DENIED)
+    expect(denied(verdict(send(""), read))).toBe(true)
     // An agent ID only counts when the chat started that subagent.
-    expect(denied(sendMessageVerdict(send("afedcba9876543210"), read))).toBe(true)
-    expect(denied(sendMessageVerdict(send("a0123456789abcdef"), () => undefined))).toBe(true)
+    expect(denied(verdict(send("afedcba9876543210"), read))).toBe(true)
+    expect(denied(verdict(send("a0123456789abcdef"), () => undefined))).toBe(true)
     // Other tools aren't this hook's business; a malformed request or a failure is denied.
-    expect(sendMessageVerdict({ tool_name: "Bash", tool_input: {} }, read)).toEqual({})
-    expect(denied(sendMessageVerdict(undefined, read))).toBe(true)
-    expect(denied(sendMessageVerdict(send("researcher"), () => { throw new Error("boom") }))).toBe(true)
+    expect(verdict({ tool_name: "Bash", tool_input: {} }, read)).toEqual({})
+    expect(denied(verdict(undefined, read))).toBe(true)
+    expect(denied(verdict(send("researcher"), () => { throw new Error("boom") }))).toBe(true)
+  })
+
+  test("only the chat's own Claude session and transcript count", () => {
+    const read = () => transcriptLines
+    expect(denied(verdict(send("researcher"), read, "99999999-2222-3333-4444-555555555555"))).toBe(true)
+    expect(denied(verdict(send("researcher"), read, null))).toBe(true)
+    expect(denied(verdict(send("researcher", "/p/another-session.jsonl"), read))).toBe(true)
+  })
+
+  test("a background subagent can write to its own chat; the chat itself has no main to reach", () => {
+    expect(verdict(send("main", undefined, { agent_id: "a0123456789abcdef" }), () => undefined)).toEqual({})
+    expect(denied(verdict(send("main"), () => transcriptLines))).toBe(true)
   })
 
   test("reads only transcripts inside the profile's config folder", () => {
@@ -49,13 +73,13 @@ describe("SendMessage guard", () => {
     dirs.push(root)
     const configDir = join(root, "profile")
     mkdirSync(join(configDir, "projects"), { recursive: true })
-    const inside = join(configDir, "projects", "t.jsonl")
-    const outside = join(root, "elsewhere.jsonl")
+    const inside = join(configDir, "projects", `${CLAUDE}.jsonl`)
+    const outside = join(root, `${CLAUDE}.jsonl`)
     writeFileSync(inside, transcriptLines)
     writeFileSync(outside, transcriptLines)
     expect(readTranscript(inside, configDir)).toBe(transcriptLines)
     expect(readTranscript(outside, configDir)).toBeUndefined()
-    expect(readTranscript(join(configDir, "..", "elsewhere.jsonl"), configDir)).toBeUndefined()
+    expect(readTranscript(join(configDir, "..", `${CLAUDE}.jsonl`), configDir)).toBeUndefined()
     expect(readTranscript(undefined, configDir)).toBeUndefined()
     expect(readTranscript(join(configDir, "projects"), configDir)).toBeUndefined()
     // A link inside the folder to a file outside isn't followed out.
@@ -66,8 +90,8 @@ describe("SendMessage guard", () => {
       if (err?.code !== "EPERM") throw err
     }
     // A name known only from a transcript outside the folder isn't trusted.
-    expect(denied(sendMessageVerdict(send("researcher", outside), (p) => readTranscript(p, configDir)))).toBe(true)
-    expect(sendMessageVerdict(send("researcher", inside), (p) => readTranscript(p, configDir))).toEqual({})
+    expect(denied(verdict(send("researcher", outside), (p) => readTranscript(p, configDir)))).toBe(true)
+    expect(verdict(send("researcher", inside), (p) => readTranscript(p, configDir))).toEqual({})
   })
 })
 
