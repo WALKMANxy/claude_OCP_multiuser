@@ -567,7 +567,14 @@ describe("Code Mode turns", () => {
     expect(configPath.startsWith(join(root, ".claude1"))).toBe(true)
     expect(config.mcpServers.oc.headers.Authorization).toMatch(/^Bearer /)
     expect(args).toContain("--allowedTools")
-    expect(args[args.indexOf("--disallowedTools") + 1]).toBe("CronCreate,CronDelete,CronList,ScheduleWakeup,AskUserQuestion")
+    expect(args[args.indexOf("--disallowedTools") + 1]).toBe("CronCreate,CronDelete,CronList,ScheduleWakeup,ListAgents,AskUserQuestion")
+    // Outside Claude Code sessions can't message the chat; SendMessage is checked by the relay.
+    const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"))
+    expect(settings.crossSessionInbound).toBe("refuse")
+    const hook = settings.hooks.PreToolUse[0]
+    expect(hook.matcher).toBe("SendMessage")
+    expect(hook.hooks[0].url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/hook\/claude1%7Cs1$/)
+    expect(hook.hooks[0].headers.Authorization).toBe(config.mcpServers.oc.headers.Authorization)
 
     line(proc, { type: "system", subtype: "init", session_id: "cs-1" })
     text(proc, "Delegating.")

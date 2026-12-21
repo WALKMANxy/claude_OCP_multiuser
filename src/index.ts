@@ -1,6 +1,7 @@
 import * as childProcess from "node:child_process"
 import { CLAUDE_APPROVAL_ACTIONS, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
 import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
+import { blockedSessionTool, insertSessionLinkAsk, sessionLinkTools } from "./session-link.js"
 import { redactSecrets } from "./debug-stream.js"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs"
@@ -527,6 +528,8 @@ export default Plugin.define({
             for (const agent of editor.list()) {
               editor.update(agent.id, (a) => {
                 insertDefaultAsk(a.permissions as any, CLAUDE_APPROVAL_ACTIONS)
+                // Messaging a session the chat isn't linked to asks first (session_send).
+                insertSessionLinkAsk(a.permissions as any)
               })
             }
             // Only now does a model-initiated browser request reach a real prompt (instead of a
@@ -553,6 +556,46 @@ export default Plugin.define({
                 return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only), truncated) }
               },
             })
+          })) as any,
+        )
+      } catch {}
+    }
+    // Session linking (session_spawn, session_send, session_list): for any model. The Codex and
+    // Antigravity plugins register the same tools: the first one registered is kept.
+    if (typeof ctx.tool?.transform === "function" && typeof ctx.session?.create === "function" && typeof ctx.session?.synthetic === "function") {
+      try {
+        const linkTools = sessionLinkTools({
+          get: (sessionID) => ctx.session.get({ sessionID } as any),
+          list: (query) => ctx.session.list(query as any),
+          create: (input) => ctx.session.create(input as any),
+          synthetic: (input) => ctx.session.synthetic(input as any),
+          context: (sessionID) => ctx.session.context({ sessionID } as any),
+          assert: (input) => ctx.permission.assert(input as any),
+        })
+        hookRegs.push(
+          (await ctx.tool.transform((editor) => {
+            for (const tool of linkTools) {
+              if (editor.get(tool.name)) continue
+              editor.add({
+                name: tool.name,
+                description: tool.description,
+                input: tool.input as any,
+                options: tool.options,
+                execute: (input: any, context) => tool.execute(input, context as any),
+              })
+            }
+          })) as any,
+        )
+      } catch {}
+    }
+    // OpenCode's own session create and move, refused when called (also from Code Mode): a new
+    // session goes through session_spawn, which links it to the chat.
+    if (typeof ctx.tool?.hook === "function") {
+      try {
+        hookRegs.push(
+          (await ctx.tool.hook("execute.before", (event) => {
+            const reason = blockedSessionTool(event.tool)
+            if (reason) throw new Error(reason)
           })) as any,
         )
       } catch {}

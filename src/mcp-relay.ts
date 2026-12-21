@@ -32,6 +32,8 @@ export interface McpRelayHandlers {
     args: unknown,
     signal: AbortSignal,
   ) => Promise<McpCallToolResult>
+  /** Claude Code's PreToolUse HTTP hook for the session (POST /hook/<key>): the hook's JSON answer. */
+  readonly preToolUse?: (sessionID: string, body: unknown) => Promise<Record<string, unknown>> | Record<string, unknown>
 }
 
 export function normalizeMcpInputSchema(schema: any): Record<string, any> {
@@ -196,6 +198,14 @@ export class McpRelayServer {
     return `http://${this.host}:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
+  /** Where the session's Claude Code sends its PreToolUse hook (same token as its MCP endpoint). */
+  hookUrlForSession(sessionID: string): string {
+    if (!this.started || !this.port) {
+      throw new Error("McpRelayServer has not started")
+    }
+    return `http://${this.host}:${this.port}/hook/${encodeURIComponent(sessionID)}`
+  }
+
   authHeaders(sessionID: string): ReadonlyArray<{ readonly name: string; readonly value: string }> {
     return [{ name: "Authorization", value: `Bearer ${this.tokenFor(sessionID)}` }]
   }
@@ -246,10 +256,11 @@ export class McpRelayServer {
 
       const rawUrl = req.url ?? "/"
       const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
-      const match = /^\/mcp\/([^/]+)$/.exec(pathname)
+      const match = /^\/(mcp|hook)\/([^/]+)$/.exec(pathname)
+      const isHook = match?.[1] === "hook"
       let sessionID = ""
       try {
-        sessionID = match ? decodeURIComponent(match[1]) : ""
+        sessionID = match ? decodeURIComponent(match[2]) : ""
       } catch {}
       const expected = sessionID ? this.tokens.get(sessionID) : undefined
       const auth = String(req.headers["authorization"] ?? "")
@@ -300,6 +311,19 @@ export class McpRelayServer {
         return
       }
       const rawBody = Buffer.concat(chunks).toString("utf8")
+      if (isHook) {
+        let body: unknown
+        try {
+          body = JSON.parse(rawBody)
+        } catch {
+          body = undefined
+        }
+        const answer = this.handlers.preToolUse ? await this.handlers.preToolUse(sessionID, body) : {}
+        const payload = Buffer.from(JSON.stringify(answer ?? {}), "utf8")
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(payload.byteLength) })
+        res.end(payload)
+        return
+      }
       let msg: any
       try {
         msg = JSON.parse(rawBody)

@@ -301,7 +301,39 @@ export function writeRelayMcpConfig(sessionID: string, configDir: string, url: s
 export function removeRelayMcpConfig(sessionID: string, configDir: string): void {
   try {
     rmSync(configPath(sessionID, configDir), { force: true })
+    rmSync(settingsPath(sessionID, configDir), { force: true })
   } catch {}
+}
+
+function settingsPath(sessionID: string, configDir: string): string {
+  return join(configDir, CONFIG_DIR_NAME, `${sessionID.replace(/[^\w.-]+/g, "_")}.settings.json`)
+}
+
+/**
+ * The per-session Claude Code settings the plugin adds (`--settings`): messages from Claude Code
+ * sessions outside OpenCode are refused, and, with the relay running, each SendMessage is checked
+ * by the plugin first (see send-message-guard.ts). A file at a stable path, like the MCP config.
+ */
+export function writeClaudeSettings(
+  sessionID: string,
+  configDir: string,
+  hook?: { readonly url: string; readonly authorization: string },
+): string {
+  const path = settingsPath(sessionID, configDir)
+  createPrivateDir(join(configDir, CONFIG_DIR_NAME))
+  const settings = {
+    crossSessionInbound: "refuse",
+    ...(hook ? {
+      hooks: {
+        PreToolUse: [{
+          matcher: "SendMessage",
+          hooks: [{ type: "http", url: hook.url, headers: { Authorization: hook.authorization }, timeout: 10 }],
+        }],
+      },
+    } : {}),
+  }
+  writePrivateFile(path, JSON.stringify(settings, null, 2))
+  return path
 }
 
 /** The relay's per-turn key: a token and waiting turn belong to one profile on one thread. */

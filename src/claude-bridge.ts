@@ -53,9 +53,13 @@ import {
   removeAllRelayMcpConfigs,
   removeRelayMcpConfig,
   writeRelayMcpConfig,
+  writeClaudeSettings,
+  RELAY_TOOL_PREFIX,
   type RelayToolInfo,
   type RelayToolSnapshot,
 } from "./code-mode.js"
+import { readTranscript, sendMessageVerdict } from "./send-message-guard.js"
+import { SESSION_SPAWN_TOOL, sessionLinkNote } from "./session-link.js"
 import { formatResetTime, parseRateLimitInfo, type ClaudeRateLimitSnapshot } from "./usage.js"
 import {
   type ManagedSession,
@@ -138,6 +142,13 @@ export function codeModeNote(relayedTools: readonly string[]): string {
 
 /** Claude Code's own timer tools: they only fire inside a running Claude Code (see the spawn arguments). */
 export const CLAUDE_TIMER_TOOLS = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"] as const
+
+/** Claude Code's list of other Claude Code sessions on the machine: off in OpenCode chats. */
+export const CLAUDE_LIST_AGENTS_TOOL = "ListAgents"
+
+/** What Claude Code's own SendMessage is for in an OpenCode chat (see send-message-guard.ts). */
+export const CLAUDE_SESSION_LINK_NOTE =
+  "Claude Code's SendMessage only continues your own Claude Code subagents; it doesn't reach OpenCode sessions."
 
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
@@ -1609,6 +1620,10 @@ export class ClaudeBridgeManager {
     this.relay = new McpRelayServer({
       getTools: (key) => this.relayToolsFor(key),
       callTool: (key, toolName, args, signal) => this.handleRelayCall(key, toolName, args, signal),
+      preToolUse: (key, body) => {
+        const profile = this.profiles.get(key.slice(0, key.indexOf("|")))
+        return sendMessageVerdict(body, (path) => (profile ? readTranscript(path, profile.configDir) : undefined))
+      },
     })
     this.spawnFn = options?.spawnFn
     this.execFileFn = options?.execFileFn
@@ -3684,12 +3699,31 @@ export class ClaudeBridgeManager {
           // each start a new process and stop its background work.
           ensureAttachmentDir(attachmentDir)
           cliArgs.push("--add-dir", attachmentDir)
+          // Claude Code sessions outside OpenCode can't message this chat, and with the relay
+          // running each SendMessage is checked first: it only continues the chat's own subagents.
+          try {
+            const key = relayKey(activeProfile.id, sessionID)
+            const settingsPath = writeClaudeSettings(
+              sessionID,
+              activeProfile.configDir,
+              relayConfigPath ? { url: bridge.relay.hookUrlForSession(key), authorization: bridge.relay.authHeaders(key)[0].value } : undefined,
+            )
+            cliArgs.push("--settings", settingsPath)
+          } catch {
+            // The settings file couldn't be written: the turn runs without them.
+          }
+          // The chat's OpenCode session, and what "session" means here (the session tools).
+          if (relayedTools.includes(SESSION_SPAWN_TOOL)) {
+            cliArgs.push("--append-system-prompt", sessionLinkNote(sessionID, (name) => `${RELAY_TOOL_PREFIX}${name}`, CLAUDE_SESSION_LINK_NOTE))
+          }
         }
 
         // Claude Code's own timers (crons, wake-ups) fire only inside a running Claude Code, and the
         // plugin ends it once a turn has nothing left running: they'd never fire. Scheduling goes
         // through OpenCode's automations (see codeModeNote), which wake the chat themselves.
         const disallowed: string[] = [...CLAUDE_TIMER_TOOLS]
+        // ListAgents lists Claude Code sessions running elsewhere on the machine, outside OpenCode.
+        if (!ephemeral) disallowed.push(CLAUDE_LIST_AGENTS_TOOL)
         if (relayConfigPath) {
           // The relay's tools are always allowed (OpenCode applies its own permissions when it
           // runs them). Claude Code's own question tool can't reach the user under -p.
