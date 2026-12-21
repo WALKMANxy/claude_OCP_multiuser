@@ -2,12 +2,13 @@ import { capturePrompt } from "./fake-stdin.js"
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager, buildClaudePrompt, codeModeNote, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
 import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults, writeClaudeSettings } from "../src/code-mode.js"
+import { spawnResolvedClaude } from "../src/claude-binary.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
 function makeFakeProc() {
@@ -571,6 +572,38 @@ describe("Code Mode turns", () => {
       }
     })
   }
+
+  test("a chat with the session tools can start through a .cmd launcher, its arguments unchanged", async () => {
+    const { bridge, spawns } = makeBridge()
+    bridge.updateToolSnapshot("claude1", "s1", { ...TOOLS, session_spawn: { description: "Start a session.", input: { type: "object", properties: {} } } })
+    try {
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const step = await lm.doStream({ headers: { "x-opencode-session-id": "s1" }, prompt: [user("go")] } as any)
+      void readAll(step.stream).catch(() => {})
+      await tick()
+      // Without the prompt, which really goes over stdin: the fake process puts it after -p.
+      const args = spawns[0].filter((_, i, all) => all[i - 1] !== "-p")
+      expect(args).toContain("--append-system-prompt")
+      expect(args.filter((arg) => /[\r\n\0"%!]/.test(arg))).toEqual([])
+      if (process.platform !== "win32") return
+      // Through a real .cmd file, as cmd.exe really splits them.
+      const script = join(root, "args.cjs")
+      const launcher = join(root, "claude.cmd")
+      writeFileSync(script, "process.stdout.write(JSON.stringify(process.argv.slice(2)))")
+      writeFileSync(launcher, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+      const proc = spawnResolvedClaude(
+        { command: process.env.ComSpec ?? "cmd.exe", prefixArgs: ["/d", "/s", "/c", launcher], kind: "cmd-shell", resolvedPath: launcher },
+        args,
+        { stdio: ["ignore", "pipe", "pipe"] },
+      )
+      let out = ""
+      proc.stdout!.on("data", (chunk) => (out += chunk))
+      await new Promise((resolve) => proc.once("close", resolve))
+      expect(JSON.parse(out)).toEqual(args)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
 
   test("without any settings file Claude Code isn't started, and the error says why", async () => {
     const { bridge, spawns } = makeBridge()
