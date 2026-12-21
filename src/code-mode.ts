@@ -1,5 +1,5 @@
-import { createPrivateDir, writePrivateFile } from "./private-fs.js"
-import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { createPrivateDir, writePrivateFile, writePrivateFileAtomic } from "./private-fs.js"
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 import type { McpToolDescriptor } from "./mcp-relay.js"
@@ -309,8 +309,34 @@ function settingsPath(sessionID: string, configDir: string): string {
   return join(configDir, CONFIG_DIR_NAME, `${sessionID.replace(/[^\w.-]+/g, "_")}.settings.json`)
 }
 
-/** The settings without the SendMessage check, passed inline (no secret in them) when it can't be set up. */
-export const INBOUND_REFUSED_SETTINGS = JSON.stringify({ crossSessionInbound: "refuse" })
+/**
+ * Writes a settings file whole or not at all, and only when it changes: a running Claude Code may
+ * read its file again, so a failed write must leave the old one intact.
+ */
+function writeSettingsFile(path: string, settings: unknown): string {
+  const text = JSON.stringify(settings, null, 2)
+  try {
+    if (readFileSync(path, "utf8") === text) return path
+  } catch {}
+  writePrivateFileAtomic(path, text)
+  return path
+}
+
+/**
+ * The settings for a process whose SendMessage check can't be set up (SendMessage is then off):
+ * only the refusal of messages from outside. A file, the same for every chat of the profile,
+ * because a .cmd launcher can't be given JSON as an argument. Throws when it can't be written.
+ */
+export function writeInboundRefusedSettings(configDir: string): string {
+  // Not a name settingsPath() can produce for a session.
+  const path = join(configDir, CONFIG_DIR_NAME, "inbound-refused.json")
+  try {
+    createPrivateDir(join(configDir, CONFIG_DIR_NAME))
+    return writeSettingsFile(path, { crossSessionInbound: "refuse" })
+  } catch (err) {
+    throw new Error(`Claude Code wasn't started: its settings file ${path} couldn't be written (${err instanceof Error ? err.message : String(err)}).`)
+  }
+}
 
 /**
  * The per-session Claude Code settings the plugin adds (`--settings`): messages from Claude Code
@@ -332,8 +358,7 @@ export function writeClaudeSettings(
       }],
     },
   }
-  writePrivateFile(path, JSON.stringify(settings, null, 2))
-  return path
+  return writeSettingsFile(path, settings)
 }
 
 /** The relay's per-turn key: a token and waiting turn belong to one profile on one thread. */

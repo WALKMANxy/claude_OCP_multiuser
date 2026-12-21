@@ -60,7 +60,6 @@ describe("SendMessage guard", () => {
     const read = () => transcriptLines
     expect(denied(verdict(send("researcher"), read, "99999999-2222-3333-4444-555555555555"))).toBe(true)
     expect(denied(verdict(send("researcher"), read, null))).toBe(true)
-    expect(denied(verdict(send("researcher", "/p/another-session.jsonl"), read))).toBe(true)
   })
 
   test("a background subagent can write to its own chat; the chat itself has no main to reach", () => {
@@ -77,21 +76,33 @@ describe("SendMessage guard", () => {
     const outside = join(root, `${CLAUDE}.jsonl`)
     writeFileSync(inside, transcriptLines)
     writeFileSync(outside, transcriptLines)
-    expect(readTranscript(inside, configDir)).toBe(transcriptLines)
-    expect(readTranscript(outside, configDir)).toBeUndefined()
-    expect(readTranscript(join(configDir, "..", `${CLAUDE}.jsonl`), configDir)).toBeUndefined()
-    expect(readTranscript(undefined, configDir)).toBeUndefined()
-    expect(readTranscript(join(configDir, "projects"), configDir)).toBeUndefined()
+    const readIt = (path: unknown) => readTranscript(path, configDir, CLAUDE)
+    expect(readIt(inside)).toBe(transcriptLines)
+    expect(readIt(outside)).toBeUndefined()
+    expect(readIt(join(configDir, "..", `${CLAUDE}.jsonl`))).toBeUndefined()
+    expect(readIt(undefined)).toBeUndefined()
+    expect(readIt(join(configDir, "projects"))).toBeUndefined()
+    // Another session's transcript of the same profile.
+    const other = join(configDir, "projects", "99999999-2222-3333-4444-555555555555.jsonl")
+    writeFileSync(other, transcriptLines)
+    expect(readIt(other)).toBeUndefined()
+    expect(readTranscript(inside, configDir, null)).toBeUndefined()
     // A link inside the folder to a file outside isn't followed out.
     try {
-      symlinkSync(outside, join(configDir, "projects", "link.jsonl"))
-      expect(readTranscript(join(configDir, "projects", "link.jsonl"), configDir)).toBeUndefined()
+      mkdirSync(join(configDir, "projects", "links"))
+      const link = join(configDir, "projects", "links", `${CLAUDE}.jsonl`)
+      symlinkSync(outside, link)
+      expect(readIt(link)).toBeUndefined()
+      // Nor is one named for this session that leads to another session's transcript.
+      rmSync(link)
+      symlinkSync(other, link)
+      expect(readIt(link)).toBeUndefined()
     } catch (err: any) {
       if (err?.code !== "EPERM") throw err
     }
     // A name known only from a transcript outside the folder isn't trusted.
-    expect(denied(verdict(send("researcher", outside), (p) => readTranscript(p, configDir)))).toBe(true)
-    expect(verdict(send("researcher", inside), (p) => readTranscript(p, configDir))).toEqual({})
+    expect(denied(verdict(send("researcher", outside), readIt))).toBe(true)
+    expect(verdict(send("researcher", inside), readIt)).toEqual({})
   })
 })
 

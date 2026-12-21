@@ -1,12 +1,13 @@
 import { capturePrompt } from "./fake-stdin.js"
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
 import { EventEmitter } from "node:events"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { ClaudeBridgeManager, buildClaudePrompt, codeModeNote, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
-import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults } from "../src/code-mode.js"
+import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults, writeClaudeSettings } from "../src/code-mode.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
 function makeFakeProc() {
@@ -561,13 +562,46 @@ describe("Code Mode turns", () => {
         void readAll(step.stream).catch(() => {})
         await tick()
         const args = spawns[0]
-        expect(JSON.parse(args[args.indexOf("--settings") + 1])).toEqual({ crossSessionInbound: "refuse" })
+        // A file, not JSON: a .cmd launcher refuses arguments with quotes.
+        expect(args.filter((arg) => arg.includes('"'))).toEqual([])
+        expect(JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"))).toEqual({ crossSessionInbound: "refuse" })
         expect(args[args.indexOf("--disallowedTools") + 1].split(",")).toContain("SendMessage")
       } finally {
         bridge.disposeAll()
       }
     })
   }
+
+  test("without any settings file Claude Code isn't started, and the error says why", async () => {
+    const { bridge, spawns } = makeBridge()
+    for (const name of ["s1.settings.json", "inbound-refused.json"]) mkdirSync(join(root, ".claude1", "opencode-mcp", name), { recursive: true })
+    try {
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const run = async () => {
+        const parts = await readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s1" }, prompt: [user("go")] } as any)).stream)
+        throw parts.find((part) => part.type === "error")?.error ?? new Error("no error")
+      }
+      await expect(run()).rejects.toThrow("inbound-refused.json couldn't be written")
+      expect(spawns).toHaveLength(0)
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a settings write that fails leaves the running process's file as it was", () => {
+    const configDir = join(root, ".claude1")
+    const path = writeClaudeSettings("s1", configDir, { url: "http://a", authorization: "one" })
+    const before = readFileSync(path, "utf8")
+    const rename = spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("disk") })
+    try {
+      // The same settings need no write at all.
+      expect(writeClaudeSettings("s1", configDir, { url: "http://a", authorization: "one" })).toBe(path)
+      expect(() => writeClaudeSettings("s1", configDir, { url: "http://a", authorization: "two" })).toThrow("disk")
+    } finally {
+      rename.mockRestore()
+    }
+    expect(readFileSync(path, "utf8")).toBe(before)
+  })
 
   test("a relayed call ends the step as an OpenCode tool call; the next step returns the result to the same turn", async () => {
     const { bridge, procs, spawns } = makeBridge()

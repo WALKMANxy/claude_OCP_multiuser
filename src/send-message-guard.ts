@@ -56,12 +56,13 @@ export function ownSubagentRefs(transcript: string): Set<string> {
 
 /**
  * The end of the transcript Claude Code named: only a regular file whose real path (links
- * resolved) lies inside the profile's config folder.
+ * resolved) lies inside the profile's config folder and is named for the chat's Claude session.
  */
-export function readTranscript(path: unknown, configDir: string): string | undefined {
-  if (typeof path !== "string" || !path) return undefined
+export function readTranscript(path: unknown, configDir: string, claudeSessionId: string | null | undefined): string | undefined {
+  if (typeof path !== "string" || !path || !claudeSessionId) return undefined
   try {
     const full = realpathSync(path)
+    if (basename(full) !== `${claudeSessionId}.jsonl`) return undefined
     const rel = relative(realpathSync(configDir), full)
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined
     const fd = openSync(full, "r")
@@ -102,6 +103,7 @@ export function sendMessageVerdict(
   body: any,
   /** The Claude Code session of the chat whose token the request carried. */
   claudeSessionId: string | null | undefined,
+  /** Reads that session's transcript (readTranscript); undefined for any other file. */
   transcript: (path: unknown) => string | undefined,
 ): Record<string, unknown> {
   try {
@@ -112,7 +114,6 @@ export function sendMessageVerdict(
     if (to === "main" && typeof body.agent_id === "string" && body.agent_id) return {}
     // Only the chat's own transcript says which subagents are its own.
     if (!claudeSessionId || body.session_id !== claudeSessionId) return DENY
-    if (typeof body.transcript_path !== "string" || basename(body.transcript_path) !== `${claudeSessionId}.jsonl`) return DENY
     const text = transcript(body?.transcript_path)
     return text && ownSubagentRefs(text).has(to.toLowerCase()) ? {} : DENY
   } catch {
