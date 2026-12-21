@@ -58,7 +58,7 @@ import {
   type RelayToolInfo,
   type RelayToolSnapshot,
 } from "./code-mode.js"
-import { readTranscript, sendMessageVerdict } from "./send-message-guard.js"
+import { SEND_MESSAGE_TOOL, readTranscript, sendMessageVerdict } from "./send-message-guard.js"
 import { SESSION_SPAWN_TOOL, sessionLinkNote } from "./session-link.js"
 import { formatResetTime, parseRateLimitInfo, type ClaudeRateLimitSnapshot } from "./usage.js"
 import {
@@ -3607,11 +3607,16 @@ export class ClaudeBridgeManager {
           else bridge.browserKeys.delete(relayKey(activeProfile.id, sessionID))
         }
         let relayConfigPath: string | null = null
-        if ((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded || offerBrowser) {
+        const relayWanted = Boolean((relaySnapshot && relaySnapshot.descriptors.length > 0) || approvalsNeeded || offerBrowser)
+        // Every chat turn needs the relay for the SendMessage check (see send-message-guard.ts),
+        // with or without OpenCode tools.
+        let relayStarted = false
+        if (relayWanted || !ephemeral) {
           const key = relayKey(activeProfile.id, sessionID)
           let startError: unknown
           try {
             await bridge.relay.start()
+            relayStarted = true
           } catch (err) {
             startError = err
           }
@@ -3624,7 +3629,7 @@ export class ClaudeBridgeManager {
           if (resumeSessionId !== null && bridge.getStoredClaudeSessionId(activeProfile.id, sessionID) !== resumeSessionId) {
             return localStatusReply("This session was reset. Send your message again to start fresh.", "session_reset")
           }
-          try {
+          if (relayWanted) try {
             if (startError) throw startError
             relayConfigPath = writeRelayMcpConfig(
               sessionID,
@@ -3692,6 +3697,7 @@ export class ClaudeBridgeManager {
           cliArgs.push("--chrome")
         }
 
+        let sendMessageGuarded = false
         if (!ephemeral) {
           // Lets Claude read the saved attachments in every approval mode. Granted on every chat
           // turn, with or without attachments: the folder can't be added to a running Claude Code,
@@ -3699,16 +3705,18 @@ export class ClaudeBridgeManager {
           // each start a new process and stop its background work.
           ensureAttachmentDir(attachmentDir)
           cliArgs.push("--add-dir", attachmentDir)
-          // Claude Code sessions outside OpenCode can't message this chat, and with the relay
-          // running each SendMessage is checked first: it only continues the chat's own subagents.
+          // Claude Code sessions outside OpenCode can't message this chat, and each SendMessage is
+          // checked by the plugin first: it only continues the chat's own subagents. Without the
+          // check (the relay or the settings file unavailable) SendMessage is off for the process.
           try {
             const key = relayKey(activeProfile.id, sessionID)
             const settingsPath = writeClaudeSettings(
               sessionID,
               activeProfile.configDir,
-              relayConfigPath ? { url: bridge.relay.hookUrlForSession(key), authorization: bridge.relay.authHeaders(key)[0].value } : undefined,
+              relayStarted ? { url: bridge.relay.hookUrlForSession(key), authorization: bridge.relay.authHeaders(key)[0].value } : undefined,
             )
             cliArgs.push("--settings", settingsPath)
+            sendMessageGuarded = relayStarted
           } catch {
             // The settings file couldn't be written: the turn runs without them.
           }
@@ -3724,6 +3732,7 @@ export class ClaudeBridgeManager {
         const disallowed: string[] = [...CLAUDE_TIMER_TOOLS]
         // ListAgents lists Claude Code sessions running elsewhere on the machine, outside OpenCode.
         if (!ephemeral) disallowed.push(CLAUDE_LIST_AGENTS_TOOL)
+        if (!ephemeral && !sendMessageGuarded) disallowed.push(SEND_MESSAGE_TOOL)
         if (relayConfigPath) {
           // The relay's tools are always allowed (OpenCode applies its own permissions when it
           // runs them). Claude Code's own question tool can't reach the user under -p.

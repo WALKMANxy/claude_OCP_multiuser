@@ -51,6 +51,15 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
   return copy
 }
 
+/** The PreToolUse hook's answer when the plugin can't decide: the call doesn't run. */
+const HOOK_DENIED: Record<string, unknown> = {
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse",
+    permissionDecision: "deny",
+    permissionDecisionReason: "The OpenCode plugin couldn't check this call, so it didn't run.",
+  },
+}
+
 /** Largest JSON-RPC request body the relay accepts (tool arguments can carry file contents). */
 export const MAX_RELAY_BODY_BYTES = 8 * 1024 * 1024
 
@@ -318,7 +327,13 @@ export class McpRelayServer {
         } catch {
           body = undefined
         }
-        const answer = this.handlers.preToolUse ? await this.handlers.preToolUse(sessionID, body) : {}
+        // Claude Code lets a call run when its hook fails: a failure here denies it instead.
+        let answer: Record<string, unknown> = HOOK_DENIED
+        try {
+          if (this.handlers.preToolUse) answer = await this.handlers.preToolUse(sessionID, body)
+        } catch {
+          answer = HOOK_DENIED
+        }
         const payload = Buffer.from(JSON.stringify(answer ?? {}), "utf8")
         res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(payload.byteLength) })
         res.end(payload)

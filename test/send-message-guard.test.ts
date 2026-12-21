@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { McpRelayServer } from "../src/mcp-relay.js"
@@ -35,8 +35,13 @@ describe("SendMessage guard", () => {
     expect(denied(verdict)).toBe(true)
     expect(verdict.hookSpecificOutput.permissionDecisionReason).toBe(SEND_MESSAGE_DENIED)
     expect(denied(sendMessageVerdict(send(""), read))).toBe(true)
-    // Other tools aren't this hook's business.
+    // An agent ID only counts when the chat started that subagent.
+    expect(denied(sendMessageVerdict(send("afedcba9876543210"), read))).toBe(true)
+    expect(denied(sendMessageVerdict(send("a0123456789abcdef"), () => undefined))).toBe(true)
+    // Other tools aren't this hook's business; a malformed request or a failure is denied.
     expect(sendMessageVerdict({ tool_name: "Bash", tool_input: {} }, read)).toEqual({})
+    expect(denied(sendMessageVerdict(undefined, read))).toBe(true)
+    expect(denied(sendMessageVerdict(send("researcher"), () => { throw new Error("boom") }))).toBe(true)
   })
 
   test("reads only transcripts inside the profile's config folder", () => {
@@ -52,6 +57,14 @@ describe("SendMessage guard", () => {
     expect(readTranscript(outside, configDir)).toBeUndefined()
     expect(readTranscript(join(configDir, "..", "elsewhere.jsonl"), configDir)).toBeUndefined()
     expect(readTranscript(undefined, configDir)).toBeUndefined()
+    expect(readTranscript(join(configDir, "projects"), configDir)).toBeUndefined()
+    // A link inside the folder to a file outside isn't followed out.
+    try {
+      symlinkSync(outside, join(configDir, "projects", "link.jsonl"))
+      expect(readTranscript(join(configDir, "projects", "link.jsonl"), configDir)).toBeUndefined()
+    } catch (err: any) {
+      if (err?.code !== "EPERM") throw err
+    }
     // A name known only from a transcript outside the folder isn't trusted.
     expect(denied(sendMessageVerdict(send("researcher", outside), (p) => readTranscript(p, configDir)))).toBe(true)
     expect(sendMessageVerdict(send("researcher", inside), (p) => readTranscript(p, configDir))).toEqual({})
@@ -85,6 +98,23 @@ describe("relay hook route", () => {
       const crossed = await fetch(url, { method: "POST", headers: { Authorization: other.value }, body: "{}" })
       expect(crossed.status).toBe(401)
       expect(seen).toHaveLength(1)
+    } finally {
+      await relay.stop()
+    }
+  })
+
+  test("a failing check denies the call (Claude Code would let it run on a hook error)", async () => {
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async () => ({ content: [] }),
+      preToolUse: () => { throw new Error("boom") },
+    })
+    await relay.start()
+    try {
+      const [auth] = relay.authHeaders("p|s1")
+      const res = await fetch(relay.hookUrlForSession("p|s1"), { method: "POST", headers: { Authorization: auth.value }, body: "{}" })
+      expect(res.status).toBe(200)
+      expect(denied(await res.json())).toBe(true)
     } finally {
       await relay.stop()
     }

@@ -6,11 +6,9 @@
 // gets this verdict. Inbound messages from outside sessions are refused by a setting
 // (crossSessionInbound), and ListAgents, which lists those sessions, is turned off.
 
-import { readFileSync, statSync } from "node:fs"
-import { relative, resolve, isAbsolute } from "node:path"
+import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs"
+import { isAbsolute, relative } from "node:path"
 
-/** A Claude Code subagent's ID, as the Agent tool reports it (`agentId: a1b2...`). */
-const AGENT_ID = /^a[0-9a-f]{16}$/i
 /** Transcripts beyond this are read only from their end (recent subagents are what matter). */
 const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
 
@@ -44,35 +42,58 @@ export function ownSubagentRefs(transcript: string): Set<string> {
   return refs
 }
 
-/** The transcript Claude Code named, only when it lies inside the profile's config folder. */
+/**
+ * The end of the transcript Claude Code named: only a regular file whose real path (links
+ * resolved) lies inside the profile's config folder.
+ */
 export function readTranscript(path: unknown, configDir: string): string | undefined {
   if (typeof path !== "string" || !path) return undefined
-  const full = resolve(path)
-  const rel = relative(resolve(configDir), full)
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined
   try {
-    const size = statSync(full).size
-    const text = readFileSync(full, "utf8")
-    return size > MAX_TRANSCRIPT_BYTES ? text.slice(-MAX_TRANSCRIPT_BYTES) : text
+    const full = realpathSync(path)
+    const rel = relative(realpathSync(configDir), full)
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined
+    const fd = openSync(full, "r")
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile()) return undefined
+      const length = Math.min(stat.size, MAX_TRANSCRIPT_BYTES)
+      const buffer = Buffer.alloc(length)
+      let read = 0
+      while (read < length) {
+        const count = readSync(fd, buffer, read, length - read, stat.size - length + read)
+        if (count === 0) break
+        read += count
+      }
+      return buffer.toString("utf8", 0, read)
+    } finally {
+      closeSync(fd)
+    }
   } catch {
     return undefined
   }
 }
 
-/** The hook's answer for one PreToolUse request: {} lets the call run. */
+const DENY = {
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse",
+    permissionDecision: "deny",
+    permissionDecisionReason: SEND_MESSAGE_DENIED,
+  },
+}
+
+/**
+ * The hook's answer for one PreToolUse request: {} lets the call run. SendMessage runs only to a
+ * subagent the chat's own transcript started (its agent ID or the name it was given); anything
+ * else, a malformed request or a failure is denied.
+ */
 export function sendMessageVerdict(body: any, transcript: (path: unknown) => string | undefined): Record<string, unknown> {
-  if (body?.tool_name !== SEND_MESSAGE_TOOL) return {}
-  const to = String(body?.tool_input?.to ?? "").trim()
-  if (AGENT_ID.test(to)) return {}
-  if (to) {
+  try {
+    if (body?.tool_name !== SEND_MESSAGE_TOOL) return body && typeof body === "object" && typeof body.tool_name === "string" ? {} : DENY
+    const to = String(body?.tool_input?.to ?? "").trim()
+    if (!to) return DENY
     const text = transcript(body?.transcript_path)
-    if (text && ownSubagentRefs(text).has(to.toLowerCase())) return {}
-  }
-  return {
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: SEND_MESSAGE_DENIED,
-    },
+    return text && ownSubagentRefs(text).has(to.toLowerCase()) ? {} : DENY
+  } catch {
+    return DENY
   }
 }
