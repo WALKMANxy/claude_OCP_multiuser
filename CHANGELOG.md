@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `/claude-refresh-models`, and Refresh models in Manage: asks for every profile's model list now instead of after up to 6 hours. A profile that gives no answer keeps its list.
+
+### Fixed
+- On OpenCode 2.6+, the quota message stayed on screen until dismissed; it now closes after 10 seconds.
+- Checking the quota of a signed-out profile says to sign in to it, instead of Claude Code's "Please run /login", which isn't an OpenCode command.
+- A model list that arrived while the plugin was still starting could fail to reach the model selector.
+- The credentials expiry warning could show the date as an ISO timestamp.
+
 ## 0.5.2 (2026-12-21)
 
 ### Added

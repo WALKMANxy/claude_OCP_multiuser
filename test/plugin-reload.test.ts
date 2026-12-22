@@ -348,6 +348,26 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     }
   })
 
+  test("refreshModels asks every profile now, whatever the age of its list; a profile without an answer keeps its list", async () => {
+    for (const dir of [".claude1", ".claude2"]) mkdirSync(join(tempRoot, dir), { recursive: true })
+    const model = (id: string) => ({ id, name: id, efforts: [] })
+    let answer: (id: string) => any = () => [model("claude-opus-5-5")]
+    const harness = createHarness({ homeDir: tempRoot, extraOptions: { modelCatalogRunner: async (profile: any) => answer(profile.id) } })
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const ids = (id: string) => harness.providers.get(id).models.map((m: any) => m.id)
+      await harness.getHandlers().refreshModels({})
+      expect(ids("claude1")).toEqual(["claude-opus-5-5"])
+      answer = (id) => (id === "claude2" ? undefined : [model("claude-opus-5-6"), model("claude-opus-5-5")])
+      const { profiles } = await harness.getHandlers().refreshModels({})
+      expect(profiles.map((p: any) => [p.profileId, p.updated, p.modelCount])).toEqual([["claude1", true, 2], ["claude2", false, 1]])
+      expect(ids("claude1")).toEqual(["claude-opus-5-6", "claude-opus-5-5"])
+      expect(ids("claude2")).toEqual(["claude-opus-5-5"])
+    } finally {
+      await cleanup?.()
+    }
+  })
+
   test("the context hook records what a request gives Claude: the user messages after its last reply", async () => {
     // The model request itself carries no message IDs (checked live), so this is where they're known.
     mkdirSync(join(tempRoot, ".claude1"), { recursive: true })

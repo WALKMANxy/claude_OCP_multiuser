@@ -91,7 +91,7 @@ export function createModelCatalog(options: {
   const now = options.now ?? (() => Date.now())
   const ttlMs = options.ttlMs ?? MODEL_CATALOG_TTL_MS
   const known = new Map<string, StoredCatalog>()
-  const inFlight = new Map<string, Promise<void>>()
+  const inFlight = new Map<string, Promise<boolean>>()
   const key = (profile: ModelCatalogProfile) => `${profile.id}\0${profile.configDir}`
 
   const stored = (profile: ModelCatalogProfile) => {
@@ -103,13 +103,13 @@ export function createModelCatalog(options: {
     return known.get(k)
   }
 
-  const refresh = (profile: ModelCatalogProfile): Promise<void> => {
+  const refresh = (profile: ModelCatalogProfile): Promise<boolean> => {
     const k = key(profile)
     const running = inFlight.get(k)
     if (running) return running
     const task = (async () => {
       const models = await options.runner(profile).catch(() => undefined)
-      if (!models?.length) return
+      if (!models?.length) return false
       const before = stored(profile)
       const entry = { updatedAt: now(), models }
       known.set(k, entry)
@@ -117,6 +117,7 @@ export function createModelCatalog(options: {
         writePrivateFileAtomic(join(profile.configDir, CATALOG_FILE), JSON.stringify(entry, null, 2))
       } catch {}
       if (JSON.stringify(before?.models) !== JSON.stringify(models)) options.onChanged(profile.id)
+      return true
     })().finally(() => inFlight.delete(k))
     inFlight.set(k, task)
     return task
@@ -129,6 +130,11 @@ export function createModelCatalog(options: {
       if (!entry || now() - entry.updatedAt > ttlMs) void refresh(profile)
       return entry?.models ?? FALLBACK_MODELS
     },
+    /** The same list, without asking for anything. */
+    known(profile: ModelCatalogProfile): readonly CatalogModel[] {
+      return stored(profile)?.models ?? FALLBACK_MODELS
+    },
+    /** Asks now, whatever the age of the kept list; false when there was no answer (the kept list stays). */
     refresh,
   }
 }

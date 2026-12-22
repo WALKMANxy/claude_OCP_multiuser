@@ -202,8 +202,23 @@ function formatExpiryWarning(expiresAt: string | null | undefined, nowMs: number
   const days = Math.floor(totalMins / (60 * 24))
   const hours = Math.ceil(totalMins / 60)
   const rel = days >= 1 ? plural(days, "day", "days") : hours >= 1 ? plural(hours, "hour", "hours") : `${totalMins}m`
-  const dateStr = new Date(expMs).toLocaleDateString([], { month: "short", day: "numeric" })
+  // Built by hand: OpenCode's GUI sandbox can answer toLocaleDateString with an ISO string.
+  const exp = new Date(expMs)
+  const dateStr = `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][exp.getMonth()]} ${exp.getDate()}`
   return `Credentials expire in ${rel} (${dateStr}).`
+}
+
+interface RefreshedModels {
+  readonly profileId: string
+  readonly name: string
+  /** False when Claude Code gave no list: the kept one stays. */
+  readonly updated: boolean
+  readonly modelCount: number
+}
+
+/** "Work: 14 models", or that its list couldn't be fetched (the kept one stays). */
+function fmtModelsToastBody(profiles: readonly RefreshedModels[]): string {
+  return profiles.map((p) => (p.updated ? `${p.name}: ${p.modelCount} models` : `${p.name}: no answer, list unchanged`)).join("\n") || "No Claude profiles configured."
 }
 
 function fmtUsageToastBody(summary: UsageSummary): string {
@@ -719,7 +734,7 @@ export default plugin.defineWindow((ctx) => {
       } else if (res.status === "cancelled") {
         Toast.Show({ title: `${who} sign-in cancelled`, variant: "default" })
       } else if (res.status === "tty_required") {
-        Toast.Show({ title: `${who} requires terminal sign-in`, description: res.commandHint ?? res.message ?? undefined, variant: "default", duration: 10_000 })
+        Toast.Show({ title: `${who} requires terminal sign-in`, description: res.commandHint ?? res.message ?? undefined, variant: "default", duration: 10 })
       } else {
         Toast.Show({
           title: res.status === "timeout" ? `${who} sign-in timed out` : `${who} sign-in failed`,
@@ -1445,6 +1460,25 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  let refreshingModels = false
+  async function refreshModels() {
+    if (refreshingModels) return
+    refreshingModels = true
+    bump()
+    const loading = Toast.Show({ title: "Refreshing Claude models...", variant: "loading", persistent: true })
+    try {
+      const { profiles } = await rpc<{ profiles: RefreshedModels[] }>("refreshModels", {}, currentDirectory())
+      const failed = profiles.some((p) => !p.updated)
+      Toast.Show({ title: failed ? "Some Claude models weren't refreshed" : "Claude models refreshed", description: fmtModelsToastBody(profiles), variant: "default", duration: 10 })
+    } catch (err) {
+      Toast.Show({ title: "Couldn't refresh the models", description: fmtErr(err), variant: "error" })
+    } finally {
+      loading.Dismiss()
+      refreshingModels = false
+      bump()
+    }
+  }
+
   async function saveDefaults(patch: Partial<ChatDefaults>) {
     if (manage.defaultsSaving) return
     manage.defaultsSaving = true
@@ -1586,6 +1620,7 @@ export default plugin.defineWindow((ctx) => {
         ui.col({ gap: 12, grow: 1, shrink: true, scrollY: true }, [list, renderDefaults()]),
         ui.row({ gap: 8, align: "center", justify: "end", wrap: true }, [
           ui.button({ text: "Refresh", icon: "refresh", variant: "neutral", loading: manage.refreshing, onPress: () => void refreshAllProfiles(true) }),
+          ui.button({ text: "Refresh models", icon: "refresh", variant: "neutral", loading: refreshingModels, onPress: () => void refreshModels() }),
           ui.button({ text: "Add profile", icon: "plus", variant: "neutral", onPress: () => openAddProfile() }),
           ui.button({ key: "manage-done", text: "Done", variant: "contrast", onPress: () => Dialog.Close() }),
         ]),
@@ -1931,12 +1966,22 @@ export default plugin.defineWindow((ctx) => {
           title: summary.error ? `${name} quota error` : `${name} Quota & Resets`,
           description: fmtUsageToastBody(summary),
           variant: summary.error ? "error" : "default",
-          duration: 10_000,
+          duration: 10,
         })
       } finally {
         loading.Dismiss()
       }
     },
+  })
+
+  ctx.AddCommand({
+    id: "refresh-models",
+    title: "Claude Multiuser: Refresh Models",
+    description: "Ask Claude Code for every profile's model list now",
+    keywords: "claude models refresh list update new",
+    section: "model",
+    slash: { name: "claude-refresh-models" },
+    run: () => refreshModels(),
   })
 
   // The model picker / composer can switch to a Claude profile at any time: redraw the pill.

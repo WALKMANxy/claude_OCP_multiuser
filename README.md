@@ -80,6 +80,10 @@ Effective profiles are resolved in three layers:
 
 OpenCode watches the registry directory with `fs.watch`, so adding, authenticating, or removing profiles from the GUI or CLI updates the model selector without a restart.
 
+### Models
+
+Each profile's models are the ones its Claude Code lists for the account, asked for again every 6 hours. To ask now, for all profiles, run `/claude-refresh-models` or click Refresh models in Manage. A profile that gives no answer (signed out, for example) keeps its list.
+
 <details>
 <summary>Optional explicit plugin options in opencode.jsonc</summary>
 
@@ -130,6 +134,7 @@ Approval modes behave as follows:
 | --- | --- | --- |
 | `/claude-add-profile [name]` | `Claude Multiuser: Add Profile` | Opens the Add Claude Profile modal from any session and hot-reloads the new provider. |
 | `/claude-profiles` | `Claude Multiuser: Manage Profiles` | Lists profiles with live auth status, Use / Sign in / Remove actions, and folder reveal. |
+| `/claude-refresh-models` | `Claude Multiuser: Refresh Models` | Asks Claude Code for every profile's model list now and shows the result per profile. |
 | `/claude-usage` | `Claude Multiuser: Show Quota & Resets` | Forces a live `getUsage` refresh for the active profile and displays a summary toast. |
 | `/claude-reset` | `Claude Multiuser: Reset Session` | Resets the underlying Claude CLI `--resume` session for the active OpenCode thread. |
 

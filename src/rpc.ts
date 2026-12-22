@@ -568,6 +568,32 @@ export const ClaudeMultiuserRpc = Rpc.define({
       } as const,
       output: chatDefaultsSchema,
     },
+    /** Asks every account's Claude Code for its models now, whatever the age of the kept lists. */
+    refreshModels: {
+      input: { type: "object", properties: {}, additionalProperties: false } as const,
+      output: {
+        type: "object",
+        properties: {
+          profiles: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                profileId: { type: "string" },
+                name: { type: "string" },
+                /** False when Claude Code gave no list: the kept one stays. */
+                updated: { type: "boolean" },
+                modelCount: { type: "number" },
+              },
+              required: ["profileId", "name", "updated", "modelCount"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["profiles"],
+        additionalProperties: false,
+      } as const,
+    },
     getUsage: {
       input: {
         type: "object",

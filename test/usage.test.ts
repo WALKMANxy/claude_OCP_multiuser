@@ -114,6 +114,14 @@ describe("parseClaudeUsageOutput", () => {
       error: "Please run /login first",
     })
   })
+
+  test("a signed-out profile says so, not Claude's /login hint", () => {
+    const out = (extra: object) =>
+      JSON.stringify({ is_error: true, result: "Not logged in · Please run /login", ...extra })
+    const message = "Not signed in. Sign in to this profile to see its quota."
+    expect(parseClaudeUsageOutput(out({ api_error: "no_credential" }), "claude1").error).toBe(message)
+    expect(parseClaudeUsageOutput(out({}), "claude1").error).toBe(message)
+  })
 })
 
 describe("buildClaudeUsageEnv", () => {

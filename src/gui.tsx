@@ -312,8 +312,23 @@ function formatExpiryWarning(expiresAt: string | null | undefined, nowMs: number
       : hours >= 1
         ? `${hours} ${hours === 1 ? "hour" : "hours"}`
         : `${totalMins}m`
-  const dateStr = new Date(expMs).toLocaleDateString([], { month: "short", day: "numeric" })
+  // Built by hand: OpenCode's GUI sandbox answers toLocaleDateString with an ISO string.
+  const exp = new Date(expMs)
+  const dateStr = `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][exp.getMonth()]} ${exp.getDate()}`
   return `Credentials expire in ${rel} (${dateStr}).`
+}
+
+interface RefreshedModels {
+  readonly profileId: string
+  readonly name: string
+  /** False when Claude Code gave no list: the kept one stays. */
+  readonly updated: boolean
+  readonly modelCount: number
+}
+
+/** "Work: 14 models", or that its list couldn't be fetched (the kept one stays). */
+function fmtModelsToastBody(profiles: readonly RefreshedModels[]): string {
+  return profiles.map((p) => (p.updated ? `${p.name}: ${p.modelCount} models` : `${p.name}: no answer, list unchanged`)).join("\n") || "No Claude profiles configured."
 }
 
 function fmtUsageToastBody(summary: ClaudeUsageSummary): string {
@@ -1125,6 +1140,7 @@ interface ClaudeMultiuserRpcClient {
     input: { readonly sessionID: string; readonly profileId: string },
     options?: RpcCallOptions,
   ): Promise<ClaudeSessionState>
+  refreshModels(input: Record<string, never>, options?: RpcCallOptions): Promise<{ readonly profiles: readonly RefreshedModels[] }>
   getUsage(
     input: { readonly profileId: string; readonly force?: boolean; readonly cachedOnly?: boolean },
     options?: RpcCallOptions,
@@ -3902,6 +3918,33 @@ export default Plugin.define({
               description: fmtErr(err),
               variant: "error",
             })
+          } finally {
+            loadingToast.dismiss()
+          }
+        },
+      }),
+    )
+
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "refresh-models",
+        title: "Claude Multiuser: Refresh Models",
+        section: "model",
+        slash: { name: "claude-refresh-models" },
+        run: async () => {
+          const loadingToast = ctx.toast.show({ title: "Refreshing Claude models...", variant: "loading", persistent: true })
+          try {
+            const { profiles } = await getRpc().refreshModels({}, buildOpts(currentSessionTarget()?.directory))
+            if (ctx.signal.aborted) return
+            ctx.toast.show({
+              title: profiles.some((p) => !p.updated) ? "Some Claude models weren't refreshed" : "Claude models refreshed",
+              description: fmtModelsToastBody(profiles),
+              variant: "default",
+              duration: 10_000,
+            })
+          } catch (err) {
+            ctx.toast.show({ title: "Couldn't refresh the models", description: fmtErr(err), variant: "error" })
           } finally {
             loadingToast.dismiss()
           }

@@ -437,6 +437,16 @@ export default Plugin.define({
       nextProfileGeneration(profile.id)
     }
 
+    let syncChain: Promise<unknown> = Promise.resolve()
+    const enqueueSync = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = syncChain.then(fn, fn)
+      syncChain = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    }
+
     // Each profile's models: what its Claude Code offers the account (asked in the background, kept
     // in the profile's folder), the current Opus and Sonnet until then. A new list reloads the picker.
     const modelCatalogRunnerOpt =
@@ -843,16 +853,6 @@ export default Plugin.define({
       return auth
     }
 
-    let syncChain: Promise<unknown> = Promise.resolve()
-    const enqueueSync = <T>(fn: () => Promise<T>): Promise<T> => {
-      const run = syncChain.then(fn, fn)
-      syncChain = run.then(
-        () => undefined,
-        () => undefined,
-      )
-      return run
-    }
-
     // OpenCode 2.6+ caps Claude models at 432k (unless the user opted out): report, and have Claude
     // Code compact at, what OpenCode allows. Asked after setup (never awaited here), so plugin
     // loading can't wait on itself; the models are re-published if the cap changes them.
@@ -1137,6 +1137,16 @@ export default Plugin.define({
       resetSession: async (input) => {
         const { sessionID, profileId } = input as { sessionID: string; profileId: string }
         return bridge.resetSession(sessionID, profileId)
+      },
+
+      refreshModels: async () => {
+        const profiles = await Promise.all(bridge.getProfiles().map(async (profile) => {
+          const updated = await modelCatalog.refresh(profile)
+          return { profileId: profile.id, name: profile.name, updated, modelCount: modelCatalog.known(profile).length }
+        }))
+        // The picker reloads triggered by changed lists are done when this answers.
+        await enqueueSync(async () => {}).catch(() => {})
+        return { profiles }
       },
 
       getUsage: async (input) => {

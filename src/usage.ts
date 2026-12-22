@@ -169,10 +169,14 @@ export function parseClaudeUsageOutput(
   const rawResult = typeof parsed.result === "string" ? parsed.result.replace(/\r\n/g, "\n") : ""
 
   if (parsed.is_error === true) {
+    // Claude's own text says "Please run /login", which isn't a command in OpenCode.
+    const signedOut = parsed.api_error === "no_credential" || /^not logged in\b/i.test(rawResult.trim())
     return makeErrorSummary(
       profileId,
       fetchedAt,
-      rawResult.trim() || "claude /usage reported an error",
+      signedOut
+        ? "Not signed in. Sign in to this profile to see its quota."
+        : rawResult.trim() || "claude /usage reported an error",
       credentialExpiresAt,
     )
   }
