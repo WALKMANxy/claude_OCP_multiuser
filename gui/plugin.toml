@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin-psychoscript/gui-experimental/plugin.schema.json
 id = "claude-multiuser"
 name = "Claude Multiuser"
-version = "0.5.0"
+version = "0.5.3"
 contract = "1.22"
 description = "Claude Code profiles in OpenCode: composer pill, Claude Controls popover, profile manager and quota."
 entry = "init.ts"
