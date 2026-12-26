@@ -7,9 +7,13 @@ import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { CLAUDE_COMPACTION_METADATA_KEY, CLAUDE_UNDELIVERED_METADATA_KEY, ClaudeBridgeManager } from "../src/claude-bridge.js"
 import plugin from "../src/index.js"
+import { restoreMessageTags } from "../src/bridge-shared.js"
 import { resolveRegistryPath, writeRegistryAtomic } from "../src/registry.js"
 import { ClaudeMultiuserRpc } from "../src/rpc.js"
 import { createClaudeUsageFetcher } from "../src/usage.js"
+
+/** A message from the context hook as doStream reads it: its tag marker back on the message. */
+const untagged = (message: any): any => restoreMessageTags([message] as any)[0]
 
 function makeFakeProc(pid = 6100) {
   const proc = new EventEmitter() as any
@@ -190,11 +194,11 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       })
       const mismatch = prompt()
       await hook(mismatch)
-      expect(mismatch.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      expect(untagged(mismatch.messages[0]).content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
       storedSummary = "applied digest"
       const match = prompt()
       await hook(match)
-      expect(match.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(untagged(match.messages[0]).content.at(-1)?.text).toContain("claude-own-checkpoint:")
     } finally {
       await cleanup?.()
     }
@@ -226,14 +230,14 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       const wrapper = (text: string) => ({ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2", recent: "[User]: what is the code word?" }, content: [{ type: "text", text: wrapperText(text) }] })
       const context: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper(summary)] }
       await hook("context")(context)
-      expect(context.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(untagged(context.messages[0]).content.at(-1)?.text).toContain("claude-own-checkpoint:")
       // The new message is put back after the checkpoint, so Claude gets it as the turn's input.
       expect(context.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u2"])
       expect(context.messages[1].content[0].text).toBe("what is the code word?")
       // A summary the plugin never made as its own stays foreign.
       const other: any = { sessionID: "kept-tail", model, tools: {}, messages: [wrapper("another model's summary")] }
       await hook("context")(other)
-      expect(other.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      expect(untagged(other.messages[0]).content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
       expect(other.messages).toHaveLength(1)
     } finally {
       owner.mockRestore()
@@ -279,9 +283,9 @@ describe("plugin hot-reload & RPC lifecycle", () => {
         }],
       }
       await [...harness.activeHooks.values()].find((item) => item.name === "context")!.fn(context)
-      expect(context.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(untagged(context.messages[0]).content.at(-1)?.text).toContain("claude-own-checkpoint:")
       // Metadata doesn't reach the model call: the record goes on as provider metadata.
-      expect(context.messages[0].providerMetadata.claudeMultiuser).toEqual({ messageId: "msg_cp", undelivered: record })
+      expect(untagged(context.messages[0]).providerOptions.claudeMultiuser).toEqual({ messageId: "msg_cp", undelivered: record })
     } finally {
       await cleanup?.()
     }
@@ -436,14 +440,14 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     }
     test("the new message is put back after the checkpoint, not the old one already answered", async () => {
       const messages = await run("claude1")
-      expect(messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(untagged(messages[0]).content.at(-1)?.text).toContain("claude-own-checkpoint:")
       expect(messages.map((m: any) => m.id)).toEqual(["msg_cp", "u_new"])
       expect(messages[1].content[0].text).toBe("about channels")
     })
 
     test("another model's reply in the kept stretch: the checkpoint stays foreign (a handoff)", async () => {
       const messages = await run("codex-default")
-      expect(messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      expect(untagged(messages[0]).content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
       expect(messages).toHaveLength(1)
     })
   })
@@ -473,7 +477,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       const checkpoint = () => ({ id: "msg_cp", role: "user", metadata: { keepID: "msg_u2" }, content: [{ type: "text", text: wrapperText(summary) }] })
       const context: any = { sessionID: "restarted", model: model(), tools: {}, messages: [checkpoint()] }
       await hook("context")(context)
-      expect(context.messages[0].content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
+      expect(untagged(context.messages[0]).content.at(-1)?.text).toContain("claude-foreign-checkpoint:")
       // A later turn, Claude having answered after the checkpoint (before the restart): its own,
       // from the record on disk, with nothing put back.
       const later: any = { sessionID: "restarted", model: model(), tools: {}, messages: [
@@ -482,7 +486,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
         { id: "msg_u3", role: "user", content: [{ type: "text", text: "and then?" }] },
       ] }
       await hook("context")(later)
-      expect(later.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(untagged(later.messages[0]).content.at(-1)?.text).toContain("claude-own-checkpoint:")
       expect(later.messages.map((m: any) => m.id)).toEqual(["msg_cp", "a2", "msg_u3"])
     } finally {
       owner.mockRestore()
@@ -515,7 +519,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       expect(first.result.metadata).toBeUndefined()
       const ctx1: any = { sessionID: "btw", model, tools: {}, messages: [wrapper(first.result.summary, "why does </summary> break?", "u2")] }
       await hook("context")(ctx1)
-      expect(ctx1.messages[0].content.at(-1)?.text).toContain("claude-own-checkpoint:")
+      expect(untagged(ctx1.messages[0]).content.at(-1)?.text).toContain("claude-own-checkpoint:")
       expect(ctx1.messages.map((m: any) => m.id)).toEqual(["msg_cp", "u2"])
 
       // A /btw that triggered the compaction is put back, so it is answered.
@@ -598,7 +602,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       ] }
       await hook("context")(input)
       hook("model.request")(input)
-      expect(input.messages[0]).toMatchObject({ providerMetadata: { claudeMultiuser: { messageId: "original" } } })
+      expect(untagged(input.messages[0])).toMatchObject({ content: [{ type: "text", text: "go" }], providerOptions: { claudeMultiuser: { messageId: "original" } } })
       const sdk = { model, package: model.package, sdk: undefined as any }
       hook("sdk")(sdk)
       const lm = sdk.sdk.languageModel(model.id)

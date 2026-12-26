@@ -38,7 +38,7 @@ import {
   sanitizeForClaudeModel,
   type ClaudeProfileOption,
 } from "./claude-bridge.js"
-import { isCheckpointMessage, providerDisplayName } from "./bridge-shared.js"
+import { isCheckpointMessage, providerDisplayName, withMessageTagMarker } from "./bridge-shared.js"
 import { claudeModelRunner, createModelCatalog, type CatalogModel, type ModelCatalogRunner } from "./model-catalog.js"
 import {
   addProfileToRegistry,
@@ -673,19 +673,14 @@ export default Plugin.define({
           )
           bridge.annotateOwnedCheckpoint(profileId, input.sessionID, input.messages as any[])
           // A message's metadata doesn't reach the model call: what a checkpoint recorded as not
-          // given to Claude Code goes with it here (read by doStream), as the message IDs do.
-          input.messages = input.messages.map((message) => message.role === "user" && message.id ? {
-            ...message,
-            providerMetadata: {
-              ...message.providerMetadata,
-              claudeMultiuser: {
-                messageId: message.id,
-                ...((message as any).metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY] && isCheckpointMessage(message)
-                  ? { undelivered: (message as any).metadata[CLAUDE_UNDELIVERED_METADATA_KEY] }
-                  : {}),
-              },
-            },
-          } : message)
+          // given to Claude Code goes with it here (read by doStream), as the message IDs do. In a
+          // marker text part: OpenCode 2.6 passes only a message's text and files on to the model.
+          input.messages = input.messages.map((message) => message.role === "user" && message.id ? withMessageTagMarker(message, {
+            messageId: message.id,
+            ...((message as any).metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY] && isCheckpointMessage(message)
+              ? { undelivered: (message as any).metadata[CLAUDE_UNDELIVERED_METADATA_KEY] }
+              : {}),
+          }) : message)
           const latestUser = input.messages.findLast((message) => message.role === "user")?.id
           if (latestUser) latestUserBySession.set(input.sessionID, latestUser)
           else latestUserBySession.delete(input.sessionID)

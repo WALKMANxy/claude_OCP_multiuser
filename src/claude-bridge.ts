@@ -67,6 +67,7 @@ import {
   type ManagedSession,
   type RelayTurnHandle,
   taggedUserId,
+  restoreMessageTags,
   pluginStop,
   latestUserId,
   readWithin,
@@ -3330,7 +3331,9 @@ export class ClaudeBridgeManager {
       supportedUrls: {},
 
       async doStream(options: LanguageModelV3CallOptions) {
-        return withSideQuestions(options)
+        // The context hook's tag markers, back on their messages before anything reads the prompt.
+        const prompt = restoreMessageTags(options.prompt)
+        return withSideQuestions(prompt === options.prompt ? options : { ...options, prompt })
       },
 
       async doStreamInner(options: LanguageModelV3CallOptions) {

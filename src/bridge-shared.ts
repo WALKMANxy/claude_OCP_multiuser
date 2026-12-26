@@ -220,6 +220,51 @@ export function taggedUserId(message: LanguageModelV3Prompt[number]): string | u
   return typeof id === "string" ? id : undefined
 }
 
+/**
+ * OpenCode 2.6 passes only a user message's text and files on to the model (no metadata), so the
+ * context hook carries each message's `claudeMultiuser` tag (its ID, and a checkpoint's undelivered
+ * record) in a last text part of its own, and doStream takes it back out (restoreMessageTags) first.
+ */
+const MESSAGE_TAG_MARKER = /^\u2063claude-multiuser-tag:([A-Za-z0-9_-]+)\u2063$/
+
+/** A user message from the context hook, with its tag carried in a marker text part. */
+export function withMessageTagMarker<T extends { content?: unknown }>(message: T, tag: Record<string, unknown>): T {
+  const marker = { type: "text", text: `\u2063claude-multiuser-tag:${Buffer.from(JSON.stringify(tag)).toString("base64url")}\u2063` }
+  const content = typeof message.content === "string"
+    ? [{ type: "text", text: message.content }, marker]
+    : Array.isArray(message.content) ? [...message.content, marker] : undefined
+  return content ? { ...message, content } : message
+}
+
+function markerTag(part: any): Record<string, unknown> | undefined {
+  if (part?.type !== "text" || typeof part.text !== "string") return undefined
+  const found = MESSAGE_TAG_MARKER.exec(part.text)
+  if (!found) return undefined
+  try {
+    const tag = JSON.parse(Buffer.from(found[1], "base64url").toString("utf8"))
+    return tag && typeof tag === "object" && !Array.isArray(tag) ? tag : {}
+  } catch {
+    return {}
+  }
+}
+
+/** The prompt with each marker part removed and its tag put on the message (as before OpenCode 2.6). */
+export function restoreMessageTags(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
+  if (!prompt.some((m) => m.role === "user" && m.content.some((part) => markerTag(part) !== undefined))) return prompt
+  return prompt.map((m) => {
+    if (m.role !== "user") return m
+    let tag: Record<string, unknown> | undefined
+    const content = m.content.filter((part) => {
+      const found = markerTag(part)
+      if (found) tag ??= found
+      return !found
+    })
+    if (tag === undefined) return m
+    const own = (m.providerOptions as any)?.claudeMultiuser
+    return { ...m, content, providerOptions: { ...m.providerOptions, claudeMultiuser: { ...own, ...tag } } } as typeof m
+  })
+}
+
 export function latestUserId(options: LanguageModelV3CallOptions): string | undefined {
   const message = options.prompt.findLast((part) => part.role === "user")
   return (message && taggedUserId(message)) ?? options.headers?.["x-opencode-user-message-id"]

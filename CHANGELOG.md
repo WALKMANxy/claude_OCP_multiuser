@@ -7,6 +7,7 @@
 - OpenCode's plugin consent dialog showed an old version number for the plugin.
 - On OpenCode 2.6+, Claude could answer twice: a step the plugin ends itself without showing anything (a message sent with Send now, one Claude already had, a side question, Claude finishing just after Send now) made OpenCode ask Claude again for a "visible response". Such a step now ends the turn quietly.
 - Every message started a new Claude session that got the whole chat again as text (more tokens, no prompt cache, no memory of earlier tool use) once a crash or power cut had left the profile's chat records blank: the plugin wouldn't write over a file it couldn't read, so it could no longer save which Claude session a chat uses, nor any chat setting. A blank file is now written afresh, and the plugin flushes its files to disk before replacing them, so a crash can no longer blank them.
+- On OpenCode 2.6+, the plugin couldn't tell which of a chat's messages Claude already had, nor what a compaction left undelivered: OpenCode 2.6 no longer passes a message's details on to the model. A message could be given to Claude again, or left out. Each message's tag now travels in a hidden marker the plugin removes before Claude sees the prompt.
 
 ## 0.5.3 (2026-12-22)
 
