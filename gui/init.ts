@@ -104,6 +104,11 @@ interface LoginState {
   cancelling: boolean
 }
 
+type UsageMode = "cached" | "normal" | "force"
+const USAGE_MODE_RANK: Record<UsageMode, number> = { cached: 0, normal: 1, force: 2 }
+/** The server's answer to a cache read when it has nothing cached. */
+const isEmptyUsage = (u: UsageSummary) => !u.error && u.buckets.length === 0 && u.fetchedAt === 0
+
 const RPC_ID = "claude-multiuser"
 const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 const EXPIRY_WARNING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
@@ -125,6 +130,11 @@ const MODE_OPTIONS: { id: ApprovalMode; label: string; detail: string }[] = [
 ]
 const MODE_LABELS: Record<ApprovalMode, string> = { auto: "Auto", "accept-edits": "Accept edits", default: "Ask", plan: "Plan" }
 
+/** The `/usage` bucket each reply's limit matches, as the server's `WINDOW_TO_BUCKET`. */
+const LIVE_WINDOW_BUCKETS: Record<string, string> = {
+  five_hour: "current-session",
+  seven_day: "current-week-all-models",
+}
 const LIVE_WINDOW_LABELS: Record<string, string> = {
   five_hour: "Current session",
   seven_day: "Current week (all models)",
@@ -500,14 +510,49 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  const loadUsage = async (pid: string, directory?: string, force = false): Promise<UsageSummary | undefined> => {
-    if (usageLoading.has(pid)) return usageMap.get(pid)
-    usageLoading.add(pid)
-    bump()
+  // "cached" only reads the server's cache (never runs `claude -p /usage`), "normal" uses the
+  // server's cache while fresh and fetches otherwise, "force" always fetches.
+  const usageInFlight = new Map<string, { mode: UsageMode; promise: Promise<UsageSummary | undefined> }>()
+  // Per profile, the latest request started: only it may show an error.
+  const usageGeneration = new Map<string, number>()
+  const loadUsage = (pid: string, directory?: string, mode: UsageMode = "normal"): Promise<UsageSummary | undefined> => {
+    const pending = usageInFlight.get(pid)
+    // A request already on its way answers this one unless this one asks for more.
+    if (pending && USAGE_MODE_RANK[pending.mode] >= USAGE_MODE_RANK[mode]) return pending.promise
+    const promise = fetchUsage(pid, directory, mode).finally(() => {
+      if (usageInFlight.get(pid)?.promise === promise) {
+        usageInFlight.delete(pid)
+        usageLoading.delete(pid)
+        bump()
+      }
+    })
+    usageInFlight.set(pid, { mode, promise })
+    // Only a real fetch shows the loading state; a cache read is instant.
+    if (mode !== "cached") {
+      usageLoading.add(pid)
+      bump()
+    }
+    return promise
+  }
+
+  const fetchUsage = async (pid: string, directory: string | undefined, mode: UsageMode): Promise<UsageSummary | undefined> => {
+    const force = mode === "force"
+    const generation = (usageGeneration.get(pid) ?? 0) + 1
+    usageGeneration.set(pid, generation)
+    const latest = () => usageGeneration.get(pid) === generation
     try {
-      const out = await rpc<UsageSummary>("getUsage", { profileId: pid, force, cachedOnly: !force }, directory)
-      usageMap.set(pid, out)
-      return out
+      const out = await rpc<UsageSummary>("getUsage", { profileId: pid, force, cachedOnly: mode === "cached" }, directory)
+      // An empty cache answers with nothing at all: that isn't a result to show.
+      if (isEmptyUsage(out)) return usageMap.get(pid)
+      const prev = usageMap.get(pid)
+      if (out.error) {
+        // An error shows only when no later request has been made since.
+        if (latest() && mode !== "cached") usageMap.set(pid, out)
+        return out
+      }
+      // Answers can arrive out of order: never replace newer figures with older ones.
+      if (!prev || prev.error || out.fetchedAt >= prev.fetchedAt) usageMap.set(pid, out)
+      return usageMap.get(pid)
     } catch (err) {
       const prev = usageMap.get(pid)
       const failed: UsageSummary = {
@@ -518,48 +563,59 @@ export default plugin.defineWindow((ctx) => {
         credentialExpiresAt: prev?.credentialExpiresAt ?? null,
         error: fmtErr(err),
       }
-      if (force) usageMap.set(pid, failed)
+      // A failed fetch says so in the card unless a later request was made; a failed cache read changes nothing.
+      if (mode !== "cached" && latest()) usageMap.set(pid, failed)
       return failed
-    } finally {
-      usageLoading.delete(pid)
-      bump()
     }
   }
 
   const loadLive = async (pid: string, directory?: string) => {
     try {
       const out = await rpc<{ live: LiveQuota | null }>("getLiveQuota", { profileId: pid }, directory)
-      if (out.live) {
+      const prev = liveMap.get(pid)
+      // An answer that arrives after a newer reply's figures doesn't replace them.
+      if (out.live && out.live.windows.length > 0 && (!prev || out.live.at >= prev.at)) {
         liveMap.set(pid, out.live)
         bump()
       }
     } catch {}
   }
 
+  // What the pill and the card show, so the two never disagree: the last `/usage` with any newer
+  // reply's session and weekly limits laid over it (as the server does), or the reply's limits alone.
+  const quotaRows = (pid: string): { rows: QuotaBucket[]; fromUsage: boolean } => {
+    const usage = usageMap.get(pid)
+    const live = liveMap.get(pid)
+    const liveRows: QuotaBucket[] = (live?.windows ?? []).map((w) => ({
+      id: LIVE_WINDOW_BUCKETS[w.name] ?? `live-${w.name}`,
+      label: LIVE_WINDOW_LABELS[w.name] ?? w.name.replace(/_/g, " "),
+      usedPercent: w.usedPercent,
+      remainingPercent: 100 - w.usedPercent,
+      resetLabel: w.resetLabel ?? "",
+    }))
+    if (!usage || usage.error || usage.buckets.length === 0) return { rows: liveRows, fromUsage: false }
+    if (!live || live.at <= usage.fetchedAt || liveRows.length === 0) return { rows: usage.buckets, fromUsage: true }
+    const byId = new Map(liveRows.map((r) => [r.id, r]))
+    const rows = usage.buckets.map((b) => {
+      const r = byId.get(b.id)
+      if (!r) return b
+      byId.delete(b.id)
+      return { ...b, usedPercent: r.usedPercent, remainingPercent: r.remainingPercent, resetLabel: r.resetLabel || b.resetLabel }
+    })
+    return { rows: [...rows, ...byId.values()], fromUsage: true }
+  }
+
   // Quota circle: the highest percent used across limits, and one hover line per limit.
   const quotaView = (pid: string): { percent: number; lines: string[] } | undefined => {
-    const live = liveMap.get(pid)
-    const usage = usageMap.get(pid)
-    const liveHasData = Boolean(live && live.windows.length > 0)
-    if (usage && !usage.error && usage.buckets.length > 0 && (!liveHasData || usage.fetchedAt >= live!.at)) {
-      return {
-        percent: Math.max(...usage.buckets.map((b) => b.usedPercent)),
-        lines: usage.buckets.map((b) => {
-          const reset = formatResetText(b.resetLabel)
-          return `${b.label}: ${Math.round(b.usedPercent)}% used${reset ? `, ${reset}` : ""}`
-        }),
-      }
+    const { rows } = quotaRows(pid)
+    if (rows.length === 0) return undefined
+    return {
+      percent: Math.max(...rows.map((b) => b.usedPercent)),
+      lines: rows.map((b) => {
+        const reset = formatResetText(b.resetLabel)
+        return `${b.label}: ${Math.round(b.usedPercent)}% used${reset ? `, ${reset}` : ""}`
+      }),
     }
-    if (live && liveHasData) {
-      return {
-        percent: Math.max(...live.windows.map((w) => w.usedPercent)),
-        lines: live.windows.map((w) => {
-          const reset = formatResetText(w.resetLabel)
-          return `${LIVE_WINDOW_LABELS[w.name] ?? w.name.replace(/_/g, " ")}: ${w.usedPercent}% used${reset ? `, ${reset}` : ""}`
-        }),
-      }
-    }
-    return undefined
   }
 
   // First sight of a (session, profile): load what the pill shows.
@@ -572,7 +628,7 @@ export default plugin.defineWindow((ctx) => {
     void fetchState(sid, pid, directory)
     void fetchActivity(sid, pid, directory)
     if (!authMap.has(pid)) void refreshAuth(pid, directory)
-    if (!usageMap.has(pid)) void loadUsage(pid, directory, false)
+    if (!usageMap.has(pid)) void loadUsage(pid, directory, "cached")
     if (!liveMap.has(pid)) void loadLive(pid, directory)
     if (!chatDefaults) void refreshChatDefaults(directory)
   }
@@ -620,7 +676,7 @@ export default plugin.defineWindow((ctx) => {
       case "authChanged": {
         authMap.set(data.profileId, data.auth)
         if (data.auth?.status === "authenticated" && !loginsRunning.has(data.profileId) && usageMap.get(data.profileId)?.error) {
-          void loadUsage(data.profileId, currentDirectory(), true)
+          void loadUsage(data.profileId, currentDirectory(), "force")
         }
         bump()
         break
@@ -631,7 +687,13 @@ export default plugin.defineWindow((ctx) => {
         break
       }
       case "usageChanged": {
-        if (data.live) liveMap.set(data.profileId, data.live)
+        const live = data.live as LiveQuota | undefined
+        const prev = liveMap.get(data.profileId)
+        if (live && live.windows.length > 0 && (!prev || live.at >= prev.at)) liveMap.set(data.profileId, live)
+        // Figures already shown pick up the new numbers from the server's cache, which lays the
+        // stream's snapshot over the last `/usage`; this never runs `claude -p /usage`.
+        const shown = usageMap.get(data.profileId)
+        if (shown && !shown.error && shown.buckets.length > 0) void loadUsage(data.profileId, currentDirectory(), "cached")
         bump()
         break
       }
@@ -656,7 +718,7 @@ export default plugin.defineWindow((ctx) => {
     const dir = currentDirectory()
     void refreshAuth(pid, dir, true)
     refreshAllStatesFor(pid)
-    void loadUsage(pid, dir, true)
+    void loadUsage(pid, dir, "force")
   }
 
   const setLogin = (pid: string, patch: Partial<LoginState>) => {
@@ -1100,44 +1162,42 @@ export default plugin.defineWindow((ctx) => {
   function renderUsage(pid: string, dir?: string): UiNode {
     const usage = usageMap.get(pid)
     const loading = usageLoading.has(pid)
-    let body: (UiNode | null)[]
-    if (!usage) {
-      body = [hint(loading ? "Loading quota..." : "Click Refresh to load quota.")]
-    } else if (usage.error || usage.buckets.length === 0) {
-      body = [hint(usage.error ?? "No quota data available.")]
-    } else {
-      body = usage.buckets.map((b) => {
-        // Usage, like the pill's circle: the bar fills as the limit is used.
-        const used = Math.max(0, Math.min(100, Math.round(b.usedPercent)))
-        const reset = formatResetText(b.resetLabel)
-        return ui.col({ key: `bucket-${b.id}`, gap: 3 }, [
-          // Label and percent on the left, the reset on the right; the reset wraps below when it doesn't fit.
-          ui.row({ gap: 8, align: "end", justify: "between", wrap: true }, [
-            ui.row({ gap: 5, align: "end", shrink: true }, [
-              ui.text(b.label, { size: 11.5, lineHeight: 15, color: "text-weak", wrap: true, shrink: true }),
-              ui.text(`${used}% used`, { size: 11.5, lineHeight: 15, weight: 560, color: "text-strong", noWrap: true }),
-            ]),
-            reset ? ui.text(reset, { size: 11, lineHeight: 15, color: "text-weaker", noWrap: true }) : null,
+    const { rows, fromUsage: hasUsage } = quotaRows(pid)
+    const body: (UiNode | null)[] = rows.map((b) => {
+      // Usage, like the pill's circle: the bar fills as the limit is used.
+      const used = Math.max(0, Math.min(100, Math.round(b.usedPercent)))
+      const reset = formatResetText(b.resetLabel)
+      return ui.col({ key: `bucket-${b.id}`, gap: 3 }, [
+        // Label and percent on the left, the reset on the right; the reset wraps below when it doesn't fit.
+        ui.row({ gap: 8, align: "end", justify: "between", wrap: true }, [
+          ui.row({ gap: 5, align: "end", shrink: true }, [
+            ui.text(b.label, { size: 11.5, lineHeight: 15, color: "text-weak", wrap: true, shrink: true }),
+            ui.text(`${used}% used`, { size: 11.5, lineHeight: 15, weight: 560, color: "text-strong", noWrap: true }),
           ]),
-          ui.progressBar({ value: used, max: 100, tone: barTone(used), height: 4 }),
-        ])
-      })
-      if (usage.activity.length > 0) {
-        body.push(
-          ui.col({ gap: 6 }, [
-            ui.divider(),
-            ui.col(
-              { gap: 2 },
-              usage.activity.map((a, i) => ui.text(formatActivityEntry(a), { key: `act-${i}`, size: 11, lineHeight: 15, color: "text-weaker" })),
-            ),
-          ]),
-        )
-      }
+          reset ? ui.text(reset, { size: 11, lineHeight: 15, color: "text-weaker", noWrap: true }) : null,
+        ]),
+        ui.progressBar({ value: used, max: 100, tone: barTone(used), height: 4 }),
+      ])
+    })
+    if (!hasUsage) {
+      const note = usage?.error ?? (loading ? "Loading quota..." : usage ? "No quota data available." : "Click Refresh to load quota.")
+      // With the live limits on screen, an empty `/usage` or a pending load needs no note.
+      if (rows.length === 0 || usage?.error) body.push(hint(note))
+    } else if (usage!.activity.length > 0) {
+      body.push(
+        ui.col({ gap: 6 }, [
+          ui.divider(),
+          ui.col(
+            { gap: 2 },
+            usage!.activity.map((a, i) => ui.text(formatActivityEntry(a), { key: `act-${i}`, size: 11, lineHeight: 15, color: "text-weaker" })),
+          ),
+        ]),
+      )
     }
     return ui.col({ gap: 6 }, [
       ui.row({ gap: 8, align: "center", justify: "between" }, [
         sectionTitle("Quota & resets"),
-        smallButton("Refresh", { icon: "refresh", loading, onPress: () => void loadUsage(pid, dir, true) }),
+        smallButton("Refresh", { icon: "refresh", loading, onPress: () => void loadUsage(pid, dir, "force") }),
       ]),
       card({}, body),
     ])
@@ -1231,7 +1291,7 @@ export default plugin.defineWindow((ctx) => {
       void fetchState(sid, pid, dir, true)
       void fetchActivity(sid, pid, dir, true)
       void refreshAuth(pid, dir, false)
-      void loadUsage(pid, dir, false)
+      void loadUsage(pid, dir, "normal")
     }
 
     const st = sessionStates.get(target)
@@ -1383,11 +1443,9 @@ export default plugin.defineWindow((ctx) => {
     usageOpen: new Set<string>(),
   }
 
-  // Manage's "Check usage": the cached figures first, then a live fetch when there are none.
-  async function openProfileUsage(pid: string) {
-    const dir = currentDirectory()
-    const cached = usageMap.get(pid) ?? (await loadUsage(pid, dir, false))
-    if (!cached || (!cached.error && cached.buckets.length === 0)) await loadUsage(pid, dir, true)
+  // Manage's "Check usage": the server's figures while fresh, a fetch otherwise.
+  function openProfileUsage(pid: string) {
+    void loadUsage(pid, currentDirectory(), "normal")
   }
 
   function renderUsageToggle(p: ProfileInfo): UiNode {
@@ -1405,7 +1463,7 @@ export default plugin.defineWindow((ctx) => {
             if (open) manage.usageOpen.delete(p.id)
             else {
               manage.usageOpen.add(p.id)
-              void openProfileUsage(p.id)
+              openProfileUsage(p.id)
             }
             bump()
           },
@@ -1960,7 +2018,7 @@ export default plugin.defineWindow((ctx) => {
       const name = profileName(pid)
       const loading = Toast.Show({ title: `Fetching ${name} quota...`, variant: "loading", persistent: true })
       try {
-        const summary = await loadUsage(pid, dir, true)
+        const summary = await loadUsage(pid, dir, "force")
         if (!summary) return
         Toast.Show({
           title: summary.error ? `${name} quota error` : `${name} Quota & Resets`,
