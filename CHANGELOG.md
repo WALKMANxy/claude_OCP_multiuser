@@ -5,6 +5,7 @@
 ### Fixed
 - The popover's Quota & resets card could go blank, or show older figures than the pill, when a refresh failed or answers arrived out of order.
 - OpenCode's plugin consent dialog showed an old version number for the plugin.
+- On OpenCode 2.6+, Claude could answer twice: a step the plugin ends itself without showing anything (a message sent with Send now, one Claude already had, a side question, Claude finishing just after Send now) made OpenCode ask Claude again for a "visible response". Such a step now ends the turn quietly.
 
 ## 0.5.3 (2026-12-22)
 

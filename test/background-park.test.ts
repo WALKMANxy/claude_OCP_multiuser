@@ -839,7 +839,8 @@ describe("a Claude Code left running for a background command", () => {
       ],
     } as any)).stream)
     expect(await pending).toMatchObject({ isError: false, content: [{ text: "subagent answer" }] })
-    expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" } })
+    // Nothing shown in that step: "tool-calls" without calls, or OpenCode 2.6 would ask Claude again.
+    expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "background_relay" } })
     // Idle again, same process: the next message goes to it.
     expect(procs).toHaveLength(1)
     expect(killed).toHaveLength(0)

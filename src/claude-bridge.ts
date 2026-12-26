@@ -67,6 +67,7 @@ import {
   type ManagedSession,
   type RelayTurnHandle,
   taggedUserId,
+  pluginStop,
   latestUserId,
   readWithin,
   LIVE_PERMISSION_MODES,
@@ -3250,7 +3251,7 @@ export class ClaudeBridgeManager {
             stream: new ReadableStream<LanguageModelV3StreamPart>({
               start(controller) {
                 controller.enqueue({ type: "stream-start", warnings: [] })
-                controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "side_question_shown" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+                controller.enqueue({ type: "finish", finishReason: pluginStop(false, "side_question_shown"), usage: emptyUsage(), providerMetadata: localStatusMeta })
                 controller.close()
               },
             }),
@@ -3412,7 +3413,7 @@ export class ClaudeBridgeManager {
             stream: new ReadableStream<LanguageModelV3StreamPart>({
               start(controller) {
                 controller.enqueue({ type: "stream-start", warnings: [] })
-                controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_wake_idle" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+                controller.enqueue({ type: "finish", finishReason: pluginStop(false, "background_wake_idle"), usage: emptyUsage(), providerMetadata: localStatusMeta })
                 controller.close()
               },
             }),
@@ -3501,7 +3502,7 @@ export class ClaudeBridgeManager {
               stream: new ReadableStream<LanguageModelV3StreamPart>({
                 start(controller) {
                   controller.enqueue({ type: "stream-start", warnings: [] })
-                  controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "already_steered" }, usage: emptyUsage(), providerMetadata: profileMeta })
+                  controller.enqueue({ type: "finish", finishReason: pluginStop(false, "already_steered"), usage: emptyUsage(), providerMetadata: profileMeta })
                   controller.close()
                 },
               }),

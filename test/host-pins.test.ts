@@ -257,14 +257,15 @@ describe("host pins: requests that touch no process", () => {
     const first = drain((await model().doStream(request([tagged("u1", "go")]))).stream)
     await tick()
     expect(bridge.steerSession(SID, "u2", "and this")).toBe(true)
-    expect((await first).at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+    // A hand-over that showed nothing ends as "tool-calls": OpenCode 2.6 asks the model again after an empty "stop".
+    expect((await first).at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "steer" } })
     // Nobody attached for the steer: the turn is abandoned.
     await tick(60)
     expect((bridge as any).relayTurns.size).toBe(0)
     const before = procs[0].written.length
     const parts = await drain((await model().doStream(request([tagged("u2", "and this")]))).stream)
     expect(parts.map((p) => p.type)).toEqual(["stream-start", "finish"])
-    expect(parts.at(-1).finishReason).toEqual({ unified: "stop", raw: "already_steered" })
+    expect(parts.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "already_steered" })
     expect(procs).toHaveLength(1)
     expect(procs[0].written.length).toBe(before)
     bridge.disposeAll()
@@ -274,14 +275,14 @@ describe("host pins: requests that touch no process", () => {
     const { bridge, procs, killed, model, request, parked } = setup()
     const idle = await drain((await model().doStream(request(BACKGROUND_WAKE_TEXT))).stream)
     expect(idle.map((p) => p.type)).toEqual(["stream-start", "finish"])
-    expect(idle.at(-1).finishReason).toEqual({ unified: "stop", raw: "background_wake_idle" })
+    expect(idle.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "background_wake_idle" })
     expect(procs).toHaveLength(0)
 
     await parked()
     const before = procs[0].written.length
     for (const wake of [BACKGROUND_WAKE_TEXT, RELAY_WAKE_TEXT]) {
       const stale = await drain((await model().doStream(request(wake))).stream)
-      expect(stale.at(-1).finishReason).toEqual({ unified: "stop", raw: "background_wake_idle" })
+      expect(stale.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "background_wake_idle" })
     }
     expect(procs).toHaveLength(1)
     expect(procs[0].written.length).toBe(before)

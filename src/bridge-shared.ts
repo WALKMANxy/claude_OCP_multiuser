@@ -197,6 +197,22 @@ export const argsKeyOf = (args: unknown): string => {
   }
 }
 
+/** Whether OpenCode 2.6 counts this part as visible output of its step (reasoning doesn't). */
+export function isVisiblePart(part: LanguageModelV3StreamPart): boolean {
+  return (part.type === "text-delta" && part.delta.trim().length > 0) ||
+    part.type === "tool-input-start" || part.type === "tool-call"
+}
+
+/**
+ * The finish of a step the plugin ends itself (a hand-over, a park, an interrupt). OpenCode 2.6
+ * answers a "stop" step that showed nothing with "Your previous response had no visible output"
+ * and asks the model again (a duplicate reply). A "tool-calls" step without calls just ends the
+ * turn, so an empty step ends with that instead ("unknown" finish reasons fail the run).
+ */
+export function pluginStop(shown: boolean, raw: string): { unified: "stop" | "tool-calls"; raw: string } {
+  return { unified: shown ? "stop" : "tool-calls", raw }
+}
+
 export const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
 
 export function taggedUserId(message: LanguageModelV3Prompt[number]): string | undefined {

@@ -110,7 +110,8 @@ describe("Send now", () => {
       line(proc, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_native", content: "native answer" }] } })
       const parts = await firstParts
       expect(parts.filter((p) => p.type === "tool-call" || p.type === "tool-result").map((p) => p.type)).toEqual(["tool-call", "tool-result"])
-      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steer" } })
+      // The step showed a tool call: a normal "stop" (its footer shows).
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
       // The Claude process can finish before OpenCode's request gets back.
       text(proc, "both received")
       line(proc, { type: "result", result: "both received" })
@@ -119,6 +120,29 @@ describe("Send now", () => {
       expect((await readAll(next.stream)).find((p) => p.type === "text-delta")?.delta).toBe("both received")
       expect(procs).toHaveLength(1)
       expect(writes).toEqual(["one", "two"])
+    } finally {
+      bridge.disposeAll()
+    }
+  })
+
+  test("a step attached after the hand-over that holds only the turn's end finishes \"tool-calls\" (no OpenCode 2.6 nudge)", async () => {
+    const { bridge, procs } = makeBridge()
+    try {
+      const headers = { "x-opencode-session-id": "steer-empty-end" }
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
+      const proc = procs[0]
+      const firstParts = readAll(first.stream)
+      text(proc, "on it")
+      await tick()
+      expect(bridge.steerSession("steer-empty-end", "msg", "and this")).toBe(true)
+      expect((await firstParts).at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
+      // Claude ends its turn with nothing more to say before OpenCode attaches.
+      line(proc, { type: "result", subtype: "success", result: "on it" })
+      exit(proc)
+      const next = await readAll((await lm.doStream({ headers, prompt: [taggedUser("original", "go"), taggedUser("msg", "and this")] } as any)).stream)
+      expect(next.some((p) => p.type === "text-delta")).toBe(false)
+      expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "success" } })
     } finally {
       bridge.disposeAll()
     }

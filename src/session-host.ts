@@ -32,6 +32,8 @@ import {
   relayError,
   taggedUserId,
   latestUserId,
+  isVisiblePart,
+  pluginStop,
   readWithin,
   LIVE_PERMISSION_MODES,
   controlLine,
@@ -178,6 +180,10 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   /** Output tokens already reported in earlier steps' finish parts. */
   reportedOutput = 0
   stepsEnded = 0
+  /** Whether the current step (or the output buffered for the next) showed anything: OpenCode 2.6 nudges an empty "stop" step. */
+  stepShown = false
+  /** Whether the current step is the one OpenCode attached after a hand-over (Send now). */
+  stepAfterSteer = false
   /** False once OpenCode's step limit is reached (toolChoice none): no more relayed calls. */
   toolsAllowedFlag!: boolean
   /** Messages the user sent during relayed tool rounds (all rounds): a follow-up turn later. */
@@ -320,7 +326,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         next.enqueue({ type: "stream-start", warnings: [] })
         if (abortSignal?.aborted && !this.closed && this.parkedFlag) {
           // Stopped before it started: the parked process stays as it is.
-          next.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "interrupted" }, usage: emptyUsage(), providerMetadata: localStatusMeta })
+          next.enqueue({ type: "finish", finishReason: pluginStop(false, "interrupted"), usage: emptyUsage(), providerMetadata: localStatusMeta })
           next.close()
           return
         }
@@ -678,12 +684,14 @@ export class ClaudeSessionHost implements RelayTurnHandle {
           if (!sawEnd) {
             next.enqueue({
               type: "finish",
-              finishReason: { unified: "stop", raw: "interrupted" },
+              finishReason: pluginStop(this.stepShown, "interrupted"),
               usage: emptyUsage(),
               providerMetadata: profileMeta,
             })
           }
           this.ctrl = undefined
+          this.stepShown = false
+          this.stepAfterSteer = false
           this.unregisterRelay()
           try {
             next.close()
@@ -815,6 +823,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       host.terminatedExternally = true
       host.closed = true
       host.ctrl = undefined
+      host.stepShown = false
+      host.stepAfterSteer = false
       host.dispatched.clear()
       host.detachedForSteer = false
       host.cleanupProc()
@@ -875,6 +885,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
 
   safeEnqueue = (part: LanguageModelV3StreamPart) => {
     if (this.closed) return
+    // Buffered output shows in the step that attaches next.
+    if (isVisiblePart(part)) this.stepShown = true
     if (!this.ctrl) {
       this.bufferSize += "delta" in part && typeof part.delta === "string" ? part.delta.length : 0
       if (this.buffered.length >= 8_192 || this.bufferSize > 2_000_000) {
@@ -897,6 +909,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.cleanupProc()
     const current = this.ctrl
     this.ctrl = undefined
+    this.stepShown = false
+    this.stepAfterSteer = false
     if (current) {
       try {
         current.close()
@@ -1098,7 +1112,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     if (!ephemeral) session.lastError = null
     this.safeEnqueue({
       type: "finish",
-      finishReason: { unified: "stop", raw: typeof msg.subtype === "string" ? msg.subtype : "parked" },
+      finishReason: pluginStop(this.stepShown, typeof msg.subtype === "string" ? msg.subtype : "parked"),
       usage: this.stepUsage(msg.usage),
       providerMetadata: profileMeta,
     })
@@ -1121,6 +1135,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.stepSignal = undefined
     this.cancelOwner = undefined
     this.ctrl = undefined
+    this.stepShown = false
+    this.stepAfterSteer = false
     try {
       current.close()
     } catch {}
@@ -1198,10 +1214,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     if (allowFollowUp && this.chainFollowUp()) return
     this.safeEnqueue({
       type: "finish",
-      finishReason: {
-        unified: "stop",
-        raw: typeof msg.subtype === "string" ? msg.subtype : rawFallback,
-      },
+      // A step attached after a hand-over can hold only the turn's end: Claude already finished.
+      // (An answer that is empty on its own still gets OpenCode's nudge.)
+      finishReason: pluginStop(this.stepShown || !this.stepAfterSteer, typeof msg.subtype === "string" ? msg.subtype : rawFallback),
       usage: this.stepUsage(msg.usage),
       providerMetadata: profileMeta,
     })
@@ -1222,6 +1237,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     const carriedOutput = Math.max(0, this.translator.totalOutputTokens - this.reportedOutput)
     this.reportedOutput = this.translator.totalOutputTokens
     this.ctrl = undefined
+    this.stepShown = false
+    this.stepAfterSteer = false
     this.closed = true
     this.cleanupProc()
     this.pipeFollowUp(target, prompt, carriedOutput)
@@ -1316,6 +1333,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.cancelOwner = undefined
     const current = this.ctrl
     this.ctrl = undefined
+    this.stepShown = false
+    this.stepAfterSteer = forSteer
     this.detachedForSteer = forSteer
     this.steerDeadline = 0
     clearTimeout(this.detachTimer)
@@ -1339,7 +1358,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.translator.closeOpenBlocks()
     this.safeEnqueue({
       type: "finish",
-      finishReason: { unified: "stop", raw: "steer" },
+      finishReason: pluginStop(this.stepShown, "steer"),
       usage: this.stepUsage(undefined),
       providerMetadata: profileMeta,
     })
@@ -1437,7 +1456,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     }
     const current = this.ctrl
     this.translator.closeOpenBlocks()
-    this.safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" }, usage: this.stepUsage(undefined), providerMetadata: profileMeta })
+    this.safeEnqueue({ type: "finish", finishReason: pluginStop(this.stepShown, "background_relay"), usage: this.stepUsage(undefined), providerMetadata: profileMeta })
     this.enterParked(current)
     return true
   }
@@ -1478,7 +1497,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       this.steerMessages.length = 0
       this.relayWake = false
       this.translator.closeOpenBlocks()
-      this.safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: "interrupted" }, usage: this.stepUsage(undefined), providerMetadata: profileMeta })
+      this.safeEnqueue({ type: "finish", finishReason: pluginStop(this.stepShown, "interrupted"), usage: this.stepUsage(undefined), providerMetadata: profileMeta })
       this.enterParked(current)
       return true
     }
@@ -1504,7 +1523,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
     this.safeEnqueue({
       type: "finish",
-      finishReason: { unified: "stop", raw: "interrupted" },
+      finishReason: pluginStop(this.stepShown, "interrupted"),
       usage: this.stepUsage(undefined),
       providerMetadata: profileMeta,
     })
@@ -1803,7 +1822,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     } else {
       this.safeEnqueue({
         type: "finish",
-        finishReason: { unified: "stop", raw: "eof" },
+        finishReason: pluginStop(this.stepShown, "eof"),
         usage: this.stepUsage(undefined),
         providerMetadata: profileMeta,
       })
