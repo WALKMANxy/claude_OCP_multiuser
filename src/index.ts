@@ -1391,9 +1391,12 @@ export default Plugin.define({
               }
               if (evt.type === "session.inbox.enqueued") {
                 const { item, inboxID } = evt.data
-                if (item.type === "user" && item.delivery === "steer" && !item.payload.files?.length &&
-                    !item.payload.skills?.length && !item.payload.agents?.length) {
-                  bridge.steerSession(sid, inboxID, item.payload.text)
+                // A subagent's result or another session's message (synthetic) too: Claude gets it
+                // mid-answer, as Claude Code would on its own, not only once its whole answer ends.
+                const payload = item.payload as { text?: unknown; files?: unknown[]; skills?: unknown[]; agents?: unknown[] }
+                if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string" && !payload.files?.length &&
+                    !payload.skills?.length && !payload.agents?.length) {
+                  bridge.steerSession(sid, inboxID, payload.text)
                 }
               } else if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivery.changed") {
                 // A message Claude already took can't be taken back: switched to "queue", OpenCode

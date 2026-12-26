@@ -607,20 +607,23 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       hook("sdk")(sdk)
       const lm = sdk.sdk.languageModel(model.id)
       const { stream } = await lm.doStream({ headers: input.headers, prompt: input.messages })
-      const event = (id: string, payload: any, directory = tempRoot) => ({
+      const event = (id: string, payload: any, directory = tempRoot, type = "user") => ({
         type: "session.inbox.enqueued", location: { directory },
-        data: { sessionID: input.sessionID, inboxID: id, item: { type: "user", delivery: "steer", payload } },
+        data: { sessionID: input.sessionID, inboxID: id, item: { type, delivery: "steer", payload } },
       })
       inbox.enqueue(event("other", { text: "other location" }, join(tempRoot, "elsewhere")))
       inbox.enqueue(event("attachment", { text: "attached", files: [{}] }))
+      // A subagent's result (synthetic) reaches Claude mid-answer too.
+      inbox.enqueue(event("result", { text: "<background-result>RESULT-ALPHA</background-result>" }, tempRoot, "synthetic"))
       inbox.enqueue(event("steer", { text: "send now" }))
       inbox.close()
       const parts: any[] = []
       for await (const part of stream) parts.push(part)
       expect(parts.at(-1)?.finishReason.raw).toBe("steer")
-      expect(proc.stdinChunks.slice(1).map((chunk: string) => JSON.parse(chunk).message.content)).toEqual(["send now"])
+      expect(proc.stdinChunks.slice(1).map((chunk: string) => JSON.parse(chunk).message.content)).toEqual(["<background-result>RESULT-ALPHA</background-result>", "send now"])
 
       const delivery = { ...input, headers: {}, messages: [
+        { id: "result", role: "user", content: [{ type: "text", text: "<background-result>RESULT-ALPHA</background-result>" }] },
         { id: "steer", role: "user", content: [{ type: "text", text: "send now" }] },
       ] }
       await hook("context")(delivery)
@@ -633,7 +636,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       const nextParts: any[] = []
       for await (const part of next.stream) nextParts.push(part)
       expect(nextParts.find((p) => p.type === "text-delta")?.delta).toBe("same turn")
-      expect(proc.stdinChunks).toHaveLength(2)
+      expect(proc.stdinChunks).toHaveLength(3)
     } finally {
       await cleanup?.()
     }
