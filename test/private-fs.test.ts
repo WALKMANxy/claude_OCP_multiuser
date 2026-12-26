@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createPrivateDir, writePrivateFile } from "../src/private-fs.js"
+import { createPrivateDir, isBlankFileText, writePrivateFile, writePrivateFileAtomic } from "../src/private-fs.js"
 
 describe("private folders and files", () => {
   test("Windows: a new folder outside the user's profile drops inherited access", () => {
@@ -29,5 +29,25 @@ describe("private folders and files", () => {
     createPrivateDir(join(root, "d"))
     expect(statSync(join(root, "d")).mode & 0o777).toBe(0o700)
     rmSync(root, { recursive: true, force: true })
+  })
+})
+
+describe("atomic writes and blank files", () => {
+  test("an atomic write replaces the file whole and leaves no temp file behind", () => {
+    const root = mkdtempSync(join(tmpdir(), "private-fs-"))
+    const file = join(root, "f.json")
+    writeFileSync(file, Buffer.alloc(64))
+    writePrivateFileAtomic(file, '{"a":"\u00e8"}')
+    expect(readFileSync(file, "utf8")).toBe('{"a":"\u00e8"}')
+    expect(readdirSync(root)).toEqual(["f.json"])
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  test("blank means nothing but whitespace or zero bytes", () => {
+    expect(isBlankFileText("")).toBe(true)
+    expect(isBlankFileText(" \r\n\t")).toBe(true)
+    expect(isBlankFileText("\0".repeat(5550))).toBe(true)
+    expect(isBlankFileText("\0\0{}")).toBe(false)
+    expect(isBlankFileText("{not json")).toBe(false)
   })
 })

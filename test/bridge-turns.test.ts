@@ -398,6 +398,27 @@ describe("session map persistence", () => {
     for (const m of [a, b, c]) m.disposeAll()
   })
 
+  test("a file a crash left blank or zeroed is written afresh, so chats resume and settings save again", () => {
+    const sessions = join(root, ".claude1", "opencode-sessions.json")
+    const settings = join(root, ".claude1", "opencode-session-settings.json")
+    const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
+    const profile = (a as any).profiles.get("claude1")
+    // Its size kept, its data never written: what Windows leaves after a power cut.
+    writeFileSync(sessions, Buffer.alloc(5550))
+    writeFileSync(settings, Buffer.alloc(128))
+    expect((a as any).getStoredClaudeSessionId("claude1", "t")).toBeNull()
+    ;(a as any).setStoredClaudeSessionId(profile, "t", "S1")
+    expect(JSON.parse(readFileSync(sessions, "utf8"))).toEqual({ t: "S1" })
+    expect((a as any).getStoredClaudeSessionId("claude1", "t")).toBe("S1")
+    a.setMode("t", "claude1", "default")
+    expect(JSON.parse(readFileSync(settings, "utf8")).t?.mode).toBe("default")
+    // Whitespace only counts as empty too.
+    writeFileSync(sessions, " \n")
+    ;(a as any).setStoredClaudeSessionId(profile, "t2", "S2")
+    expect(JSON.parse(readFileSync(sessions, "utf8"))).toEqual({ t2: "S2" })
+    a.disposeAll()
+  })
+
   test("conflicting writes to the same setting from two loaded instances; turns pick up the other's change", () => {
     const a = new ClaudeBridgeManager({ homeDir: root, cwd: root })
     const b = new ClaudeBridgeManager({ homeDir: root, cwd: root })

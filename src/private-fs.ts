@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { relative, resolve, isAbsolute } from "node:path"
 
@@ -52,7 +52,15 @@ export function writePrivateFile(path: string, text: string, platform: NodeJS.Pl
 export function writePrivateFileAtomic(path: string, text: string, platform: NodeJS.Platform = process.platform): void {
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
   try {
-    writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600, flag: "wx" })
+    // Flushed before the rename: otherwise a crash or power cut can leave the target renamed but
+    // its data never written (a file of zero bytes the plugin can no longer read).
+    const fd = openSync(tmp, "wx", 0o600)
+    try {
+      writeSync(fd, text, null, "utf8")
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     if (platform !== "win32") chmodSync(tmp, 0o600)
     // Windows can refuse a rename for a moment while another process (an antivirus scan, a
     // reader) has the target open.
@@ -90,4 +98,12 @@ function windowsAccount(): string | null {
   } catch {
     return null
   }
+}
+
+/**
+ * True for a file with nothing in it but whitespace or zero bytes: what an empty file, or one
+ * whose data a crash never wrote to disk, reads as. There's nothing in it left to keep.
+ */
+export function isBlankFileText(text: string): boolean {
+  return /^[\s\0]*$/.test(text)
 }

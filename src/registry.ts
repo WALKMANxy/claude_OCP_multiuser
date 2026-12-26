@@ -18,7 +18,7 @@ import {
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, normalize, parse, relative, resolve } from "node:path"
-import { createPrivateDir } from "./private-fs.js"
+import { createPrivateDir, isBlankFileText } from "./private-fs.js"
 import type { ClaudeApprovalMode, ClaudeProfileInfo } from "./rpc.js"
 
 export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
@@ -667,7 +667,7 @@ export function readRegistry(registryPath: string): ClaudeMultiuserRegistry {
     throw err
   }
 
-  if (!rawText.trim()) {
+  if (isBlankFileText(rawText)) {
     return emptyRegistry()
   }
 

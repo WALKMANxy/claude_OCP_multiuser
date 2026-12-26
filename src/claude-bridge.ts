@@ -36,7 +36,7 @@ import type {
 } from "./rpc.js"
 import { formatDuration, type SubagentActivity } from "./stream-translator.js"
 import { openStreamDebugLog, redactSecrets } from "./debug-stream.js"
-import { createPrivateDir, writePrivateFileAtomic } from "./private-fs.js"
+import { createPrivateDir, isBlankFileText, writePrivateFileAtomic } from "./private-fs.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import {
   APPROVE_DESCRIPTOR,
@@ -902,7 +902,10 @@ function updateJsonFile(configDir: string, filename: string, mutate: (onDisk: Re
   try {
     let onDisk: Record<string, any> = {}
     try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8"))
+      const text = readFileSync(filePath, "utf8")
+      // Blank or zeroed by a crash: nothing to keep, so it's written afresh. Kept as it is, no
+      // change could ever be saved again (no chat would resume its Claude session).
+      const parsed = isBlankFileText(text) ? {} : JSON.parse(text)
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false
       onDisk = parsed
     } catch (err) {
