@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `session_send` can message sessions of other projects, by ID or title, not only the current project's. Sessions the chat isn't linked to still ask you first, and the prompt names the other project's folder. The receiving model is told the message comes from another project.
+- `session_list` can list every project's sessions (`all_projects`) and search titles (`search`).
+- `session_spawn` takes a reasoning effort with the model, as `provider/model#effort` (for example `codex-default/gpt-6.2-sol#high`). It used to fail with "Model unavailable".
+
+### Fixed
+- A workflow vanished from the pill and Running now as soon as it had launched, and its agents were never shown. It now stays listed until it ends (with a Stop button), and each of its running agents has its own row and is counted.
+- An agent woken again with a message showed twice in Running now.
+- `session_send` by title could pick the wrong chat, or the calling chat itself, when a title only contained the name. An exact title now always wins, and the calling chat is never a partial match.
+- The pill could miss what was running in a chat opened while the plugins were still loading: its first request failed and wasn't made again. It is now retried.
+- The pill left out running commands whenever agents ran too. It now says "3 running"; an older answer can no longer replace newer live status.
+- A handoff that had to shorten a long checkpoint from another model cut its end, where OpenCode keeps the recent messages, your newest request among them. The summary is cut instead, and the recent messages are kept.
+- Claude's report after a wake-up counted as Claude having seen the chat, so another model's turn just before it was never handed over.
+- The compaction digest kept only the last section of a summary another model had written, losing its decisions and work state. All of it now carries over, within the size limit.
+- When a wake-up arrived together with your message, Claude's next turn could hand over another model's turn a second time, in a new session that ended the background work. A message left unsent at a usage limit could also be skipped for good after a wake-up.
+- A late event of a subagent's earlier run could take over its current one, which then stayed listed or lost its result.
+- A workflow started by a subagent was hidden as if it were a command.
+- An OpenCode tool call over the relay's 8 MB limit could end in a connection reset instead of a "too large" reply, mostly on Windows.
+
 ## 0.5.4 (2026-12-26)
 
 ### Fixed
