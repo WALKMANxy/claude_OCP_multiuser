@@ -153,6 +153,8 @@ export class ClaudeStreamTranslator {
   private readonly finished = new Map<string, SubagentActivity>()
   /** task_id -> tool_use id, for task events that carry only the task id. */
   private readonly taskIds = new Map<string, string>()
+  /** Agents a workflow started (Claude Code reports them only in its progress), by workflow and index. */
+  private readonly workflowAgents = new Map<string, Map<number, SubagentActivity>>()
   /** Background commands a subagent started: part of that subagent, never shown on their own. */
   private readonly ownedTasks = new Set<string>()
   /** A task's raw id -> the raw id of the subagent that started it. */
@@ -368,6 +370,7 @@ export class ClaudeStreamTranslator {
     if (this.running.size > 0) {
       // The process is done: nothing it started is running any more.
       this.running.clear()
+      this.workflowAgents.clear()
       this.activityChanged()
     }
     this.pendingByIndex.clear()
@@ -593,9 +596,57 @@ export class ClaudeStreamTranslator {
 
   /** Subagents and background tasks running now (for the GUI's live status, not the chat). */
   get activity(): SubagentActivity[] {
-    return [...this.running.values()].map((a) =>
+    return [...this.running.values()].flatMap((a) => [
       this.rawTaskId(a.id) ? { ...a, stoppable: true, ...(a.background ? {} : { backgroundable: true }) } : { ...a },
-    )
+      ...[...(this.workflowAgents.get(a.id)?.entries() ?? [])].map(([index, agent]) => ({ ...agent, id: `${a.id}:${index}` })),
+    ])
+  }
+
+  /**
+   * The agents of a workflow, from its progress: `workflow_progress` describes them (queued ones
+   * have no start yet), `workflow_agent_tool_calls` only updates their tool counts. Progress can
+   * come before the workflow's own start: its agents are kept until it is listed.
+   */
+  private noteWorkflowAgents(key: string, msg: any): void {
+    if (!this.running.has(key) && this.finished.has(key)) return
+    const agents = this.workflowAgents.get(key) ?? new Map<number, SubagentActivity>()
+    let changed = false
+    for (const item of Array.isArray(msg.workflow_progress) ? msg.workflow_progress : []) {
+      if (item?.type !== "workflow_agent" || typeof item.index !== "number") continue
+      const live = (item.state === "start" || item.state === "progress") && typeof item.startedAt === "number"
+      if (!live) {
+        changed = agents.delete(item.index) || changed
+        continue
+      }
+      const prev = agents.get(item.index)
+      const tool = typeof item.lastToolName === "string" ? item.lastToolName : ""
+      const detail = typeof item.lastToolSummary === "string" ? item.lastToolSummary : ""
+      const action = tool ? truncate(oneLine(detail ? `${tool}: ${detail}` : tool), MAX_ACTIVITY_ACTION) : prev?.lastAction
+      agents.set(item.index, {
+        id: `${key}:${item.index}`,
+        kind: "subagent",
+        label: truncate(oneLine(typeof item.label === "string" ? item.label : "") || "subagent", MAX_ACTIVITY_ACTION),
+        startedAt: prev?.startedAt ?? this.now(),
+        tools: Math.max(prev?.tools ?? 0, typeof item.toolCalls === "number" ? item.toolCalls : 0),
+        ...(action ? { lastAction: action } : {}),
+        background: true,
+      })
+      changed = true
+    }
+    for (const item of Array.isArray(msg.workflow_agent_tool_calls) ? msg.workflow_agent_tool_calls : []) {
+      const agent = agents.get(item?.index)
+      if (!agent || typeof item.toolCalls !== "number" || item.toolCalls <= agent.tools) continue
+      agent.tools = item.toolCalls
+      changed = true
+    }
+    if (!changed) return
+    this.workflowAgents.set(key, agents)
+    if (!this.running.has(key)) {
+      const early = [...this.workflowAgents.keys()].filter((id) => !this.running.has(id))
+      if (early.length > 20) this.workflowAgents.delete(early[0])
+      return
+    }
+    this.activityChanged()
   }
 
   /** A main-thread Agent call: tracked until its result (or, if backgrounded, its notification). */
@@ -613,14 +664,32 @@ export class ClaudeStreamTranslator {
     this.activityChanged()
   }
 
-  /** The tracking key of a task event: its tool_use id, else its task id. */
+  /**
+   * The tracking key of a task event: its tool_use id, else its task id. An agent woken with
+   * SendMessage reports that call's id from then on: it keeps the entry of its first call.
+   */
   private taskKey(msg: any): string | null {
     if (typeof msg.tool_use_id === "string" && msg.tool_use_id) {
-      if (typeof msg.task_id === "string" && msg.task_id) this.taskIds.set(msg.task_id, msg.tool_use_id)
+      if (typeof msg.task_id === "string" && msg.task_id) {
+        const known = this.taskIds.get(msg.task_id)
+        if (known) return known
+        this.taskIds.set(msg.task_id, msg.tool_use_id)
+        const early = this.workflowAgents.get(msg.task_id)
+        if (early && this.workflowAgents.delete(msg.task_id)) this.workflowAgents.set(msg.tool_use_id, early)
+      }
       return msg.tool_use_id
     }
     if (typeof msg.task_id === "string" && msg.task_id) return this.taskIds.get(msg.task_id) ?? msg.task_id
     return null
+  }
+
+  /**
+   * The entry a subagent's message belongs to. Its messages always name the call that first
+   * started it, which this process may not have seen (an agent of an earlier one, woken again).
+   */
+  private agentKey(msg: any): string | null {
+    if (typeof msg.parent_tool_use_id !== "string") return null
+    return (typeof msg.agent_id === "string" && this.taskIds.get(msg.agent_id)) || msg.parent_tool_use_id
   }
 
   private finishActivity(id: string): SubagentActivity | undefined {
@@ -628,6 +697,7 @@ export class ClaudeStreamTranslator {
     const entry = this.running.get(id)
     if (!entry) return this.finished.get(id)
     this.running.delete(id)
+    this.workflowAgents.delete(id)
     // Kept briefly: a task_notification can follow a foreground agent's result.
     this.finished.set(id, entry)
     if (this.finished.size > 50) this.finished.delete(this.finished.keys().next().value as string)
@@ -659,7 +729,7 @@ export class ClaudeStreamTranslator {
 
   private handleAssistant(msg: any): void {
     const content = Array.isArray(msg.message?.content) ? msg.message.content : []
-    const parent = typeof msg.parent_tool_use_id === "string" ? msg.parent_tool_use_id : null
+    const parent = this.agentKey(msg)
 
     if (!parent) {
       // Main thread: text/thinking already streamed via partial events. Use complete
@@ -743,9 +813,9 @@ export class ClaudeStreamTranslator {
       if (key) this.ownedTasks.add(key)
       return true
     }
-    // Named as an agent by the event or by a call we saw: never hidden.
+    // Named as an agent (or a workflow of them) by the event or by a call we saw: never hidden.
     const agent =
-      msg.task_type === "local_agent" || msg.task_type === "remote_agent" ||
+      msg.task_type === "local_agent" || msg.task_type === "local_workflow" || msg.task_type === "remote_agent" ||
       (typeof msg.subagent_type === "string" && msg.subagent_type.length > 0) || (key !== null && this.agentCalls.has(key))
     if (agent) return false
     // Explicitly the subagent's; or a child task that is positively a command.
@@ -784,6 +854,8 @@ export class ClaudeStreamTranslator {
     const runId = typeof msg.run_id === "string" && msg.run_id ? msg.run_id : undefined
     switch (msg.subtype) {
       case "task_started": {
+        // The late start of a run that ended, or that a newer one replaced.
+        if (runId && this.closedRuns.has(runId) && !(toolUseId && this.waiting.has(toolUseId) && this.currentRun.get(toolUseId) === runId)) return
         const isAgent = isAgentTask(msg)
         // A background agent woken again after it finished (Claude Code starts a new run of it).
         const wasWaiting = Boolean(toolUseId && this.waiting.delete(toolUseId))
@@ -793,24 +865,28 @@ export class ClaudeStreamTranslator {
           this.unverified.delete(toolUseId)
           this.knownTasks.add(toolUseId)
           this.taskStatus.delete(toolUseId)
-          if (runId) this.currentRun.set(toolUseId, runId)
+          if (runId) this.startRun(toolUseId, runId)
           this.registerAgent(toolUseId, { subagent_type: msg.subagent_type, description: msg.description })
           this.taskKinds.set(toolUseId, isAgent ? "Subagent" : "Background task")
         }
         const desc = typeof msg.description === "string" ? oneLine(msg.description) : ""
-        const mode = msg.is_backgrounded ? " in background" : ""
+        // A workflow doesn't say so itself, but Claude Code only lists background tasks.
+        const background = msg.is_backgrounded === undefined
+          ? msg.task_type === "local_workflow" || Boolean(typeof msg.task_id === "string" && this.lastListed?.has(msg.task_id))
+          : Boolean(msg.is_backgrounded)
+        const mode = background ? " in background" : ""
         const label = isAgent ? (toolUseId ? this.labelFor(toolUseId) : String(msg.subagent_type ?? "subagent")) : desc || "Background task"
         if (toolUseId) {
           const prev = this.running.get(toolUseId)
           this.running.set(toolUseId, {
             id: toolUseId,
             kind: isAgent ? "subagent" : "task",
-            label: isAgent ? label : "Background task",
+            label: isAgent ? label : msg.task_type === "local_workflow" ? "Workflow" : "Background task",
             ...(desc ? { description: truncate(desc, MAX_ACTIVITY_ACTION) } : {}),
             startedAt: prev?.startedAt ?? this.now(),
             tools: prev?.tools ?? 0,
             ...(prev?.lastAction && !wasWaiting ? { lastAction: prev.lastAction } : {}),
-            ...(msg.is_backgrounded || prev?.background ? { background: true } : {}),
+            ...(background || prev?.background ? { background: true } : {}),
           })
           this.activityChanged()
         }
@@ -835,6 +911,8 @@ export class ClaudeStreamTranslator {
       }
       case "task_progress": {
         if (!toolUseId) return
+        // Late progress of a run that ended, or that a newer one replaced.
+        if (runId && this.closedRuns.has(runId)) return
         this.knownTasks.add(toolUseId)
         if (runId) this.advanceRun(toolUseId, runId, true)
         // An agent seen without its start gets its name here (now or for its later entry).
@@ -846,6 +924,9 @@ export class ClaudeStreamTranslator {
             this.activityChanged()
           }
         }
+        this.noteWorkflowAgents(toolUseId, msg)
+        // Not started yet: its tools aren't a subagent's of the chat's.
+        if (!this.running.has(toolUseId) && (msg.task_type === "local_workflow" || Array.isArray(msg.workflow_progress) || Array.isArray(msg.workflow_agent_tool_calls))) return
         if (this.agentsWithMessages.has(toolUseId)) return
         const tool = typeof msg.last_tool_name === "string" ? msg.last_tool_name : ""
         const reported = typeof msg.usage?.tool_uses === "number" ? msg.usage.tool_uses : undefined
@@ -902,6 +983,15 @@ export class ClaudeStreamTranslator {
     }
   }
 
+  /** A task's current run. One it replaces is over, and so are that run's workflow agents. */
+  private startRun(key: string, runId: string): void {
+    const current = this.currentRun.get(key)
+    this.currentRun.set(key, runId)
+    if (!current || current === runId) return
+    this.closedRuns.add(current)
+    if (this.workflowAgents.delete(key)) this.activityChanged()
+  }
+
   /**
    * A run of a task seen through progress or the task list. The first one known becomes its
    * current run; a newer run of a finished agent means it was woken again (its own task_started
@@ -909,8 +999,8 @@ export class ClaudeStreamTranslator {
    */
   private advanceRun(key: string, runId: string, isAgent: boolean): void {
     const current = this.currentRun.get(key)
-    if (current === runId) return
-    this.currentRun.set(key, runId)
+    if (current === runId || this.closedRuns.has(runId)) return
+    this.startRun(key, runId)
     if (!current) return
     this.taskStatus.delete(key)
     // A waiting subagent resumed: it never left Running now.
@@ -959,7 +1049,7 @@ export class ClaudeStreamTranslator {
       if (!id) continue
       // A subagent's own command, as the list describes it.
       if (typeof task.parent_task_id === "string" && task.parent_task_id) this.taskParents.set(id, task.parent_task_id)
-      if (typeof task.parent_task_id === "string" && task.parent_task_id && typeof task.task_type === "string" && !isAgentTask(task)) {
+      if (typeof task.parent_task_id === "string" && task.parent_task_id && typeof task.task_type === "string" && task.task_type !== "local_workflow" && !isAgentTask(task)) {
         this.ownedTasks.add(id)
       }
       listed.add(id)
@@ -1005,6 +1095,7 @@ export class ClaudeStreamTranslator {
       }
       // It ended without a notice reaching us: its end line, with Claude Code's last status.
       this.running.delete(entry.id)
+      this.workflowAgents.delete(entry.id)
       this.finished.set(entry.id, entry)
       this.unverified.delete(entry.id)
       const run = this.currentRun.get(entry.id)

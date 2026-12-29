@@ -399,6 +399,74 @@ describe("ClaudeStreamTranslator", () => {
       return { ...made, tick: (ms: number) => (clock += ms) }
     }
 
+    test("a workflow stays in Running now after its launch result, with each of its running agents", () => {
+      const { feed, translator } = setup()
+      const shown = () => translator.activity.map((a) => `${a.kind}:${a.kind === "task" ? a.label : a.label + ":" + a.tools}`)
+      const agent = (index: number, state: string, extra = {}) => ({ type: "workflow_agent", index, label: `w-${index}`, state, startedAt: 1, ...extra })
+      feed(
+        { type: "assistant", message: { content: [{ type: "tool_use", id: "wf", name: "Workflow", input: { script: "x" } }] } },
+        { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "W", run_id: "r1", task_type: "local_workflow", description: "probe" }] },
+        { type: "system", subtype: "task_started", tool_use_id: "wf", task_id: "W", run_id: "r1", task_type: "local_workflow", description: "probe" },
+        { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "wf", content: "Workflow launched in background." }] } },
+      )
+      expect(shown()).toEqual(["task:Workflow"])
+      feed({ type: "system", subtype: "task_progress", tool_use_id: "wf", task_id: "W", run_id: "r1", workflow_progress: [agent(1, "start"), agent(2, "start", { startedAt: undefined })] })
+      expect(shown()).toEqual(["task:Workflow", "subagent:w-1:0"])
+      feed(
+        { type: "system", subtype: "task_progress", tool_use_id: "wf", task_id: "W", run_id: "r1", workflow_progress: [agent(1, "progress"), agent(2, "start")] },
+        { type: "system", subtype: "task_progress", tool_use_id: "wf", task_id: "W", run_id: "r1", workflow_agent_tool_calls: [{ index: 2, toolCalls: 3 }] },
+      )
+      expect(shown()).toEqual(["task:Workflow", "subagent:w-1:0", "subagent:w-2:3"])
+      // Only the workflow can be stopped, not one of its agents.
+      expect(translator.activity.map((a) => Boolean(a.stoppable))).toEqual([true, false, false])
+      feed({ type: "system", subtype: "task_progress", tool_use_id: "wf", task_id: "W", run_id: "r1", workflow_progress: [agent(1, "done"), agent(2, "progress")] })
+      expect(shown()).toEqual(["task:Workflow", "subagent:w-2:3"])
+      feed({ type: "system", subtype: "task_notification", tool_use_id: "wf", task_id: "W", run_id: "r1", status: "completed" })
+      expect(shown()).toEqual([])
+    })
+
+    test("a workflow's agents reported before its start are listed with it, also in a subagent's workflow", () => {
+      const { feed, translator } = setup()
+      const owner = { parent_task_id: "A", owned_by_subagent: true }
+      feed(
+        { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "W", run_id: "r1", task_type: "local_workflow", description: "probe", parent_task_id: "A" }] },
+        { type: "system", subtype: "task_progress", task_id: "W", run_id: "r1", task_type: "local_workflow", ...owner, last_tool_name: "Read", workflow_progress: [{ type: "workflow_agent", index: 1, label: "w-1", state: "start", startedAt: 1 }] },
+        { type: "system", subtype: "task_started", tool_use_id: "wf", task_id: "W", run_id: "r1", task_type: "local_workflow", description: "probe", ...owner },
+      )
+      expect(translator.activity.map((a) => a.id)).toEqual(["wf", "wf:1"])
+      feed({ type: "system", subtype: "task_progress", tool_use_id: "wf", task_id: "W", run_id: "r1", workflow_agent_tool_calls: [{ index: 1, toolCalls: 4 }] })
+      expect(translator.activity[1].tools).toBe(4)
+    })
+
+    test("late progress of a finished run doesn't take over the run that replaced it", () => {
+      const { feed, translator } = setup()
+      const event = (subtype: string, run: string, extra = {}) => ({ type: "system", subtype, tool_use_id: "ag", task_id: "A", run_id: run, task_type: "local_agent", subagent_type: "general-purpose", is_backgrounded: true, ...extra })
+      feed(event("task_started", "r1"), event("task_notification", "r1", { status: "completed" }), event("task_started", "r2"), event("task_progress", "r1", { last_tool_name: "Old" }), event("task_started", "r1"))
+      expect(translator.activity.map((a) => a.lastAction)).toEqual([undefined])
+      feed(event("task_notification", "r2", { status: "completed" }))
+      expect(translator.activity).toEqual([])
+    })
+
+    test("an agent woken with SendMessage keeps its one entry", () => {
+      const { feed, translator } = setup()
+      const started = (id: string, run: string) => ({ type: "system", subtype: "task_started", tool_use_id: id, task_id: "A", run_id: run, task_type: "local_agent", subagent_type: "general-purpose", description: "quick", is_backgrounded: true })
+      const bash = { type: "assistant", parent_tool_use_id: "ag", agent_id: "A", message: { content: [{ type: "tool_use", id: "b", name: "Bash", input: { command: "sleep 1" } }] } }
+      const listed = { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "A", run_id: "r2", task_type: "local_agent", subagent_type: "general-purpose" }] }
+      feed(
+        { type: "assistant", message: { content: [{ type: "tool_use", id: "ag", name: "Agent", input: { subagent_type: "general-purpose", description: "quick" } }] } },
+        started("ag", "r1"),
+        { type: "system", subtype: "task_notification", tool_use_id: "ag", task_id: "A", run_id: "r1", status: "completed" },
+        listed, started("send", "r2"), bash,
+      )
+      expect(translator.activity.map((a) => [a.id, a.tools])).toEqual([["ag", 1]])
+      feed({ type: "system", subtype: "task_notification", tool_use_id: "send", task_id: "A", run_id: "r2", status: "completed" })
+      expect(translator.activity).toEqual([])
+      // An agent of an earlier process: only the SendMessage call is known here.
+      const later = setup()
+      later.feed(listed, started("send", "r2"), bash)
+      expect(later.translator.activity.map((a) => [a.id, a.tools])).toEqual([["send", 1]])
+    })
+
     test("a subagent's own background command is part of it: no lines, no entry", () => {
       const { parts, feed, translator } = setup()
       feed(
