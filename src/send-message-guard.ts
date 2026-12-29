@@ -16,7 +16,7 @@ export const SEND_MESSAGE_TOOL = "SendMessage"
 
 export const SEND_MESSAGE_DENIED = [
   "In this OpenCode chat, SendMessage only continues this chat's own subagents (by agent ID or the name you gave one).",
-  "To message another OpenCode session of this project, use mcp__oc__session_send. Claude Code sessions outside OpenCode can't be reached from here.",
+  "To message another OpenCode session, use mcp__oc__session_send. Claude Code sessions outside OpenCode can't be reached from here.",
 ].join(" ")
 
 /**

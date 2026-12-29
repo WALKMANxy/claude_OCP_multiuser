@@ -150,16 +150,16 @@ The relay runs as a loopback-only MCP server inside the plugin, using a per-prof
 
 The relayed tool set stays fixed per session to preserve prompt caching. Toggling Code Mode mid-thread changes Claude's tools and triggers one partial cache rebuild, and switching between Auto/Plan and Ask/Accept edits adds or removes the approval tool in the same way (measured at about 200 cache-write tokens for turning Code Mode off, and about 2,000 for Auto to Ask, while earlier conversation still reads from cache). Pick your modes early in a thread to avoid both.
 
-## Other Sessions of the Project
+## Other Sessions
 
 Every model in OpenCode gets these session tools (shared by the Claude, Codex and Antigravity plugins and registered once). They are regular tools, so they work with OpenCode tools off too:
 
 - `session_spawn` starts a session in the same project. By default it is a child of the chat that started it: it shows under that chat, and its reply comes back to it. Ask for a separate session to get a top-level one in your session list instead; it answers you, not the chat that started it.
-- `session_send` sends a message to another session, named by ID or title, saying which session it comes from. The chat's parent, its children, their siblings, sessions it started and sessions that wrote to it need no approval; any other session asks you first. After 20 messages from other sessions without one from you, a chat stops sending until you write.
-- `session_list` lists the project's sessions.
+- `session_send` sends a message to another session, in this project or any other, named by ID or title, saying which session it comes from. The chat's parent, its children, their siblings, sessions it started and sessions that wrote to it need no approval; any other session asks you first. After 20 messages from other sessions without one from you, a chat stops sending until you write.
+- `session_list` lists the project's sessions, or every project's, and can search their titles.
 - `subagents` lists the subagent sessions the chat started, with each one's state.
 
-Only sessions of the same project can be reached (outside git, only those of the same folder), and a fork gets none of the original's links. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
+A title is looked up in the same project first (outside git, the same folder), then in all of them. A fork gets none of the original's links. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
 
 In Claude chats, Claude is told its OpenCode session and what "session" means there. Claude Code's `ListAgents` (which lists Claude Code sessions outside OpenCode) is off, Claude Code sessions outside OpenCode can't message the chat, and Claude's `SendMessage` only continues the chat's own subagents (the plugin checks each call).
 
