@@ -597,6 +597,8 @@ export function summaryTailForClaude(
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isAnyLocalStatus(msg)) continue
+    // Claude's report on a wake-up says nothing about what came before it (see isWakeReport).
+    if (msg.role === "assistant" && isWakeReport(messages, i)) continue
     if (msg.role === "assistant") return hasProfileMarker(msg, profileId) ? done() : undefined
     // An earlier checkpoint with no reply of Claude's after it: conservatively unseen (a handoff).
     if (isCheckpointMessage(msg)) return undefined
@@ -646,8 +648,8 @@ export function undeliveredForClaude(
   profileId: string,
   given: (messageId: string) => boolean,
 ): any[] {
-  // A reply to a CLI command (/context) isn't an answer to what waited behind it: the window
-  // reaches back past such replies to Claude's last reply to a message.
+  // A reply to a CLI command (/context), or a report on a wake-up, isn't an answer to what waited
+  // behind it: the window reaches back past such replies to Claude's last reply to a message.
   let lastReply = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
@@ -655,7 +657,7 @@ export function undeliveredForClaude(
     lastReply = i
     let asked = i - 1
     while (asked >= 0 && messages[asked]?.role !== "user") asked--
-    if (asked < 0 || !isCliSlashCommand(plainMessageText(messages[asked]))) break
+    if (asked < 0 || !(isCliSlashCommand(plainMessageText(messages[asked])) || isWakeReport(messages, i))) break
     lastReply = -1
     i = asked
   }
@@ -725,11 +727,21 @@ export function recentEntries(recent: string): { role: "user" | "assistant"; tex
   return entries
 }
 
+/**
+ * Where the recent context OpenCode appends to a checkpoint starts, or -1. Only its own trailing
+ * block counts: right after the summary (the messages in it may hold the tag too).
+ */
+function recentStart(text: string): number {
+  if (!/<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text)) return -1
+  const joint = /<\/summary>\s*<recent-context>/.exec(text)
+  return joint ? joint.index + joint[0].length - "<recent-context>".length : text.lastIndexOf("<recent-context>")
+}
+
 /** The kept stretch of a checkpoint: its metadata's `recent`, else the `<recent-context>` in its text. */
 export function checkpointRecent(checkpoint: any, text: string): string | undefined {
   if (typeof checkpoint?.metadata?.recent === "string") return checkpoint.metadata.recent
-  const match = /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(text)
-  return match?.[1]
+  const start = recentStart(text)
+  return start < 0 ? undefined : text.slice(start + "<recent-context>".length, text.lastIndexOf("</recent-context>")).replace(/^\n|\n$/g, "")
 }
 
 const sameStart = (a: string, b: string) => {
@@ -868,7 +880,8 @@ function previousDigest(checkpoint: any): { objective?: string; active?: string;
   const usable = (value: string | undefined) =>
     value && value !== "(none)" && !value.includes("<conversation-checkpoint>") && !value.startsWith("(see ") ? value : undefined
   const noteAt = summary.indexOf(COMPACTION_NOTE)
-  const context = (noteAt >= 0 ? summary.slice(noteAt + COMPACTION_NOTE.length) : summary.split(/^## Important Context$/m)[1] ?? "")
+  // A summary a model wrote is kept whole: its decisions and work state are in its other sections.
+  const context = (noteAt >= 0 ? summary.slice(noteAt + COMPACTION_NOTE.length) : summary)
     .replace(/^### (Earlier \(from the previous summary\)|Since the previous summary)$/gm, "")
     .trim()
   return { objective: usable(section("## Objective")), active: usable(section("### Active")), context: context || undefined }
@@ -960,7 +973,7 @@ const MAX_SUMMARY_TAILS = 50
 export function checkpointSummaryText(text: string): string {
   const start = text.indexOf("<summary>")
   // Only OpenCode's own trailing block counts: the checkpoint ends with it.
-  const trailing = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text) ? text.lastIndexOf("<recent-context>") : -1
+  const trailing = recentStart(text)
   let end = trailing >= 0 ? text.lastIndexOf("</summary>", trailing) : -1
   if (end <= start) end = text.lastIndexOf("</summary>")
   return text.slice(start + "<summary>".length, end).trim()
@@ -1103,6 +1116,26 @@ export function endsWithOwnToolResults(prompt: LanguageModelV3Prompt, profileId:
  * Returns true if the prompt contains assistant turns after this profile's last turn
  * (i.e. the user switched to another model or profile and switched back).
  */
+/**
+ * An assistant message shown for a wake-up alone: what Claude Code produced on its own when its
+ * background work ended. Nothing was given to Claude for it, so it doesn't mean Claude has seen the
+ * chat up to there (another model's turn before the wake-up, for example). A wake-up delivered
+ * together with a message of the user's is dropped, and the reply answers that message.
+ */
+function isWakeReport(messages: readonly any[], index: number): boolean {
+  let asked = index - 1
+  while (asked >= 0 && messages[asked]?.role !== "user") asked--
+  let woken = false
+  for (; asked >= 0; asked--) {
+    const message = messages[asked]
+    if (message?.role === "system") continue
+    if (message?.role !== "user" || isCheckpointMessage(message)) break
+    if (!isWakeText(plainMessageText(message))) return false
+    woken = true
+  }
+  return woken
+}
+
 export function hasUnseenForeignAssistantHistory(
   prompt: LanguageModelV3Prompt,
   profileId: string,
@@ -1113,6 +1146,7 @@ export function hasUnseenForeignAssistantHistory(
   let lastOwnIdx = -1
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     if (isLocalStatusMessage(nonSystem[i], profileId)) continue
+    if (nonSystem[i].role === "assistant" && isWakeReport(nonSystem, i)) continue
     if (hasProfileMarker(nonSystem[i], profileId)) {
       lastOwnIdx = i
       break
@@ -1162,6 +1196,19 @@ function latestUserMessageText(prompt: LanguageModelV3Prompt): string | null {
 }
 
 /**
+ * A checkpoint line cut to `room` characters (plus the marker). OpenCode's trailing recent context
+ * is the newest part, the request still to be answered at its end: it is kept, from its end when it
+ * alone is too long, and the summary before it is cut instead.
+ */
+function clipCheckpointLine(line: string, room: number): string {
+  const at = recentStart(line)
+  if (at < 0) return `${line.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
+  const recent = line.slice(at)
+  if (recent.length >= room) return `${HANDOFF_TRUNCATION_MARKER}${line.slice(line.length - room)}`
+  return `${line.slice(0, room - recent.length)}${HANDOFF_TRUNCATION_MARKER}${recent}`
+}
+
+/**
  * Plain-text history of the given messages for a cross-model handoff or a compaction digest,
  * keeping the most recent lines within `maxChars`. Local status replies and /chrome commands are skipped.
  */
@@ -1196,7 +1243,7 @@ export function buildHandoffHistory(
     const othersTotal = lines.reduce((sum, l) => sum + l.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - othersTotal)
     if (pinned.length + 2 > cap) {
-      pinned = `${pinned.slice(0, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))}${HANDOFF_TRUNCATION_MARKER}`
+      pinned = clipCheckpointLine(pinned, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))
     }
     budget = Math.max(0, budget - pinned.length - 2)
   }
@@ -2211,7 +2258,7 @@ export class ClaudeBridgeManager {
       } else if (
         // A later request: Claude answered after the checkpoint (it had the tail), or the tail
         // follows it as it would without the compaction.
-        rest.some((message) => message.role === "assistant" && hasProfileMarker(message, profileId)) ||
+        rest.some((message, i) => message.role === "assistant" && hasProfileMarker(message, profileId) && !isWakeReport(rest, i)) ||
         tailIds.every((id) => rest.some((message) => (typeof message.id === "string" ? message.id : taggedUserId(message)) === id))
       ) {
         claudeSessionId = record.claudeSessionId
@@ -3488,7 +3535,8 @@ export class ClaudeBridgeManager {
             const folded = checkpointUndelivered(checkpoint, activeProfile.id, bridge.getStoredClaudeSessionId(activeProfile.id, sessionID))
               .filter((entry) => !skip(entry.id) && !inPrompt.has(entry.id))
               .map((entry) => ({ role: "user", content: [{ type: "text", text: entry.text }], providerOptions: { claudeMultiuser: { messageId: entry.id } } }))
-            catchUp = [...folded, ...undeliveredForClaude(promptMessages, activeProfile.id, skip)]
+            // With the wake-ups still in it: they tell a report on one from an answer.
+            catchUp = [...folded, ...undeliveredForClaude(rawPrompt, activeProfile.id, skip)]
               .filter((message) => !isCliSlashCommand(plainMessageText(message)))
           }
           // Given to Claude Code from here on: a compaction that ends with them still counts as seen.
@@ -3524,7 +3572,7 @@ export class ClaudeBridgeManager {
           : bridge.checkpointNeedingHandoff(activeProfile.id, sessionID, promptMessages)
         const needsHandoff =
           !ephemeral &&
-          (handoffCheckpoint !== undefined || hasUnseenForeignAssistantHistory(promptMessages, activeProfile.id))
+          (handoffCheckpoint !== undefined || hasUnseenForeignAssistantHistory(rawPrompt, activeProfile.id))
         let resumeSessionId = ephemeral ? null : bridge.getStoredClaudeSessionId(activeProfile.id, sessionID)
 
         // A handoff starts a new Claude session; the stored one is kept until the new one's id
