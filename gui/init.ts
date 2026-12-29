@@ -114,6 +114,8 @@ const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
 const EXPIRY_WARNING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 const QUOTA_STEP = 5
 const ERROR_BACKOFF_MS = 10_000
+/** When a chat's first live-status request failed (plugins still loading): how soon it is tried again. */
+const ACTIVITY_RETRY_MS = [1_500, 5_000, 15_000]
 
 const PROFILE_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 const RESERVED_PROFILE_IDS = new Set([
@@ -156,9 +158,12 @@ function runningSummary(items: Activity[]): string {
     .join(" · ")
 }
 
+/** The pill's short form: "2 agents", "1 task", "3 running" (both). A workflow with agents listed is those agents. */
 function pillSummary(items: Activity[]): string {
-  const tasks = items.filter((i) => i.kind === "task").length
-  const agents = items.length - tasks
+  const agents = items.filter((i) => i.kind !== "task").length
+  const listed = (workflow: Activity) => items.some((i) => i.kind !== "task" && i.id.startsWith(`${workflow.id}:`))
+  const tasks = items.filter((i) => i.kind === "task" && !listed(i)).length
+  if (agents && tasks) return `${agents + tasks} running`
   return agents ? plural(agents, "agent", "agents") : tasks ? plural(tasks, "task", "tasks") : ""
 }
 
@@ -415,6 +420,13 @@ export default plugin.defineWindow((ctx) => {
   const liveMap = new Map<string, LiveQuota>()
   const activityMap = new Map<string, Activity[]>()
   const activityLoaded = new Set<string>()
+  /** Counts a chat's status requests and pushes: an answer from before a newer one is ignored. */
+  const activityGen = new Map<string, number>()
+  const bumpActivity = (k: string) => {
+    const next = (activityGen.get(k) ?? 0) + 1
+    activityGen.set(k, next)
+    return next
+  }
 
   const key = (sid: string, pid: string) => `${sid}\0${pid}`
 
@@ -486,15 +498,23 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  const fetchActivity = async (sid: string, pid: string, directory?: string, force = false) => {
+  const fetchActivity = async (sid: string, pid: string, directory?: string, force = false, attempt = 0) => {
     const k = key(sid, pid)
     if (!force && activityLoaded.has(k)) return
     activityLoaded.add(k)
+    const gen = bumpActivity(k)
     try {
       const out = await rpc<{ items: Activity[] }>("getActivity", { sessionID: sid, profileId: pid }, directory)
+      // A push received in flight, or a later request, is fresher than this snapshot.
+      if (activityGen.get(k) !== gen) return
       activityMap.set(k, out.items)
       bump()
-    } catch {}
+    } catch {
+      const delay = ACTIVITY_RETRY_MS[attempt]
+      if (delay !== undefined && !activityMap.has(k)) setTimeout(() => {
+        if (!activityMap.has(k) && activityGen.get(k) === gen) void fetchActivity(sid, pid, directory, true, attempt + 1)
+      }, delay)
+    }
   }
 
   const refreshAuth = async (pid: string, directory?: string, force = false) => {
@@ -682,6 +702,7 @@ export default plugin.defineWindow((ctx) => {
         break
       }
       case "activityChanged": {
+        bumpActivity(key(data.sessionID, data.profileId))
         activityMap.set(key(data.sessionID, data.profileId), data.items ?? [])
         bump()
         break
@@ -1236,7 +1257,7 @@ export default plugin.defineWindow((ctx) => {
               ui.col({ key: `act-${item.id}`, gap: 2 }, [
                 ui.row({ gap: 6, align: "center" }, [
                   ui.loader({ size: 12 }),
-                  ui.text(item.kind === "task" ? (item.description ?? "Background task") : item.label, {
+                  ui.text(item.label === "Workflow" ? `Workflow: ${item.description ?? ""}` : item.kind === "task" ? (item.description ?? "Background task") : item.label, {
                     size: 12,
                     truncate: true,
                     grow: 1,
@@ -1259,7 +1280,7 @@ export default plugin.defineWindow((ctx) => {
                     : null,
                   item.stoppable
                     ? smallButton("Stop", {
-                        help: item.kind === "task" ? "Stop this command" : "Stop this subagent",
+                        help: item.label === "Workflow" ? "Stop this workflow and its agents" : item.kind === "task" ? "Stop this command" : "Stop this subagent",
                         onPress: () => void taskAction("stopBackgroundTask", sid, pid, dir, item.id),
                       })
                     : null,

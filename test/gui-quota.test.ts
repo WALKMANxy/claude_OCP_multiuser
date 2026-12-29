@@ -45,6 +45,7 @@ interface Host {
   renderMenu(): string[]
   menuTree(): any
   pillTitle(): string | undefined
+  pillLabel(): string | undefined
 }
 
 async function boot(handlers: Record<string, Handler>): Promise<Host> {
@@ -59,6 +60,7 @@ async function boot(handlers: Record<string, Handler>): Promise<Host> {
     renderMenu: () => texts(pill.renderMenu({}, { sessionId: SID, directory: DIR })),
     menuTree: () => pill.renderMenu({}, { sessionId: SID, directory: DIR }),
     pillTitle: () => pill.show({ sessionId: SID, directory: DIR })?.title,
+    pillLabel: () => pill.show({ sessionId: SID, directory: DIR })?.label,
   }
   const services: Record<string, any> = {
     Server: {
@@ -329,5 +331,69 @@ describe("2.6 GUI quota card", () => {
     const shown = h.renderMenu().join("\n")
     expect(shown).toContain("33% used")
     expect(shown).not.toContain("slow failure")
+  })
+})
+
+describe("running agents and commands on the pill", () => {
+  const item = (id: string, kind: string, label = "x") => ({ id, kind, label, startedAt: 1, tools: 0 })
+
+  test("a first request that failed (plugins still loading) is made again", async () => {
+    const handlers = baseHandlers()
+    let asked = 0
+    handlers.getActivity = () => {
+      if (++asked === 1) throw new Error("not loaded yet")
+      return { items: [item("a", "subagent"), item("b", "subagent")] }
+    }
+    const h = await boot(handlers)
+    h.pillLabel()
+    await settle()
+    expect(h.pillLabel()).not.toContain("agents")
+    await new Promise((r) => setTimeout(r, 1_600))
+    await settle()
+    expect(asked).toBe(2)
+    expect(h.pillLabel()).toContain("2 agents")
+  })
+
+  test("an older answer doesn't replace a newer push", async () => {
+    const handlers = baseHandlers()
+    let release!: () => void
+    handlers.getActivity = () => new Promise((r) => (release = () => r({ items: [] })))
+    const h = await boot(handlers)
+    h.pillLabel()
+    await settle()
+    h.emit("activityChanged", { profileId: PID, sessionID: SID, items: [item("a", "subagent")] })
+    release()
+    await settle()
+    expect(h.pillLabel()).toContain("1 agent")
+  })
+
+  test("the popover's newer answer wins over the pill's older one, whichever comes first", async () => {
+    const handlers = baseHandlers()
+    const release: ((items: unknown[]) => void)[] = []
+    handlers.getActivity = () => new Promise((r) => release.push((items) => r({ items })))
+    const h = await boot(handlers)
+    h.pillLabel()
+    await settle()
+    h.renderMenu()
+    await settle()
+    expect(release).toHaveLength(2)
+    release[0]([])
+    await settle()
+    release[1]([item("a", "subagent")])
+    await settle()
+    expect(h.pillLabel()).toContain("1 agent")
+  })
+
+  test("agents and tasks are both counted; a workflow counts as its agents", async () => {
+    const h = await boot(baseHandlers())
+    const title = async (...items: ReturnType<typeof item>[]) => {
+      h.emit("activityChanged", { profileId: PID, sessionID: SID, items })
+      await settle()
+      return h.pillLabel()
+    }
+    expect(await title(item("a", "subagent"), item("t", "task"))).toContain("2 running")
+    expect(await title(item("a", "subagent"), item("b", "subagent"), item("w", "task", "Workflow"))).toContain("3 running")
+    expect(await title(item("w:1", "subagent"), item("w:2", "subagent"), item("w", "task", "Workflow"))).toContain("2 agents")
+    expect(await title(item("w", "task", "Workflow"))).toContain("1 task")
   })
 })
