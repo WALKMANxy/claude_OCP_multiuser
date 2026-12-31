@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { CLAUDE_COMPACTION_METADATA_KEY, CLAUDE_UNDELIVERED_METADATA_KEY, ClaudeBridgeManager } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, CLAUDE_UNDELIVERED_METADATA_KEY, ClaudeBridgeManager } from "../src/claude-bridge.js"
 import plugin from "../src/index.js"
 import { restoreMessageTags } from "../src/bridge-shared.js"
 import { resolveRegistryPath, writeRegistryAtomic } from "../src/registry.js"
@@ -552,6 +552,49 @@ describe("plugin hot-reload & RPC lifecycle", () => {
     } finally {
       await cleanup?.()
       watchSpy.mockRestore()
+    }
+  })
+
+  test("what OpenCode compacted for, not sent by the user, is put back after Claude's own checkpoint: once, and only when it is known", async () => {
+    const RESULT = "<background-result>\nRESULT-ALPHA\n</background-result>"
+    const harness = createHarness({ homeDir: tempRoot })
+    const seen = Promise.withResolvers<void>()
+    // Subagent results and wake-ups come through the inbox, never through the prompt hook.
+    harness.mockCtx.event.subscribe = async function* () {
+      for (const [sessionID, inboxID, text] of [["folded", "msg_r1", RESULT], ["folded", "msg_w1", BACKGROUND_WAKE_TEXT], ["other", "msg_r9", "another result"]]) {
+        yield { type: "session.inbox.enqueued", location: { directory: tempRoot }, data: { sessionID, inboxID, item: { type: "synthetic", delivery: "queue", payload: { text } } } }
+      }
+      seen.resolve()
+    }
+    harness.mockCtx.session.context = async () => []
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      await seen.promise
+      await new Promise((r) => setTimeout(r, 5))
+      const context = [...harness.activeHooks.values()].find((item) => item.name === "context")!.fn
+      const model = harness.providers.get("claude1").models[0]
+      const after = async (recent: string, sessionID = "folded", profileId = "claude1") => {
+        const input: any = { sessionID, model, tools: {}, messages: [{
+          id: "msg_cp", role: "user", metadata: { keepID: "msg_r1", [CLAUDE_COMPACTION_METADATA_KEY]: { profileId, claudeSessionId: "cs-1" } },
+          content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nsummary\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>` }],
+        }] }
+        await context(input)
+        return input.messages.slice(1).map((message: any) => [message.id, message.content[0].text])
+      }
+      const result = `[User]: go\n\n[Assistant]: standing by\n\n[Synthetic context]: ${RESULT}`
+      const wake = `[Synthetic context]: ${BACKGROUND_WAKE_TEXT}`
+      // Another model's checkpoint, one the plugin has no record of, or one already answered: as it was.
+      expect(await after(result, "folded", "claude2")).toEqual([])
+      expect(await after(result, "other")).toEqual([])
+      expect(await after(`${result}\n\n[Assistant tool call]: bash({})`)).toEqual([])
+      // Only a wake-up left to answer: the wake-up's request again.
+      expect(await after(`[Assistant]: standing by\n\n${wake}`)).toEqual([[undefined, BACKGROUND_WAKE_TEXT]])
+      // A wake-up next to a result: the result alone.
+      expect(await after(`${result}\n\n${wake}`)).toEqual([["msg_r1", RESULT]])
+      // Claude has it now: never put back again.
+      expect(await after(result)).toEqual([])
+    } finally {
+      await cleanup?.()
     }
   })
 

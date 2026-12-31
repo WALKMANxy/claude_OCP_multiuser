@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { ClaudeBridgeManager, buildClaudePrompt, codeModeNote, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
+import { CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, buildClaudePrompt, codeModeNote, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
 import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults, writeClaudeSettings } from "../src/code-mode.js"
 import { spawnResolvedClaude } from "../src/claude-binary.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
@@ -827,6 +827,47 @@ describe("Code Mode review fixes", () => {
     expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
     expect(parts.filter((p) => p.type === "stream-start")).toHaveLength(1)
     bridge.disposeAll()
+  })
+
+  test("subagent results that come with a relayed tool while Claude compacts reach it after", async () => {
+    const { bridge, procs, spawns } = makeBridge({ compactWaitMs: 5_000 })
+    const sid = "s-compacting"
+    try {
+      bridge.updateToolSnapshot("claude1", sid, TOOLS)
+      const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
+      const headers = { "x-opencode-session-id": sid }
+      const zero = await lm.doStream({ headers, prompt: [taggedUser("u0", "go")] } as any)
+      line(procs[0], { type: "system", subtype: "init", session_id: "cs-c" })
+      line(procs[0], { type: "result", subtype: "success", is_error: false, result: "x" })
+      exit(procs[0])
+      await readAll(zero.stream)
+      const checkpoint: any = { ...taggedUser("cp1", "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>"), id: "cp1", metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-c" } } }
+      const base = [checkpoint, taggedUser("u1", "next")]
+      bridge.annotateOwnedCheckpoint("claude1", sid, base)
+      const r1 = readAll((await lm.doStream({ headers, prompt: base } as any)).stream)
+      await tick()
+      expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("/compact")
+      const writes: string[] = []
+      procs[1].stdin.write = (data: string) => writes.push(JSON.parse(data).message.content)
+      // A background subagent calls an OpenCode tool while Claude Code still compacts.
+      const relayed = callFor(bridge, sid)
+      const call = (await r1).find((p) => p.type === "tool-call")
+      const [assistant, toolResult] = resultPrompt(call.toolCallId).slice(-2)
+      const r2 = readAll((await lm.doStream({ headers, prompt: [...base, { ...(assistant as any), providerOptions: { claude1: { claudeMultiuser: true } } }, toolResult, taggedUser("r1", "<result 1>"), taggedUser("r2", "<result 2>")] } as any)).stream)
+      await relayed
+      line(procs[1], { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 900 } })
+      line(procs[1], { type: "result", usage: { input_tokens: 0 } })
+      expect(writes).toEqual(["next"])
+      text(procs[1], "Done.")
+      line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
+      exit(procs[1])
+      await tick(30)
+      expect(spawns[2]?.[spawns[2].indexOf("-p") + 1]).toBe("<result 1>\n<result 2>")
+      exit(procs[2])
+      await r2
+    } finally {
+      bridge.disposeAll()
+    }
   })
 
   test("at OpenCode's step limit, relayed calls fail at once", async () => {

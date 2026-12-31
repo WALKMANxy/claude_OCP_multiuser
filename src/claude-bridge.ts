@@ -714,15 +714,19 @@ export interface RecordedPrompt {
   readonly attachments: boolean
 }
 
-/** The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries. */
+/**
+ * The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries,
+ * whole. Subagent results, other sessions' messages and the plugin's wake-ups are `[Synthetic
+ * context]`: input like the user's. Tool calls and results count as the model's output; what the user
+ * ran in the shell, and a changed folder, are neither.
+ */
 export function recentEntries(recent: string): { role: "user" | "assistant"; text: string }[] {
+  const parts = recent.split(/^\[(User|Assistant|Assistant tool call|Tool result|Tool error|Synthetic context|Shell)\]: ?/m).slice(1)
   const entries: { role: "user" | "assistant"; text: string }[] = []
-  for (const part of recent.split(/^\[(User|Assistant)\]: ?/m).slice(1).reduce<string[][]>((pairs, item, i) => {
-    if (i % 2 === 0) pairs.push([item])
-    else pairs[pairs.length - 1].push(item)
-    return pairs
-  }, [])) {
-    entries.push({ role: part[0] === "User" ? "user" : "assistant", text: (part[1] ?? "").trim() })
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const text = parts[i + 1].trim()
+    if (parts[i] === "Shell" || (parts[i] === "User" && /^The working directory has been changed to [^\n]*\.$/.test(text))) continue
+    entries.push({ role: parts[i] === "User" || parts[i] === "Synthetic context" ? "user" : "assistant", text })
   }
   return entries
 }
@@ -769,8 +773,9 @@ export function keptTailFromPrompts(
   if (!recent) return undefined
   const entries = recentEntries(recent)
   const lastReply = entries.findLastIndex((entry) => entry.role === "assistant")
-  const trailing = entries.slice(lastReply + 1)
-  const unseen = prompts.filter((prompt) => !delivered(prompt.id))
+  // The plugin's own wake-ups are never Claude's to answer: not to put back.
+  const trailing = entries.slice(lastReply + 1).filter((entry) => !isWakeText(entry.text))
+  const unseen = prompts.filter((prompt) => !delivered(prompt.id) && !isWakeText(prompt.text))
   if (!trailing.length || unseen.length !== trailing.length) return undefined
   if (unseen.some((prompt, i) => prompt.attachments || !sameStart(prompt.text, trailing[i].text))) return undefined
   const ids = new Set(unseen.map((prompt) => prompt.id))
@@ -2303,6 +2308,25 @@ export class ClaudeBridgeManager {
         },
       }
     })
+  }
+
+  /**
+   * What OpenCode compacted the chat for (a wake-up, a subagent's result) is folded into the
+   * checkpoint, and Claude was then sent the whole checkpoint as its message. Put back after it,
+   * Claude gets just that. A wake-up alone is the wake-up's request again: it shows what Claude Code
+   * did, without a new turn. Messages only when they are known for certain.
+   */
+  restoreFoldedTail(profileId: string, sessionID: string, messages: any[]): void {
+    const checkpoint = messages.findLast((message) => message?.role !== "system")
+    if (!checkpoint || !isCheckpointMessage(checkpoint)) return
+    const recent = checkpointRecent(checkpoint, plainMessageText(checkpoint))
+    const entries = recentEntries(recent ?? "")
+    const trailing = entries.slice(entries.findLastIndex((entry) => entry.role === "assistant") + 1)
+    if (trailing.length > 0 && trailing.every((entry) => isWakeText(entry.text))) {
+      return void messages.push({ role: "user", content: [{ type: "text", text: trailing.at(-1)!.text }] })
+    }
+    if (checkpoint.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]?.profileId !== profileId) return
+    messages.push(...keptTailFromPrompts(recent, this.recordedPrompts.get(sessionID) ?? [], [], (id) => this.wasDelivered(profileId, sessionID, id)) ?? [])
   }
 
   /**

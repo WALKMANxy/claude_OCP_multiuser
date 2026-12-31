@@ -666,6 +666,7 @@ export default Plugin.define({
           const profileId = input.model.providerID
           const restoreCheckpoint = bridge.restoreCheckpointMetadata(input.sessionID, input.messages as any[], profileId)
           if (restoreCheckpoint) await restoreCheckpoint
+          bridge.restoreFoldedTail(profileId, input.sessionID, input.messages as any[])
           // After the restore, which may put messages back after the checkpoint.
           sanitizeForClaudeModel(input.messages as any[], input.model.providerID)
           annotateForeignCheckpoint(input.messages as any[], profileId, (checkpointId) =>
@@ -1394,6 +1395,10 @@ export default Plugin.define({
                 // A subagent's result or another session's message (synthetic) too: Claude gets it
                 // mid-answer, as Claude Code would on its own, not only once its whole answer ends.
                 const payload = item.payload as { text?: unknown; files?: unknown[]; skills?: unknown[]; agents?: unknown[] }
+                // These never pass the `prompt` hook (see there): remembered from here.
+                if (item.type === "synthetic" && typeof payload.text === "string") {
+                  bridge.rememberPrompt(sid, { id: inboxID, text: payload.text, attachments: Boolean(payload.files?.length) })
+                }
                 if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string" && !payload.files?.length &&
                     !payload.skills?.length && !payload.agents?.length) {
                   bridge.steerSession(sid, inboxID, payload.text)

@@ -1316,6 +1316,31 @@ describe("OpenCode compacts the chat while background work runs", () => {
     bridge.disposeAll()
   })
 
+  test("a wake-up OpenCode compacted for shows Claude Code's output, with no turn of its own", async () => {
+    const it = setup({ compactWaitMs: 5_000 })
+    const { bridge, procs, wakes, model } = it
+    await parkWithAgent(it)
+    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
+    line(procs[0], { type: "system", subtype: "init", session_id: "cs-park" })
+    for (const part of text("The backend is fixed.")) line(procs[0], part)
+    line(procs[0], result("The backend is fixed."))
+    await tick()
+    expect(wakes).toEqual([["s-park", BACKGROUND_WAKE_TEXT]])
+    const before = sent(procs[0])
+    // OpenCode's request after that compaction: only the checkpoint, the wake-up folded into it.
+    const prompt: any[] = [{
+      ...userPrompt(`<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\ndigest\n</summary>\n\n<recent-context>\n[User]: go\n\n[Assistant]: Launched.\n\n[Synthetic context]: ${BACKGROUND_WAKE_TEXT}\n</recent-context>\n</conversation-checkpoint>`)[0],
+      id: "cp1", metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-park" } },
+    }]
+    bridge.restoreFoldedTail("claude1", "s-park", prompt)
+    bridge.annotateOwnedCheckpoint("claude1", "s-park", prompt)
+    const parts = await drain((await model().doStream({ headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" }, prompt } as any)).stream)
+    expect(textOf(parts)).toBe("The backend is fixed.")
+    expect(procs).toHaveLength(1)
+    expect(sent(procs[0])).toEqual(before)
+    bridge.disposeAll()
+  })
+
   test("with a settings change kept by the user, the running process compacts too", async () => {
     const asked: any[] = []
     const it = setup({ compactWaitMs: 5_000, assertPermission: async (input: any) => { asked.push(input); throw new Error("rejected") } })
