@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.6 (2026-12-31)
 
 ### Fixed
 - When OpenCode compacted the chat because of a wake-up (background work ended), Claude compacted at once and was sent the whole checkpoint as if you had written it: a paid turn, answering nothing. The wake-up now only shows what Claude Code did, without a turn.
