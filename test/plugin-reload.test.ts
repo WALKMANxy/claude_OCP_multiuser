@@ -191,7 +191,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       await hook(input)
       expect(added.mock.calls[0]?.[2]).toBe("openai")
       expect(input.messages[0].content[0].text).toBe("with Claude's summary")
-      bridge.followCompaction("chat", {})
+      bridge.followCompaction({ id: "claude1", configDir: tempRoot }, "chat", {})
       expect(compacts).toEqual([{ sessionID: "chat", delivery: "steer" }])
     } finally {
       added.mockRestore()

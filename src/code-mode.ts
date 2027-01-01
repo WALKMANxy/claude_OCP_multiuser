@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 import type { McpToolDescriptor } from "./mcp-relay.js"
+import { isCliSlashCommand, plainMessageText, taggedUserId } from "./bridge-shared.js"
 
 /**
  * Code Mode: OpenCode's own tools (real OpenCode subagents on any model, `question`, Code Mode
@@ -232,8 +233,20 @@ export function buildFollowUpPrompt(prompt: LanguageModelV3Prompt, steers: reado
     const parts = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : (msg.content ?? [])
     content.push(...parts)
   }
-  return [...kept, { role: "user", content }] as LanguageModelV3Prompt
+  // Which messages it holds: recorded once Claude Code has them (see followUpIds).
+  const messageIds = steers.map(taggedUserId).filter(Boolean)
+  return [...kept, { role: "user", content, providerOptions: { claudeMultiuser: { messageIds } } }] as LanguageModelV3Prompt
 }
+
+/** As buildFollowUpPrompt, for the next turn only, taken off `queue`: a slash command runs alone. */
+export function nextFollowUp(prompt: LanguageModelV3Prompt, queue: any[]): LanguageModelV3Prompt {
+  const isCommand = (message: any) => isCliSlashCommand(plainMessageText(message))
+  const command = queue.findIndex(isCommand)
+  const keys = new Set(queue.map(contentKey))
+  const rest = prompt.filter((message: any) => !(message.role === "user" && keys.has(contentKey(message))))
+  return buildFollowUpPrompt(rest, queue.splice(0, command < 0 ? queue.length : Math.max(1, command)))
+}
+
 /** Results OpenCode returned for the relayed calls of the previous step, by tool call ID. */
 export function extractToolResultsFromPrompt(
   prompt: readonly unknown[],

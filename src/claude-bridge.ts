@@ -66,7 +66,11 @@ import { formatResetTime, parseRateLimitInfo, type ClaudeRateLimitSnapshot } fro
 import {
   type ManagedSession,
   type RelayTurnHandle,
+  followUpIds,
   taggedUserId,
+  clipSummary,
+  wellFormed,
+  withoutRecentStart,
   restoreMessageTags,
   stepEnd,
   isWakeText,
@@ -204,6 +208,8 @@ export interface ClaudeBridgeManagerOptions extends DiscoverClaudeProfilesOption
   readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   /** Has OpenCode compact its copy of a chat (answered by the plugin's own digest: no model call). */
   readonly compactSession?: (sessionID: string) => Promise<void>
+  /** How long that request may go unanswered (see FOLLOW_ASK_MS). */
+  readonly followAskMs?: number
   /** The chat's parent session, if it is a subagent's (OpenCode's `parentID`). */
   readonly parentOf?: (sessionID: string) => Promise<string | undefined>
   readonly spawnFn?: typeof childProcess.spawn
@@ -534,7 +540,16 @@ function checkpointPath(profile: ClaudeProfileInfo, sessionID: string, claudeSes
 async function removeCompactionFiles(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): Promise<void> {
   await rm(checkpointPath(profile, sessionID, claudeSessionId), { force: true }).catch(() => {})
   await rm(claudeSummaryPath(profile, sessionID, claudeSessionId), { force: true }).catch(() => {})
+  await rm(followingPath(profile, sessionID, claudeSessionId), { force: true }).catch(() => {})
 }
+
+/** There while OpenCode still has to apply the compaction it follows Claude Code's with (see ManagedSession.followingCompaction). */
+function followingPath(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): string {
+  return `${checkpointPath(profile, sessionID, claudeSessionId)}.following`
+}
+
+/** OpenCode takes a compaction request at once: one it never answers is given up. */
+const FOLLOW_ASK_MS = 60_000
 
 /** The last summary Claude Code wrote of this chat (see ClaudeBridgeManager.addClaudeSummary). */
 function claudeSummaryPath(profile: ClaudeProfileInfo, sessionID: string, claudeSessionId: string): string {
@@ -551,10 +566,8 @@ export function claudeSummaryText(content: unknown): string | undefined {
   const text = plainMessageText({ content })
   const start = /^Summary:\s*/m.exec(text)
   if (!start) return undefined
-  const summary = text.slice(start.index + start[0].length)
+  const summary = withoutRecentStart(text.slice(start.index + start[0].length))
     .replace(/\n+(?:If you need specific details from before compaction|Continue the conversation from where it left off)[\s\S]*$/, "")
-    // Would end the checkpoint's own blocks early.
-    .replace(/<(\/?)(summary|recent-context|conversation-checkpoint)>/g, "[$1$2]")
     .trim()
   if (summary.length <= MAX_CLAUDE_SUMMARY_CHARS) return summary || undefined
   const head = Math.floor(MAX_CLAUDE_SUMMARY_CHARS * 0.4)
@@ -867,7 +880,8 @@ export function buildCompactionSummary(
       ? `[...]${previous.context.slice(previous.context.length - earlierBudget)}`
       : previous.context
     : undefined
-  return [
+  // The conversation may talk about the checkpoint's own tags.
+  return withoutRecentStart([
     "## Objective",
     `- ${objective}`,
     "",
@@ -897,7 +911,7 @@ export function buildCompactionSummary(
     `- ${COMPACTION_NOTE}`,
     ...(earlier ? ["", "### Earlier (from the previous summary)", earlier] : []),
     ...(kept.length > 0 ? ["", ...(earlier ? ["### Since the previous summary"] : []), ...kept] : []),
-  ].join("\n")
+  ].join("\n"))
 }
 
 /**
@@ -1226,10 +1240,10 @@ function latestUserMessageText(prompt: LanguageModelV3Prompt): string | null {
  */
 function clipCheckpointLine(line: string, room: number): string {
   const at = recentStart(line)
-  if (at < 0) return `${line.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
+  if (at < 0) return clipSummary(line, room, HANDOFF_TRUNCATION_MARKER)
   const recent = line.slice(at)
   const forSummary = Math.min(at, Math.max(room - recent.length, Math.floor(room * 0.4)))
-  const summary = `${line.slice(0, forSummary)}${HANDOFF_TRUNCATION_MARKER}`
+  const summary = clipSummary(line.slice(0, at), forSummary, HANDOFF_TRUNCATION_MARKER)
   if (recent.length <= room - forSummary) return `${summary}${recent}`
   // One marker is on top of the room; this is the second.
   const forRecent = Math.max(0, room - forSummary - 1)
@@ -1288,7 +1302,7 @@ export function buildHandoffHistory(
     }
   }
   if (pinned !== undefined) lines.unshift(pinned)
-  return lines
+  return lines.map(wellFormed)
 }
 
 /**
@@ -1590,6 +1604,7 @@ export class ClaudeBridgeManager {
   /** @internal */
   readonly wakeSession?: ClaudeBridgeManagerOptions["wakeSession"]
   private readonly compactSession?: ClaudeBridgeManagerOptions["compactSession"]
+  private readonly followAskMs: number
   private readonly parentOf?: ClaudeBridgeManagerOptions["parentOf"]
   /** Whether each chat is a subagent's: a session's parent never changes. */
   private readonly subagentChats = new Map<string, boolean>()
@@ -1690,6 +1705,7 @@ export class ClaudeBridgeManager {
     this.parkedSettleMs = options?.parkedSettleMs ?? PARKED_SETTLE_MS
     this.wakeSession = options?.wakeSession
     this.compactSession = options?.compactSession
+    this.followAskMs = options?.followAskMs ?? FOLLOW_ASK_MS
     this.parentOf = options?.parentOf
     this.readSessionContext = options?.readSessionContext
     this.historyReadMs = options?.historyReadMs ?? HISTORY_READ_MS
@@ -2406,13 +2422,57 @@ export class ClaudeBridgeManager {
   }
 
   /** Claude Code compacted by itself: OpenCode's copy of the chat follows, at its next step boundary. */
-  followCompaction(sessionID: string, session: ManagedSession): void {
+  followCompaction(profile: ClaudeProfileInfo, sessionID: string, session: ManagedSession): void {
     if (!this.compactSession) return
-    session.followingCompaction = "asked"
-    void this.compactSession(sessionID).then(
-      () => { if (session.followingCompaction) session.followingCompaction = "admitted" },
-      () => { session.followingCompaction = undefined },
-    )
+    const claudeSessionId = this.getStoredClaudeSessionId(profile.id, sessionID)
+    const path = claudeSessionId ? followingPath(profile, sessionID, claudeSessionId) : undefined
+    const before = session.followingCompaction
+    const asked: NonNullable<ManagedSession["followingCompaction"]> = { state: "asked", path }
+    session.followingCompaction = asked
+    const fail = () => {
+      if (asked.state !== "asked") return
+      asked.state = "failed"
+      if (session.followingCompaction !== asked) return
+      // The one before it may still be coming.
+      session.followingCompaction = before?.state === "failed" ? undefined : before
+      this.keepFollowing(session)
+    }
+    const timer = setTimeout(fail, this.followAskMs)
+    timer.unref?.()
+    void this.compactSession(sessionID).then(() => {
+      clearTimeout(timer)
+      if (asked.state !== "asked") return
+      asked.state = "admitted"
+      if (session.followingCompaction === asked) this.keepFollowing(session)
+    }, () => {
+      clearTimeout(timer)
+      fail()
+    })
+  }
+
+  /** For a restart before its checkpoint comes. Not once this plugin instance ended: the next one may have had it. */
+  private keepFollowing(session: ManagedSession): void {
+    const { state, path } = session.followingCompaction ?? {}
+    if (state !== "admitted" || !path || this.disposed) return
+    session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => saveCompactedCheckpoint(path, "admitted"))
+  }
+
+  /** OpenCode's compaction after Claude Code's own was applied, or isn't coming any more. */
+  endFollowing(session: ManagedSession): void {
+    const path = session.followingCompaction?.path
+    session.followingCompaction = undefined
+    if (path) session.compactWrite = (session.compactWrite ?? Promise.resolve()).then(() => rm(path, { force: true }).catch(() => {}))
+  }
+
+  /** The first request of a chat in this process: one may have been on its way when the last process ended. */
+  private async readFollowing(profile: ClaudeProfileInfo, sessionID: string, session: ManagedSession, claudeSessionId: string, signal?: AbortSignal): Promise<void> {
+    if (session.followingRead) return
+    const path = followingPath(profile, sessionID, claudeSessionId)
+    const found = await readWithin(() => readFile(path, { encoding: "utf8", signal }), this.historyReadMs, signal)
+    // Stopped meanwhile: the next request looks again.
+    if (signal?.aborted) return
+    session.followingRead = true
+    if (found === "admitted" && !session.followingCompaction) session.followingCompaction = { state: "admitted", path }
   }
 
   /** Keeps the summary Claude Code wrote as it compacted, for other models (see addClaudeSummary). */
@@ -2448,8 +2508,10 @@ export class ClaudeBridgeManager {
   private async claudeSummaryOf(sessionID: string, digest: string, metadata: any): Promise<string | undefined> {
     const marked = metadata?.[CLAUDE_COMPACTION_METADATA_KEY] ?? metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY]
     for (const profile of this.profileList) {
-      const claudeSessionId = this.ownedSummaryRecord(profile.id, sessionID, digest)?.claudeSessionId ??
-        (marked?.profileId === profile.id ? marked.claudeSessionId : undefined)
+      // Two profiles can have made the same digest: who the checkpoint says it is of counts first.
+      const claudeSessionId = marked?.profileId
+        ? (marked.profileId === profile.id ? marked.claudeSessionId : undefined)
+        : this.ownedSummaryRecord(profile.id, sessionID, digest)?.claudeSessionId
       if (typeof claudeSessionId !== "string") continue
       await this.sessions.get(this.sessionKey(profile.id, sessionID))?.compactWrite
       return readFile(claudeSummaryPath(profile, sessionID, claudeSessionId), "utf8").catch(() => undefined)
@@ -3054,6 +3116,7 @@ export class ClaudeBridgeManager {
     this.forgetOwnedSummaries(profile, sessionID)
     session.sideAnswers?.clear()
     session.attemptedCheckpoint = undefined
+    session.followingCompaction = undefined
     if (previousClaudeId) {
       void (session.compactWrite ?? Promise.resolve()).then(() =>
         removeCompactionFiles(profile, sessionID, previousClaudeId),
@@ -3257,6 +3320,7 @@ export class ClaudeBridgeManager {
       this.interruptSession(sessionID, profile.id)
       const session = this.sessions.get(this.sessionKey(profile.id, sessionID))
       const claudeSessionId = this.getStoredClaudeSessionId(profile.id, sessionID)
+      if (session) session.followingCompaction = undefined
       if (claudeSessionId) {
         void (session?.compactWrite ?? Promise.resolve()).then(() =>
           removeCompactionFiles(profile, sessionID, claudeSessionId),
@@ -3561,6 +3625,22 @@ export class ClaudeBridgeManager {
         const knownSubagent = ephemeral ? false : bridge.isSubagentSession(sessionID)
         const subagent = typeof knownSubagent === "boolean" ? knownSubagent : await knownSubagent
 
+        if (!ephemeral) {
+          // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
+          // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
+          // First of all: a /chrome or a wake-up that came with them must not leave them behind.
+          const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
+          if (relayTurn?.detached) {
+            const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
+            if (results.size > 0 || relayTurn.isContinuation(options)) {
+              const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched).filter((message) => !isWakeMessage(message))
+              return {
+                stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
+              }
+            }
+          }
+        }
+
         const chromeCommand = ephemeral ? null : parseChromeCommand(latestUserMessageText(promptMessages) ?? "")
         if (chromeCommand) {
           const enabled = chromeCommand === "toggle" ? !session.chrome : chromeCommand === "on"
@@ -3599,18 +3679,6 @@ export class ClaudeBridgeManager {
         }
 
         if (!ephemeral) {
-          // Code Mode: the next step of a turn that is waiting on relayed OpenCode tools. Its
-          // prompt carries OpenCode's results for them: hand those back to the same Claude turn.
-          const relayTurn = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
-          if (relayTurn?.detached) {
-            const results = extractToolResultsFromPrompt(promptMessages, relayTurn.dispatched)
-            if (results.size > 0 || relayTurn.isContinuation(options)) {
-              const steers = steerMessagesAfterResults(promptMessages, relayTurn.dispatched)
-              return {
-                stream: relayTurn.continueWith(results, options.abortSignal, steers, options, options.toolChoice?.type !== "none"),
-              }
-            }
-          }
           // Results of tools Claude called in a turn that has since ended (interrupted, timed out, or
           // the plugin reloaded while OpenCode ran them): no turn waits for them, and resuming would
           // send Claude the message it already answered. Nothing running is touched.
@@ -3653,7 +3721,7 @@ export class ClaudeBridgeManager {
             // Earlier messages Claude Code hasn't been given: answered locally (a usage limit), or
             // left before a local notice, or kept on the checkpoint that summarized them. A slash
             // command among them isn't run again later, and would be one again at the front.
-            const inTurn = new Set(tailUsers.map((message) => taggedUserId(message) ?? (message as any).id))
+            const inTurn = new Set(tailUsers.flatMap((message) => followUpIds(message) ?? taggedUserId(message) ?? (message as any).id))
             const skip = (id: string) => isGiven(id) || inTurn.has(id)
             const inPrompt = new Set(promptMessages.map((message) => taggedUserId(message) ?? (message as any).id).filter(Boolean))
             const checkpoint = promptMessages.findLast(isCheckpointMessage)
@@ -3735,7 +3803,7 @@ export class ClaudeBridgeManager {
         const givenNow: string[] = ephemeral
           ? []
           : (resumeSessionId ? handed : promptMessages.filter((message) => message.role === "user"))
-              .map((message) => taggedUserId(message) ?? (message as any).id)
+              .flatMap((message) => followUpIds(message) ?? taggedUserId(message) ?? (message as any).id)
               .filter((id): id is string => typeof id === "string" && id.length > 0)
 
         const startup = new AbortController()
@@ -3760,6 +3828,11 @@ export class ClaudeBridgeManager {
         const checkpoint = resumeSessionId ? checkpointAnnotation(promptMessages, "own") : undefined
         let toCompact: string | undefined
         let compactPath: string | undefined
+        if (resumeSessionId && !session.followingRead) {
+          await bridge.readFollowing(activeProfile, sessionID, session, resumeSessionId, startup.signal)
+          const stopped = startupStatus()
+          if (stopped) return stopped
+        }
         if (checkpoint && resumeSessionId && checkpoint.startsWith(`${checkpointSessionKey(sessionID, resumeSessionId)}.`) &&
             session.attemptedCheckpoint !== checkpoint) {
           const path = checkpointPath(activeProfile, sessionID, resumeSessionId)
@@ -3773,9 +3846,10 @@ export class ClaudeBridgeManager {
             toCompact = checkpoint
             compactPath = path
           }
-          session.followingCompaction = undefined
-        } else if (!ephemeral && session.followingCompaction === "admitted") {
-          session.followingCompaction = undefined
+          bridge.endFollowing(session)
+        } else if (!ephemeral && session.followingCompaction?.state === "admitted" && !followUpIds(promptMessages.at(-1))) {
+          // (A follow-up of the plugin's own says nothing about it: OpenCode hasn't had a turn yet.)
+          bridge.endFollowing(session)
         }
 
         const effectiveMode: ClaudeApprovalMode = session.modeExplicit

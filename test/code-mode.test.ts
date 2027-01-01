@@ -1059,28 +1059,39 @@ describe("follow-up turn fixes", () => {
     line(procs[0], { type: "system", subtype: "init", session_id: "cs-f1" })
     const relayed = (bridge as any).handleRelayCall("claude1|f1", "subagent", {}, new AbortController().signal)
     const call = (await r1).find((p) => p.type === "tool-call")
-    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f1" }, prompt: marked(call.toolCallId, [user("/context one"), user("/context two")]) } as any)).stream)
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f1" }, prompt: marked(call.toolCallId, [user("/context one"), user("/compact two")]) } as any)).stream)
     await relayed
     endOriginal(procs[0])
     await tick(30)
     return { bridge, procs, spawns, r2 }
   }
 
-  test("the follow-up gets both messages, and the reply's usage includes the original turn's output", async () => {
+  test("two slash commands each run on their own, in one reply whose usage includes every turn's output", async () => {
     const { bridge, procs, spawns, r2 } = await relayWithSteer((proc) => {
       line(proc, { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
       line(proc, { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 7 } } })
       line(proc, { type: "result", subtype: "success", is_error: false, result: "x" })
       exit(proc)
     })
-    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("/context one\n/context two")
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("/context one")
     line(procs[1], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
     line(procs[1], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } })
     line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
     exit(procs[1])
-    const finishes = (await r2).filter((p) => p.type === "finish")
+    await tick(30)
+    expect(spawns[2][spawns[2].indexOf("-p") + 1]).toBe("/compact two")
+    line(procs[2], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 90, output_tokens: 0 } } } })
+    line(procs[2], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 4 } } })
+    line(procs[2], { type: "result", subtype: "success", is_error: false, result: "z" })
+    exit(procs[2])
+    const parts = await r2
+    const finishes = parts.filter((p) => p.type === "finish")
     expect(finishes).toHaveLength(1)
-    expect(finishes[0].usage.outputTokens.total).toBe(10)
+    expect(finishes[0].usage.outputTokens.total).toBe(14)
+    // The earlier output is in the last call's context already: counted once.
+    expect(finishes[0].usage.inputTokens.total + 14).toBe(94)
+    const starts = parts.filter((p) => p.type === "text-start").map((p) => p.id)
+    expect(new Set(starts).size).toBe(starts.length)
     bridge.disposeAll()
   })
 

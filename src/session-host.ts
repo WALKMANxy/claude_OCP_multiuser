@@ -2,6 +2,7 @@ import type {
   LanguageModelV3CallOptions,
   LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
   SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
 import type { ChildProcess } from "node:child_process"
@@ -14,7 +15,7 @@ import type { McpCallToolResult } from "./mcp-relay.js"
 import {
   RELAY_TOOL_PREFIX,
   RELAY_TOOL_TIMEOUT_MS,
-  buildFollowUpPrompt,
+  nextFollowUp,
   extractToolResultsFromPrompt,
   relayKey,
 } from "./code-mode.js"
@@ -49,7 +50,8 @@ import {
   PLUGIN_RELOAD_NOTICE,
   silenceNotice,
   saveCompactedCheckpoint,
-  checkpointIdentity,
+  sameCheckpoint,
+  withCarriedOutput,
   emptyUsage,
   extractCurrentUserPromptText,
   createAttachmentSaver,
@@ -254,7 +256,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   private hasNewCheckpoint(prompt: LanguageModelV3Prompt): boolean {
     return prompt.some((message) => isCheckpointMessage(message) &&
       !this.latestOptions.prompt.some((previous) =>
-        isCheckpointMessage(previous) && checkpointIdentity(previous) === checkpointIdentity(message),
+        isCheckpointMessage(previous) && sameCheckpoint(previous, message),
       ),
     )
   }
@@ -263,12 +265,12 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   private takeOptions(next: LanguageModelV3CallOptions): void {
     if (!this.ctx.ephemeral && this.hasNewCheckpoint(next.prompt)) {
       if (this.compactedSinceReport || this.ctx.session.followingCompaction) {
-        this.ctx.session.followingCompaction = undefined
+        this.ctx.bridge.endFollowing(this.ctx.session)
         // Set off by a size from before Claude Code compacted: there is nothing left to shrink.
         this.ctx.bridge.noteCompacted(this.ctx.activeProfile, this.ctx.sessionID, this.ctx.session, next.prompt)
       } else if (this.reportedSize > 0) {
         // Below what set it off, with room for the results and messages OpenCode adds to it.
-        this.sizeCap = Math.round(this.reportedSize * 0.85)
+        this.sizeCap = Math.round(this.reportedSize * 0.7)
       }
     }
     this.latestOptions = next
@@ -453,7 +455,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
             this.failCompaction("Claude Code closed its input before your message could be sent.")
             return
           }
-          // A new run answers it: an earlier result no longer describes the turn.
+          // A new run answers it: an earlier result no longer describes the turn, nor does its text.
+          if (this.pendingResult) this.translator.newAnswer()
           this.pendingResult = null
         }
         this.armSilence()
@@ -809,11 +812,11 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         const followUpNow = this.closed && this.cleanEnd && this.steerMessages.length > 0 && !ephemeral
         next.enqueue({ type: "stream-start", warnings: [] })
         let sawEnd = false
-        /** Output tokens of the skipped finish: carried into the follow-up's finish. */
-        let skippedOutput = 0
+        /** Of the skipped finish: carried into the follow-up's. */
+        let skipped = emptyUsage()
         for (const part of this.buffered) {
           if (followUpNow && part.type === "finish") {
-            skippedOutput += part.usage.outputTokens.total ?? 0
+            skipped = part.usage
             continue
           }
           if (part.type === "finish" || part.type === "error") sawEnd = true
@@ -823,11 +826,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         this.bufferSize = 0
         this.dispatched.clear()
         if (followUpNow) {
-          const late = { role: "user", content: [{ type: "text", text: formatLateRelayResults(stepOptions.prompt, recovered) }] }
-          const prompt = buildFollowUpPrompt(stepOptions.prompt, [late, ...this.steerMessages])
-          this.steerMessages.length = 0
+          const late = recovered.size ? [{ role: "user", content: [{ type: "text", text: formatLateRelayResults(stepOptions.prompt, recovered) }] }] : []
           this.unregisterRelay()
-          this.pipeFollowUp(next, prompt, skippedOutput)
+          this.pipeFollowUp(next, stepOptions.prompt, [...late, ...this.steerMessages.splice(0)], skipped)
           return
         }
         if (this.closed) {
@@ -1278,12 +1279,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
 
   /** Parks, and runs the waiting messages on the parked process, in the reply `target` streams. */
   runParked(target: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
-    const prompt = buildFollowUpPrompt(this.latestOptions.prompt, this.steerMessages)
-    this.steerMessages.length = 0
-    const carriedOutput = Math.max(0, this.translator.totalOutputTokens - this.reportedOutput)
-    this.reportedOutput = this.translator.totalOutputTokens
+    const unreported = this.stepUsage(this.pendingResult?.usage)
     this.enterParked()
-    this.pipeFollowUp(target, prompt, carriedOutput, false)
+    this.pipeFollowUp(target, this.latestOptions.prompt, this.steerMessages.splice(0), unreported, false)
   }
 
   /** Claude has the other model's checkpoint this turn was started with: later ones build on it. */
@@ -1300,7 +1298,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     const msg = this.pendingResult
     this.translator.closeOpenBlocks()
     this.markHandedOff()
-    if (!this.translator.emittedAnyText && typeof msg?.result === "string" && msg.result.length > 0) {
+    if (!this.translator.emittedRunText && typeof msg?.result === "string" && msg.result.length > 0) {
       const id = `text-result-${++this.blockCounter}`
       this.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
       this.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
@@ -1318,6 +1316,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   /** `current`: the step's stream, closed here (not when a follow-up goes on in it). */
   enterParked(current?: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
     this.pendingResult = null
+    this.translator.newAnswer()
     this.parkedFlag = true
     this.runSinceParked = false
     this.wakeRequested = false
@@ -1397,7 +1396,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.translator.finalize("completed")
     this.markHandedOff()
 
-    if (!this.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+    if (!this.translator.emittedRunText && typeof msg.result === "string" && msg.result.length > 0) {
       const id = `text-result-${++this.blockCounter}`
       this.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
       this.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
@@ -1421,32 +1420,39 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     const { ephemeral } = this.ctx
     const target = this.ctrl
     if (this.steerMessages.length === 0 || !target || ephemeral) return false
-    const prompt = buildFollowUpPrompt(this.latestOptions.prompt, this.steerMessages)
-    this.steerMessages.length = 0
-    // Output of this turn not reported yet: added to the follow-up's (single) finish.
-    const carriedOutput = Math.max(0, this.translator.totalOutputTokens - this.reportedOutput)
-    this.reportedOutput = this.translator.totalOutputTokens
+    // What this turn hasn't reported yet: part of the follow-up's (single) finish.
+    const unreported = this.stepUsage(this.pendingResult?.usage)
     this.ctrl = undefined
     this.stepShown = false
     this.stepAfterSteer = false
     this.closed = true
     this.cleanupProc()
-    this.pipeFollowUp(target, prompt, carriedOutput)
+    this.pipeFollowUp(target, this.latestOptions.prompt, this.steerMessages.splice(0), unreported)
     return true
   }
 
   /**
    * Runs the follow-up turn (by now this turn has ended, so the request takes the normal,
-   * resumed path) and streams it into `target`, the current step's stream.
+   * resumed path) and streams it into `target`, the current step's stream. A slash command among
+   * the messages runs alone: what comes after it waits for its run to end (see inherit).
    */
   pipeFollowUp(
     target: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
-    prompt: LanguageModelV3Prompt,
-    carriedOutput: number,
+    base: LanguageModelV3Prompt,
+    messages: readonly any[],
+    /** What the reply's finish would have reported without the follow-up: the follow-up's adds to it. */
+    unreported: LanguageModelV3Usage,
     /** This turn ended: cancelling the step cancels the follow-up. A parked one stops by its abort signal. */
     ended = true,
   ) {
-    const run = () => this.ctx.runFollowUp({ ...this.latestOptions, prompt })
+    const options = this.latestOptions
+    const { bridge, activeProfile, sessionID, session } = this.ctx
+    const carried = unreported.outputTokens.total ?? 0
+    const { generation } = session
+    const queue = [...messages]
+    // They are this follow-up's to hand over now, not the next turn's.
+    for (const message of queue) session.unsentMessages?.delete(taggedUserId(message) ?? "")
+    let batch: any[] = []
     let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
     let cancelled = false
     if (ended) this.cancelFollowUp = () => {
@@ -1455,22 +1461,32 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     }
     void (async () => {
       try {
-        const { stream: next } = await run()
-        reader = next.getReader()
-        if (cancelled) await reader.cancel()
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value.type === "stream-start") continue
-          if (value.type === "finish" && carriedOutput > 0) {
-            const out = (value.usage.outputTokens.total ?? 0) + carriedOutput
-            target.enqueue({
-              ...value,
-              usage: { ...value.usage, outputTokens: { ...value.usage.outputTokens, total: out, text: out } },
-            })
-            continue
+        for (let turn = 1; ; turn++) {
+          const waiting = [...queue]
+          const prompt = nextFollowUp(base, queue)
+          batch = waiting.slice(0, waiting.length - queue.length)
+          const { stream: next } = await this.ctx.runFollowUp({ ...options, prompt })
+          // The turn that runs now has the rest: it goes on with them when its run ends, as with
+          // any message that waits for that, and drops them when it is stopped or fails.
+          const host = bridge.relayTurns.get(relayKey(activeProfile.id, sessionID))
+          if (host && !host.parked && !host.detached && !host.ended) host.inherit(queue.splice(0), this.queuedUsers)
+          reader = next.getReader()
+          if (cancelled) await reader.cancel()
+          let more = false
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value.type === "stream-start") continue
+            if (value.type === "finish") {
+              // Answered by the plugin itself (/chrome): no turn runs that could take the rest.
+              more = queue.length > 0 && value.finishReason.raw === "chrome_toggle" && !cancelled && !options.abortSignal?.aborted
+              if (!more) target.enqueue({ ...value, usage: value.usage.inputTokens.total ? withCarriedOutput(value.usage, carried) : unreported })
+              continue
+            }
+            // Each turn names its blocks from one on: two in the same reply would share names.
+            target.enqueue("id" in value && /^(?:text|reasoning)-/.test(value.type) ? { ...value, id: `${value.id}-f${turn}` } as typeof value : value)
           }
-          target.enqueue(value)
+          if (!more) break
         }
       } catch (err) {
         void reader?.cancel().catch(() => {})
@@ -1478,11 +1494,24 @@ export class ClaudeSessionHost implements RelayTurnHandle {
           target.enqueue({ type: "error", error: err instanceof Error ? err : new Error(String(err)) })
         } catch {}
       } finally {
+        // A turn that never got as far as Claude Code leaves them to the next one (not past a reset).
+        if (session.generation === generation) {
+          const given = bridge.givenToClaude(activeProfile.id, sessionID)
+          this.keepUnsent([...batch, ...queue].filter((message) => !given.has(taggedUserId(message) ?? "")))
+        }
         try {
           target.close()
         } catch {}
       }
     })()
+  }
+
+  /** Messages that wait for this turn's run to end, from the turn before it in the same reply (see pipeFollowUp). */
+  inherit(messages: readonly any[], known: ReadonlySet<string>): void {
+    this.serial(() => {
+      for (const id of known) this.queuedUsers.add(id)
+      this.steerMessages.push(...messages)
+    })
   }
 
   failCompaction(text: string) {
@@ -1855,7 +1884,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       this.sizeCap = undefined
       this.compactedSinceReport = true
       this.summaryDue = true
-      if (!this.ctx.ephemeral && !follows) this.ctx.bridge.followCompaction(this.ctx.sessionID, this.ctx.session)
+      if (!this.ctx.ephemeral && !follows) this.ctx.bridge.followCompaction(this.ctx.activeProfile, this.ctx.sessionID, this.ctx.session)
       // For the checkpoint the chat is at now, too: the next turn needn't ask for it.
       if (!this.ctx.ephemeral) this.ctx.bridge.noteCompacted(this.ctx.activeProfile, this.ctx.sessionID, this.ctx.session, this.latestOptions.prompt)
     }

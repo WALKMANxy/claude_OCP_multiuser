@@ -65,8 +65,12 @@ export interface ManagedSession {
   /**
    * Claude Code compacted by itself and OpenCode is asked to compact too: its next checkpoint needs no
    * `/compact`. "admitted" once OpenCode took the request: a new turn without a checkpoint then ends it.
+   * An object per request, so that one's late answer doesn't change another's. `path`: an admitted one
+   * is also kept in that file, for a restart before the checkpoint comes.
    */
-  followingCompaction?: "asked" | "admitted"
+  followingCompaction?: { state: "asked" | "admitted" | "failed"; readonly path?: string }
+  /** That file was looked for (once: this process knows the state from then on). */
+  followingRead?: boolean
   compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
   steeredMessages?: Set<string>
@@ -96,6 +100,8 @@ export interface RelayTurnHandle {
   /** Ends the step soon for a message only OpenCode can hand over (it has files): Claude gets it in the next one. */
   requestDelivery(id: string): void
   cancelSteerBoundary(id: string, unwrittenOnly?: boolean): void
+  /** Takes over messages that wait for its run to end, and the IDs of those the reply's earlier turns had. */
+  inherit(messages: readonly any[], known: ReadonlySet<string>): void
   /** Asks the live process a side question (Claude Code's side_question): its run and work go on untouched. */
   sideQuestion(question: string): Promise<string>
   /** A relayed tool call from Claude Code (through the MCP relay). */
@@ -240,11 +246,11 @@ export function stepEnd(
   ]
 }
 
-/** OpenCode's own message after a step that showed nothing (see {@link stepEnd}). */
-const EMPTY_STEP_NUDGE = "Your previous response had no visible output."
+/** OpenCode's own message after a step that showed nothing (see {@link stepEnd}). Only its exact words: a user may quote them. */
+const EMPTY_STEP_NUDGE = "Your previous response had no visible output. Continue and produce a visible response."
 
-export function isEmptyStepNudge(message: unknown): boolean {
-  return plainMessageText(message as any).startsWith(EMPTY_STEP_NUDGE)
+export function isEmptyStepNudge(message: any): boolean {
+  return plainMessageText(message) === EMPTY_STEP_NUDGE && !(Array.isArray(message?.content) && message.content.some((part: any) => part?.type === "file"))
 }
 
 /** The wake-up text of 0.4.5, still in older chats' history. */
@@ -271,6 +277,15 @@ export const relayError = (text: string): McpCallToolResult => ({ content: [{ ty
 export function taggedUserId(message: LanguageModelV3Prompt[number]): string | undefined {
   const id = message.role === "user" ? message.providerOptions?.claudeMultiuser?.messageId : undefined
   return typeof id === "string" ? id : undefined
+}
+
+/**
+ * The IDs of the messages a follow-up was made of (see buildFollowUpPrompt), for its user message;
+ * undefined for any other: a request OpenCode made itself.
+ */
+export function followUpIds(message: LanguageModelV3Prompt[number] | undefined): string[] | undefined {
+  const ids = message?.role === "user" ? message.providerOptions?.claudeMultiuser?.messageIds : undefined
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : undefined
 }
 
 /**
@@ -301,18 +316,15 @@ function markerTag(part: any): Record<string, unknown> | undefined {
   }
 }
 
-/** The prompt with each marker part removed and its tag put on the message (as before OpenCode 2.6). */
+/** The prompt with each message's marker part (the last one: earlier ones are text the user pasted) removed and its tag put on the message (as before OpenCode 2.6). */
 export function restoreMessageTags(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
   if (!prompt.some((m) => m.role === "user" && m.content.some((part) => markerTag(part) !== undefined))) return prompt
   return prompt.map((m) => {
     if (m.role !== "user") return m
-    let tag: Record<string, unknown> | undefined
-    const content = m.content.filter((part) => {
-      const found = markerTag(part)
-      if (found) tag ??= found
-      return !found
-    })
-    if (tag === undefined) return m
+    const at = m.content.findLastIndex((part) => markerTag(part) !== undefined)
+    if (at < 0) return m
+    const tag = markerTag(m.content[at])
+    const content = m.content.filter((_, i) => i !== at)
     const own = (m.providerOptions as any)?.claudeMultiuser
     return { ...m, content, providerOptions: { ...m.providerOptions, claudeMultiuser: { ...own, ...tag } } } as typeof m
   })
@@ -366,8 +378,8 @@ export const KEPT_PROCESS_NOTICE =
  * context several-fold on tool-heavy turns and makes OpenCode compact far too early.
  *
  * OpenCode takes input + output as the context size. The output reported is the whole step's, and
- * all but the last call's is in that call's input already: it is taken off the cached input, so
- * the sum stays the real size. `maxContext` bounds that sum (see SessionHost.sizeCap).
+ * all but the last call's is in that call's input already: it is taken off the cached input (and what
+ * an earlier step reported of the last call's is added to it), so the sum stays the real size. `maxContext` bounds that sum (see SessionHost.sizeCap).
  */
 export function buildTurnUsage(
   lastCall: MainCallUsage | null,
@@ -380,14 +392,15 @@ export function buildTurnUsage(
   if (lastCall) {
     const full = lastCall.inputTokens + lastCall.cacheReadTokens + lastCall.cacheWriteTokens
     const output = exactOutput ? totalOutputTokens : totalOutputTokens || lastCall.outputTokens
-    const total = full && Math.min(full, Math.max(1, Math.min(full + lastCall.outputTokens, maxContext) - output))
-    let over = full - total
+    const total = full && Math.max(1, Math.min(full + lastCall.outputTokens, maxContext) - output)
+    const added = Math.max(0, total - full)
+    let over = full + added - total
     const less = (tokens: number) => {
       const taken = Math.min(tokens, over)
       over -= taken
       return tokens - taken
     }
-    const cacheRead = less(lastCall.cacheReadTokens)
+    const cacheRead = less(lastCall.cacheReadTokens + added)
     const cacheWrite = less(lastCall.cacheWriteTokens)
     return {
       inputTokens: {
@@ -410,6 +423,29 @@ export function buildTurnUsage(
       cacheWrite: u.cache_creation_input_tokens,
     },
     outputTokens: { total: u.output_tokens, text: u.output_tokens, reasoning: undefined },
+  }
+}
+
+/**
+ * The usage of a follow-up that finishes a reply, with the reply's output not reported before it.
+ * The follow-up's context holds that output already, so it comes off the input: the sum stays the size.
+ */
+export function withCarriedOutput(usage: LanguageModelV3Usage, carried: number): LanguageModelV3Usage {
+  const output = (usage.outputTokens.total ?? 0) + carried
+  const input = usage.inputTokens
+  let over = input.total ? Math.min(carried, input.total - 1) : 0
+  const total = input.total && input.total - over
+  const less = (tokens: number | undefined) => {
+    const taken = Math.min(tokens ?? 0, over)
+    over -= taken
+    return tokens === undefined ? undefined : tokens - taken
+  }
+  const cacheRead = less(input.cacheRead)
+  const cacheWrite = less(input.cacheWrite)
+  return {
+    ...usage,
+    inputTokens: { total, cacheRead, cacheWrite, noCache: less(input.noCache) },
+    outputTokens: { ...usage.outputTokens, total: output, text: output },
   }
 }
 
@@ -519,16 +555,48 @@ export function isLocalNoticePart(part: any, profileId?: string): boolean {
     text === KEPT_PROCESS_NOTICE
 }
 
+/** Text put inside a checkpoint's summary: OpenCode's recent context starts at the first such pair of tags, not at one the text talks about. */
+export function withoutRecentStart(text: string): string {
+  return text.replace(/(<\/summary>\s*)<recent-context>/g, "$1[recent-context]")
+}
+
+/** Text without halves of a character (an emoji cut in two), which make a request invalid. */
+export function wellFormed(text: string): string {
+  return text.replace(/\p{Cs}/gu, "")
+}
+
 const CLAUDE_SUMMARY_START =
   "<summary>\n# Claude Code's own summary\nWritten when it last compacted this conversation. The digest and messages after it may be newer.\n\n"
 const CLAUDE_SUMMARY_END = "\n\n# Digest\n"
 
 /** A checkpoint's text with Claude Code's own summary in front of its digest. */
 export function withClaudeSummary(text: string, summary: string): string {
-  return text.replace(/<summary>\n?/, () => `${CLAUDE_SUMMARY_START}${summary}${CLAUDE_SUMMARY_END}`)
+  // A heading of its own like the one that ends it here would end it early.
+  const own = summary.replace(/^# Digest$/gm, "## Digest")
+  return text.replace(/<summary>\n?/, () => `${CLAUDE_SUMMARY_START}${own}${CLAUDE_SUMMARY_END}`)
 }
 
-/** What tells a checkpoint from another one: its text, without the summary of Claude Code's that may be added to it. */
+/**
+ * The part of a checkpoint up to the end of its summary, cut to `room` characters (plus the marker).
+ * With Claude Code's own summary in it, each of the two gets at least half: that one keeps its start
+ * (the request), the digest its end (the newest part).
+ */
+export function clipSummary(text: string, room: number, marker: string): string {
+  const at = text.includes(CLAUDE_SUMMARY_START) ? text.indexOf(CLAUDE_SUMMARY_END) : -1
+  const body = room - CLAUDE_SUMMARY_END.length
+  if (text.length <= room || at < 0 || body <= 0) return `${text.slice(0, room)}${marker}`
+  const digest = text.slice(at + CLAUDE_SUMMARY_END.length)
+  const forDigest = Math.min(digest.length, Math.max(body - at, Math.floor(body / 2)))
+  return `${text.slice(0, body - forDigest)}${marker}${CLAUDE_SUMMARY_END}${digest.slice(digest.length - forDigest)}`
+}
+
+/** Whether two messages are the same checkpoint. Its ID tells: two in a row can have the same text (a turn of only tool calls). */
+export function sameCheckpoint(a: LanguageModelV3Prompt[number], b: LanguageModelV3Prompt[number]): boolean {
+  const [x, y] = [taggedUserId(a), taggedUserId(b)]
+  return x && y ? x === y : checkpointIdentity(a) === checkpointIdentity(b)
+}
+
+/** A checkpoint's text, without the summary of Claude Code's that may be added to it. */
 export function checkpointIdentity(message: unknown): string {
   const text = plainMessageText(message)
   const start = text.indexOf(CLAUDE_SUMMARY_START)

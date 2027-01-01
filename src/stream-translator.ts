@@ -135,6 +135,7 @@ export class ClaudeStreamTranslator {
   private openReasoningId: string | null = null
   private blockCounter = 0
   private anyText = false
+  private runText = false
   /** Tool-use blocks currently streaming, keyed by content block index. */
   private readonly pendingByIndex = new Map<number, PendingToolInput>()
   private readonly pendingById = new Map<string, PendingToolInput>()
@@ -213,6 +214,16 @@ export class ClaudeStreamTranslator {
 
   get emittedAnyText(): boolean {
     return this.anyText
+  }
+
+  /** As emittedAnyText, since the last newAnswer. */
+  get emittedRunText(): boolean {
+    return this.runText
+  }
+
+  /** The same process goes on with another request: its answer may come only as its result's text. */
+  newAnswer(): void {
+    this.runText = false
   }
 
   /** Claude Code tool calls still streaming their input or waiting for their result. */
@@ -461,6 +472,7 @@ export class ClaudeStreamTranslator {
         if (delta.type === "text_delta" && typeof delta.text === "string") {
           const id = this.ensureText()
           this.anyText = true
+          this.runText = true
           this.emit({ type: "text-delta", id, delta: delta.text, providerMetadata: this.meta })
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
           if (!delta.thinking) return

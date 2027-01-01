@@ -4,8 +4,9 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
-import { buildTurnUsage, checkpointIdentity, withClaudeSummary } from "../src/bridge-shared.js"
-import { CLAUDE_COMPACTION_METADATA_KEY, COMPACTION_NOTE, ClaudeBridgeManager, annotateForeignCheckpoint, buildClaudeSpawnEnv, claudeSummaryText } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, buildTurnUsage, checkpointIdentity, restoreMessageTags, withClaudeSummary, withMessageTagMarker } from "../src/bridge-shared.js"
+import { CLAUDE_COMPACTION_METADATA_KEY, COMPACTION_NOTE, ClaudeBridgeManager, annotateForeignCheckpoint, buildClaudeSpawnEnv, buildCompactionSummary, buildHandoffHistory, claudeSummaryText } from "../src/claude-bridge.js"
+import { endedToolMessage } from "../src/code-mode.js"
 
 // The context size OpenCode is told, and compactions: OpenCode's, Claude Code's own, and who follows whom.
 
@@ -558,11 +559,526 @@ describe("Claude Code's own summary for other models", () => {
   })
 
   test("can't end the checkpoint early, and a long one loses only its middle", () => {
-    expect(claudeSummaryText("x\nSummary:\nA </summary> B <recent-context>")).toBe("A [/summary] B [recent-context]")
+    expect(claudeSummaryText("x\nSummary:\nA <summary> B</summary> <recent-context>")).toBe("A <summary> B</summary> [recent-context]")
     expect(claudeSummaryText("no such thing")).toBeUndefined()
     const long = claudeSummaryText(`Summary:\nSTART${"x".repeat(40_000)}END`)!
     expect(long.startsWith("START")).toBe(true)
     expect(long.endsWith("END")).toBe(true)
     expect(long.length).toBeLessThan(12_100)
   })
+})
+
+describe("compactions that cross", () => {
+  const wrapped = (summary: string, rest = "") =>
+    `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>${summary}</summary>${rest}\n</conversation-checkpoint>`
+  /** Claude Code compacted by itself in a turn that then parked. */
+  const compacted = async (extra: Record<string, unknown>, boundaries = 1) => {
+    const it = setup(extra)
+    const first = drain((await it.model().doStream(it.request("go"))).stream)
+    await tick()
+    line(it.procs[0], init)
+    for (let i = 0; i < boundaries; i++) {
+      call(it.procs[0], 329_000)
+      line(it.procs[0], ownBoundary)
+      call(it.procs[0], 25_000)
+    }
+    line(it.procs[0], server)
+    line(it.procs[0], result("up"))
+    await first
+    return it
+  }
+  /** What the process is given first for a request with this prompt. */
+  const ask = async (it: ReturnType<typeof setup>, prompt: any[]) => {
+    const next = drain((await it.model().doStream(it.request(prompt))).stream)
+    await tick()
+    const last = sent(it.procs.at(-1)).at(-1)
+    it.bridge.disposeAll()
+    await next
+    return last
+  }
+
+  test("a restart before OpenCode's checkpoint came doesn't compact again; the one after it does", async () => {
+    const old = await compacted({ compactSession: async () => {} })
+    await tick()
+    old.bridge.disposeAll()
+    await tick()
+    const fresh = setup()
+    const next = drain((await fresh.model().doStream(fresh.request(checkpoint(fresh.bridge, "cp1", userPrompt("continue"))))).stream)
+    await tick()
+    expect(sent(fresh.procs[0])).toEqual(["continue"])
+    line(fresh.procs[0], init)
+    line(fresh.procs[0], result("ok"))
+    line(fresh.procs[0], server)
+    await tick(60)
+    expect(readdirSync(join(root, ".claude1")).filter((name) => name.endsWith(".following"))).toEqual([])
+    fresh.bridge.disposeAll()
+    await next
+    const later = setup()
+    expect(await ask(later, checkpoint(later.bridge, "cp2", userPrompt("more")))).toBe("/compact")
+  })
+
+  test("a request OpenCode never answers stops counting", async () => {
+    const it = await compacted({ compactSession: () => new Promise(() => {}), followAskMs: 30 })
+    await tick(50)
+    expect(await ask(it, checkpoint(it.bridge, "later", userPrompt("continue")))).toBe("/compact")
+  })
+
+  test("of two requests, the first one failing late leaves the second", async () => {
+    let fail!: (error: Error) => void
+    let asked = 0
+    const it = await compacted({ compactSession: () => ++asked === 1 ? new Promise<void>((_, reject) => { fail = reject }) : Promise.resolve() }, 2)
+    expect(asked).toBe(2)
+    fail(new Error("no"))
+    await tick()
+    expect(await ask(it, checkpoint(it.bridge, "second", userPrompt("continue")))).toBe("continue")
+  })
+
+  test("of two requests, the second one failing leaves the first", async () => {
+    let asked = 0
+    const it = await compacted({ compactSession: async () => { if (++asked === 2) throw new Error("already compacting") } }, 2)
+    expect(await ask(it, checkpoint(it.bridge, "first", userPrompt("continue")))).toBe("continue")
+  })
+
+  test("a reset chat's request says nothing about the new conversation", async () => {
+    let admit!: () => void
+    const it = await compacted({ compactSession: () => new Promise<void>((resolve) => { admit = resolve }) })
+    it.bridge.resetSession(SID, "claude1")
+    const first = drain((await it.model().doStream(it.request("new work"))).stream)
+    await tick()
+    line(it.procs.at(-1), { ...init, session_id: "cs-new" })
+    admit()
+    line(it.procs.at(-1), server)
+    line(it.procs.at(-1), result("done"))
+    await first
+    const prompt = userPrompt(wrapped("digest"))
+    Object.assign(prompt[0], { id: "new", metadata: { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-new" } } })
+    it.bridge.annotateOwnedCheckpoint("claude1", SID, prompt)
+    expect(await ask(it, [...prompt, ...userPrompt("continue")])).toBe("/compact")
+  })
+
+  test("a turn of only tool calls keeps its answers, though its checkpoints read the same", async () => {
+    const it = setup()
+    it.bridge.updateToolSnapshot("claude1", SID, SUBAGENT_TOOL)
+    let stream = drain((await it.model().doStream(it.request([tagged("u1", "work")]))).stream)
+    await tick()
+    line(it.procs[0], init)
+    for (const i of [1, 2, 3]) {
+      const pending = (it.bridge as any).handleRelayCall(KEY, "subagent", { prompt: `work ${i}` }, new AbortController().signal)
+      const id = (await stream).find((part) => part.type === "tool-call").toolCallId
+      it.bridge.captureToolResults(SID, [endedToolMessage({ id, status: "completed", result: { content: [{ type: "text", text: `answer ${i}` }] } })])
+      stream = drain((await it.model().doStream(it.request([tagged(`cp${i}`, wrapped("same digest"))]))).stream)
+      expect((await pending).content[0].text).toBe(`answer ${i}`)
+    }
+    it.bridge.disposeAll()
+    await stream
+  })
+
+  for (const last of ["/chrome on", BACKGROUND_WAKE_TEXT]) {
+    test(`tool answers that come with "${last.slice(0, 16)}" reach Claude`, async () => {
+      const it = setup()
+      const { pending, call: tool } = await it.detached()
+      const next = drain((await it.model().doStream(it.request([...userPrompt("go"), ...toolStep(tool.toolCallId), tagged("u2", last)]))).stream)
+      await tick()
+      it.bridge.endWaitingRelayTurns(SID)
+      expect((await pending).content[0].text).toBe("done")
+      line(it.procs[0], init)
+      line(it.procs[0], server)
+      line(it.procs[0], result("ok"))
+      const shown = textOf(await next)
+      expect(shown.includes("Claude in Chrome is now on")).toBe(last === "/chrome on")
+      expect(sent(it.procs[0])).toHaveLength(1)
+      it.bridge.disposeAll()
+    })
+  }
+
+  test("slash commands that came with a tool answer run one by one, and count no output twice", async () => {
+    const it = setup()
+    const { pending, call: tool } = await it.detached()
+    const proc = it.procs[0]
+    line(proc, init)
+    const [asked, answered] = toolStep(tool.toolCallId)
+    const own = { ...asked, providerOptions: { claude1: { claudeMultiuser: true } } }
+    const next = drain((await it.model().doStream(it.request([...userPrompt("go"), own, answered, tagged("u2", "/context"), tagged("u3", "/usage")]))).stream)
+    await pending
+    line(proc, server)
+    call(proc, 298_000, 10_000)
+    call(proc, 310_000, 10_000)
+    call(proc, 323_000, 2_000)
+    line(proc, result("ok"))
+    await tick(150)
+    expect(sent(proc).slice(1)).toEqual(["/context"])
+    line(proc, result("Context: 81%"))
+    await tick(150)
+    expect(sent(proc).slice(1)).toEqual(["/context", "/usage"])
+    line(proc, result("Usage: 5%"))
+    const parts = await next
+    expect(textOf(parts)).toContain("Usage: 5%")
+    // The last call's own context (its 2k answer may be left out), not that and all the output again.
+    expect(sizeOf(parts)).toBeGreaterThanOrEqual(323_000)
+    expect(sizeOf(parts)).toBeLessThanOrEqual(325_000)
+    it.bridge.disposeAll()
+  })
+
+  test("a message that only starts like OpenCode's own note reaches Claude, with its file", async () => {
+    const it = setup()
+    const first = drain((await it.model().doStream(it.request([tagged("u1", "go")]))).stream)
+    await tick()
+    const proc = it.procs[0]
+    line(proc, init)
+    it.bridge.requestDelivery(SID, "u2")
+    for (const part of text("Working.")) line(proc, part)
+    await first
+    const message: any = tagged("u2", "Your previous response had no visible output. Please debug the attached screenshot.")
+    message.content.push({ type: "file", data: "aGk=", mediaType: "text/plain", filename: "blank.txt" })
+    const reply = { role: "assistant", content: [{ type: "text", text: "Working." }], providerOptions: { claude1: { claudeMultiuser: true } } }
+    const next = drain((await it.model().doStream(it.request([tagged("u1", "go"), reply, message]))).stream)
+    await tick()
+    expect(sent(proc).join("\n")).toContain("blank.txt")
+    line(proc, server)
+    line(proc, result("done"))
+    await next
+    it.bridge.disposeAll()
+  })
+
+  test("the profile a checkpoint names is the one whose summary another model gets", async () => {
+    mkdirSync(join(root, ".claude2"))
+    const it = setup()
+    const first = drain((await it.model().doStream(it.request("go"))).stream)
+    await tick()
+    line(it.procs[0], init)
+    line(it.procs[0], ownBoundary)
+    line(it.procs[0], claudeSummary("ship it"))
+    line(it.procs[0], result("ok"))
+    line(it.procs[0], server)
+    await first
+    const digest = buildCompactionSummary(userPrompt("newest"))
+    it.bridge.rememberOwnedSummary("claude1", SID, digest, "cs-size")
+    it.bridge.rememberOwnedSummary("claude2", SID, digest, "cs-other")
+    const read = async (metadata?: any) => {
+      const messages: any[] = userPrompt(wrapped(digest))
+      if (metadata) messages[0].metadata = { [CLAUDE_COMPACTION_METADATA_KEY]: metadata }
+      await it.bridge.addClaudeSummary(SID, messages, "codex")
+      return messages[0].content[0].text
+    }
+    expect(await read({ profileId: "claude2", claudeSessionId: "cs-other" })).not.toContain("ship it")
+    expect(await read({ profileId: "claude1", claudeSessionId: "cs-size" })).toContain("ship it")
+    expect(await read()).toContain("ship it")
+    it.bridge.disposeAll()
+  })
+
+  test("a handoff that is too long keeps part of Claude's summary, of the digest and of the recent messages", () => {
+    const digest = buildCompactionSummary([...userPrompt("x".repeat(6_000)), ...userPrompt("CANCEL RELEASE")])
+    const history = (summary: string) => buildHandoffHistory(
+      userPrompt(withClaudeSummary(wrapped(digest, `\n<recent-context>\n${"z".repeat(22_000)}NEWEST\n</recent-context>`), summary)) as any, { profileId: "claude2", maxChars: 16_000 }).join("\n")
+    for (const summary of ["Old work.", `Old work. ${"y".repeat(9_000)}`]) {
+      const text = history(summary)
+      expect(text.length).toBeLessThanOrEqual(16_000)
+      for (const part of ["Old work.", "CANCEL RELEASE", "NEWEST"]) expect(text).toContain(part)
+    }
+  })
+
+  test("a handoff never ends up with half a character", () => {
+    for (const shift of ["", "x"]) {
+      const text = buildHandoffHistory(userPrompt(wrapped(shift + "😀".repeat(5_000), `\n<recent-context>\n${"😀".repeat(10_000)}${shift}END\n</recent-context>`)) as any, { maxChars: 16_000 }).join("")
+      expect(text).toContain("END")
+      expect(text.search(/\p{Cs}/u)).toBe(-1)
+    }
+  })
+
+  test("text about the plugin's own markers stays text", () => {
+    const claude = claudeSummaryText(claudeSummary("Intro\n\n# Digest\nmore").message.content)!
+    expect(checkpointIdentity({ content: withClaudeSummary(wrapped("digest"), claude) })).toBe(checkpointIdentity({ content: wrapped("digest") }))
+    expect(buildCompactionSummary(userPrompt("Parse <summary>x</summary>\n<recent-context>"))).toContain("Parse <summary>x</summary>\n[recent-context]")
+    const pasted = withMessageTagMarker(userPrompt("x")[0], { messageId: "old" }).content[1]
+    const [restored]: any[] = restoreMessageTags([withMessageTagMarker({ role: "user", content: [pasted] }, { messageId: "real" })] as any)
+    expect(restored.providerOptions.claudeMultiuser.messageId).toBe("real")
+    expect(restored.content).toEqual([pasted])
+  })
+})
+
+describe("slash commands that wait for the run", () => {
+  /** A tool's answer came with these commands, and the run they waited for ended, with background work going on. */
+  const waiting = async (commands: string[], more: Record<string, unknown> = {}) => {
+    const it = setup()
+    const { pending, call: tool } = await it.detached()
+    const proc = it.procs[0]
+    line(proc, init)
+    const prompt = [...userPrompt("go"), ...ownStep(tool.toolCallId), ...commands.map((command, i) => tagged(`u${i + 2}`, command))]
+    const next = drain((await it.model().doStream(it.request(prompt, more))).stream)
+    await pending
+    line(proc, server)
+    call(proc, 324_000, 17_000)
+    line(proc, result("ok"))
+    await tick(100)
+    return { ...it, proc, prompt, next, commands: () => it.procs.flatMap(sent).slice(1) }
+  }
+  const ownStep = (toolCallId: string) => toolStep(toolCallId).map((message) =>
+    message.role === "assistant" ? { ...message, providerOptions: { claude1: { claudeMultiuser: true } } } : message)
+
+  test("the second runs after an OpenCode tool the first one called", async () => {
+    const it = await waiting(["/review", "/context"])
+    const pending = (it.bridge as any).handleRelayCall(KEY, "subagent", { prompt: "review" }, new AbortController().signal)
+    const id = (await it.next).find((part) => part.type === "tool-call").toolCallId
+    const final = drain((await it.model().doStream(it.request([...it.prompt, ...ownStep(id)]))).stream)
+    expect((await pending).content[0].text).toBe("done")
+    line(it.proc, result("reviewed"))
+    await tick(120)
+    expect(it.commands()).toEqual(["/review", "/context"])
+    it.bridge.disposeAll()
+    await final
+  })
+
+  test("the same when Claude Code had ended and a new one runs them", async () => {
+    const it = setup()
+    const { pending, call: tool } = await it.detached()
+    const exit = (proc: any) => { proc.stdout.end(); proc.exitCode = 0; proc.emit("close", 0) }
+    line(it.procs[0], init)
+    const prompt = [...userPrompt("go"), ...ownStep(tool.toolCallId), tagged("u2", "/review"), tagged("u3", "/context")]
+    const next = drain((await it.model().doStream(it.request(prompt))).stream)
+    await pending
+    line(it.procs[0], result("ok"))
+    exit(it.procs[0])
+    await tick(70)
+    line(it.procs[1], init)
+    const task = (it.bridge as any).handleRelayCall(KEY, "subagent", { prompt: "review" }, new AbortController().signal)
+    const id = (await next).find((part) => part.type === "tool-call").toolCallId
+    const final = drain((await it.model().doStream(it.request([...prompt, ...ownStep(id)]))).stream)
+    await task
+    line(it.procs[1], result("reviewed"))
+    exit(it.procs[1])
+    await tick(100)
+    expect(it.procs.flatMap(sent).slice(1)).toEqual(["/review", "/context"])
+    it.bridge.disposeAll()
+    await final
+  })
+
+  test("a message sent during the first one still gets its step", async () => {
+    const it = await waiting(["/review", "/context"])
+    it.bridge.requestDelivery(SID, "image")
+    for (const part of text("Reviewing")) line(it.proc, part)
+    expect((await it.next).at(-1).finishReason.raw).toBe("steer")
+    expect(it.commands()).toEqual(["/review"])
+    it.bridge.disposeAll()
+  })
+
+  test("Stop during the first one stops the second too", async () => {
+    const it = await waiting(["/review", "/compact"])
+    it.bridge.stopSession(SID)
+    await it.next
+    await tick(60)
+    expect(it.commands()).toEqual(["/review"])
+    it.bridge.disposeAll()
+  })
+
+  test("each one's answer shows, also when it comes only with the result", async () => {
+    const it = await waiting(["/review", "/context"])
+    for (const part of text("Review complete.")) line(it.proc, part)
+    line(it.proc, result("Review complete."))
+    await tick(100)
+    line(it.proc, result("Context: 12%"))
+    const shown = textOf(await it.next)
+    expect(shown).toContain("Review complete.")
+    expect(shown).toContain("Context: 12%")
+    it.bridge.disposeAll()
+  })
+
+  test("/chrome is answered by the plugin: the next one runs, and the context size stays", async () => {
+    const alone = await waiting(["/chrome on"])
+    expect(sizeOf(await alone.next)).toBe(341_000)
+    alone.bridge.disposeAll()
+    const it = await waiting(["/chrome on", "/context"])
+    expect(it.commands().at(-1)).toBe("/context")
+    it.bridge.disposeAll()
+    await it.next
+  })
+
+  /** `/review` is over but for its step, which ended for a message; then its Claude Code exited. */
+  const exited = async (message: any, send: (it: Awaited<ReturnType<typeof waiting>>) => void) => {
+    const it = await waiting(["/review", "/context"])
+    const proc = it.procs[0]
+    line(proc, { ...server, tasks: [] })
+    for (const frame of text("Review done.")) line(proc, frame)
+    await tick()
+    send(it)
+    expect((await it.next).at(-1).finishReason.raw).toBe("steer")
+    line(proc, result("Review done."))
+    await tick(40)
+    proc.stdout.end()
+    proc.exitCode = 0
+    proc.emit("close", 0)
+    await tick()
+    const prompt = [...it.prompt, { role: "assistant", providerOptions: { claude1: { claudeMultiuser: true } }, content: [{ type: "text", text: "Review done." }] }, message]
+    const headers = { "x-opencode-session-id": SID, "x-opencode-user-message-id": "u9", "x-opencode-variant": "medium" }
+    const last = drain((await it.model().doStream(it.request(prompt, { headers }))).stream)
+    await tick(70)
+    return { ...it, prompt, last }
+  }
+
+  test("a message that ended the step, then Claude Code's exit: no turn nobody asked for", async () => {
+    const it = await exited(tagged("u9", "thanks"), ({ bridge }) => expect(bridge.steerSession(SID, "u9", "thanks")).toBe(true))
+    expect(it.procs.flatMap(sent).slice(1)).toEqual(["/review", "thanks", "/context"])
+    it.bridge.disposeAll()
+    await it.last
+  })
+
+  test("a file that came in between reaches Claude once, in that turn and not again in the next", async () => {
+    const message: any = tagged("u9", "see the report")
+    message.content.push({ type: "file", data: "aGk=", mediaType: "text/plain", filename: "report.txt" })
+    const it = await exited(message, ({ bridge }) => bridge.requestDelivery(SID, "u9"))
+    for (let i = 1; i < 3; i++) {
+      line(it.procs[i], init)
+      line(it.procs[i], result("ok"))
+      it.procs[i].stdout.end()
+      it.procs[i].exitCode = 0
+      it.procs[i].emit("close", 0)
+      await tick(70)
+    }
+    const answer = textOf(await it.last)
+    const next = drain((await it.model().doStream(it.request([...it.prompt, { role: "assistant", providerOptions: { claude1: { claudeMultiuser: true } }, content: [{ type: "text", text: answer }] }, tagged("u10", "later")]))).stream)
+    await tick(70)
+    const given = it.procs.flatMap(sent).slice(1)
+    expect(given.map((value: string) => value.match(/see the report|Attached file: report\.txt/g) ?? value)).toEqual(["/review", "/context", ["see the report", "Attached file: report.txt"], "later"])
+    it.bridge.disposeAll()
+    await next
+  })
+
+  test("a reset before that file could be handed over: the new conversation never gets it", async () => {
+    const it = setup()
+    const own = (value: string) => ({ role: "assistant", providerOptions: { claude1: { claudeMultiuser: true } }, content: [{ type: "text", text: value }] })
+    const first = drain((await it.model().doStream(it.request([tagged("u1", "review")]))).stream)
+    line(it.procs[0], init)
+    for (const frame of text("Review done.")) line(it.procs[0], frame)
+    await tick()
+    it.bridge.requestDelivery(SID, "u4")
+    expect((await first).at(-1).finishReason.raw).toBe("steer")
+    line(it.procs[0], result("Review done."))
+    await tick(40)
+    it.procs[0].stdout.end()
+    it.procs[0].exitCode = 0
+    it.procs[0].emit("close", 0)
+    await tick()
+    const message: any = tagged("u4", "see the report")
+    message.content.push({ type: "file", data: "aGk=", mediaType: "text/plain", filename: "report.txt" })
+    const waits = drain((await it.model().doStream(it.request(checkpoint(it.bridge, "cp1", [message])))).stream)
+    await tick(70)
+    expect(sent(it.procs[1])).toEqual(["/compact"])
+    it.bridge.resetSession(SID, "claude1")
+    await waits
+    const fresh = drain((await it.model().doStream(it.request([tagged("u5", "fresh")]))).stream)
+    const proc = it.procs.at(-1)
+    line(proc, { ...init, session_id: "cs-new" })
+    line(proc, server)
+    line(proc, result("fresh reply"))
+    await fresh
+    const next = drain((await it.model().doStream(it.request([tagged("u5", "fresh"), own("fresh reply"), tagged("u6", "later")]))).stream)
+    await tick()
+    expect(sent(proc).at(-1)).toBe("later")
+    it.bridge.disposeAll()
+    await next
+  })
+
+  test("one that needs no model call leaves the context size as it was", async () => {
+    const it = await waiting(["/context"])
+    line(it.procs[0], result("Context: 85%"))
+    expect(sizeOf(await it.next)).toBe(341_000)
+    it.bridge.disposeAll()
+  })
+
+  test("its answer shows too when background work reported just before it", async () => {
+    const it = setup()
+    await it.parked()
+    line(it.procs[0], init)
+    for (const frame of text("Build passed.")) line(it.procs[0], frame)
+    line(it.procs[0], result("Build passed."))
+    await tick()
+    const next = drain((await it.model().doStream(it.request("/context"))).stream)
+    await tick()
+    line(it.procs[0], result("Context: 12%"))
+    const shown = textOf(await next)
+    expect(shown.match(/Build passed\./g)).toHaveLength(1)
+    expect(shown).toContain("Context: 12%")
+    it.bridge.disposeAll()
+  })
+
+  test("one that runs before OpenCode's compaction comes doesn't make Claude Code follow it after all", async () => {
+    const it = setup({ compactSession: async () => {} })
+    const { pending, call: tool } = await it.detached()
+    const proc = it.procs[0]
+    line(proc, init)
+    const next = drain((await it.model().doStream(it.request([...userPrompt("go"), ...ownStep(tool.toolCallId), tagged("u2", "/context")]))).stream)
+    await pending
+    line(proc, server)
+    call(proc, 329_000)
+    line(proc, ownBoundary)
+    call(proc, 25_000)
+    line(proc, result("ok"))
+    await tick(100)
+    expect(sent(proc).at(-1)).toBe("/context")
+    line(proc, result("Context: 6%"))
+    await next
+    const after = drain((await it.model().doStream(it.request(checkpoint(it.bridge, "cp1", userPrompt("continue"))))).stream)
+    await tick()
+    expect(sent(proc).at(-1)).toBe("continue")
+    it.bridge.disposeAll()
+    await after
+  })
+})
+
+describe("OpenCode's compaction on its way while the plugin restarts", () => {
+  const marker = () => readdirSync(join(root, ".claude1")).filter((name) => name.endsWith(".following"))
+  const compacted = async (compactSession: () => Promise<void>, boundaries = 1) => {
+    const it = setup({ compactSession })
+    const first = drain((await it.model().doStream(it.request("go"))).stream)
+    await tick()
+    line(it.procs[0], init)
+    for (let i = 0; i < boundaries; i++) line(it.procs[0], ownBoundary)
+    line(it.procs[0], server)
+    line(it.procs[0], result("up"))
+    await first
+    return it
+  }
+
+  test("Stop while the plugin looks for it: the next message still knows", async () => {
+    const old = await compacted(async () => {})
+    await tick()
+    old.bridge.disposeAll()
+    const it = setup()
+    const prompt = checkpoint(it.bridge, "cp1", userPrompt("retry"))
+    const first = it.model().doStream(it.request(prompt))
+    for (let i = 0; i < 50 && ![...(it.bridge as any).sessions.values()][0]?.starting; i++) await Promise.resolve()
+    it.bridge.stopSession(SID)
+    expect((await drain((await first).stream)).at(-1).finishReason.raw).toBe("startup_interrupted")
+    const next = drain((await it.model().doStream(it.request(prompt))).stream)
+    await tick()
+    expect(sent(it.procs[0])).toEqual(["retry"])
+    it.bridge.disposeAll()
+    await next
+  })
+
+  test("the first of two requests, left when the second fails, is kept too", async () => {
+    let admit!: () => void
+    let fail!: () => void
+    let asked = 0
+    const it = await compacted(() => new Promise<void>((resolve, reject) => { if (++asked === 1) admit = resolve; else fail = () => reject(new Error("busy")) }), 2)
+    admit()
+    await tick()
+    expect(marker()).toEqual([])
+    fail()
+    await tick()
+    expect(marker()).toHaveLength(1)
+    it.bridge.disposeAll()
+  })
+
+  for (const end of ["deleteSession", "disposeAll"] as const) {
+    test(`an answer that comes after ${end} leaves no file`, async () => {
+      let admit!: () => void
+      const it = await compacted(() => new Promise<void>((resolve) => { admit = resolve }))
+      it.bridge[end](SID)
+      await tick()
+      admit()
+      await tick()
+      expect(marker()).toEqual([])
+      it.bridge.disposeAll()
+    })
+  }
 })
