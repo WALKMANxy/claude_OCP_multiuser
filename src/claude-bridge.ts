@@ -11,7 +11,7 @@ import type {
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
-import { readFile, rm, stat } from "node:fs/promises"
+import { readFile, rm } from "node:fs/promises"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
@@ -2428,13 +2428,15 @@ export class ClaudeBridgeManager {
    * Another model reads a checkpoint of this plugin's: Claude Code's own summary goes in front of the
    * digest. OpenCode often makes the digest before Claude Code compacts, so it can't be in there. It
    * comes first because a handoff that is too long is cut at the end of the checkpoint's summary.
+   * Only the summary of the Claude session the checkpoint is of: another profile may have worked here too.
    */
   addClaudeSummary(sessionID: string, messages: any[], readerId: string): Promise<void> | undefined {
     const index = messages.findLastIndex(isCheckpointMessage)
     const checkpoint = messages[index]
-    if (!checkpoint || checkpoint.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]?.profileId === readerId ||
-        !checkpointSummaryText(plainMessageText(checkpoint)).includes(COMPACTION_NOTE)) return
-    return this.newestClaudeSummary(sessionID).then((summary) => {
+    if (!checkpoint || checkpoint.metadata?.[CLAUDE_COMPACTION_METADATA_KEY]?.profileId === readerId) return
+    const digest = checkpointSummaryText(plainMessageText(checkpoint))
+    if (!digest.includes(COMPACTION_NOTE)) return
+    return this.claudeSummaryOf(sessionID, digest, checkpoint.metadata).then((summary) => {
       if (!summary) return
       const { content } = checkpoint
       const at = Array.isArray(content) ? content.findIndex((part: any) => part?.type === "text" && part.text?.includes("<summary>")) : -1
@@ -2443,17 +2445,16 @@ export class ClaudeBridgeManager {
     })
   }
 
-  private async newestClaudeSummary(sessionID: string): Promise<string | undefined> {
-    let newest: { path: string; at: number } | undefined
+  private async claudeSummaryOf(sessionID: string, digest: string, metadata: any): Promise<string | undefined> {
+    const marked = metadata?.[CLAUDE_COMPACTION_METADATA_KEY] ?? metadata?.[CLAUDE_UNDELIVERED_METADATA_KEY]
     for (const profile of this.profileList) {
-      const claudeSessionId = this.getStoredClaudeSessionId(profile.id, sessionID)
-      if (!claudeSessionId) continue
+      const claudeSessionId = this.ownedSummaryRecord(profile.id, sessionID, digest)?.claudeSessionId ??
+        (marked?.profileId === profile.id ? marked.claudeSessionId : undefined)
+      if (typeof claudeSessionId !== "string") continue
       await this.sessions.get(this.sessionKey(profile.id, sessionID))?.compactWrite
-      const path = claudeSummaryPath(profile, sessionID, claudeSessionId)
-      const at = await stat(path).then((info) => info.mtimeMs, () => 0)
-      if (at > (newest?.at ?? 0)) newest = { path, at }
+      return readFile(claudeSummaryPath(profile, sessionID, claudeSessionId), "utf8").catch(() => undefined)
     }
-    return newest && readFile(newest.path, "utf8").catch(() => undefined)
+    return undefined
   }
 
   annotateOwnedCheckpoint(profileId: string, sessionID: string, messages: any[]): void {
@@ -3657,7 +3658,8 @@ export class ClaudeBridgeManager {
             const inPrompt = new Set(promptMessages.map((message) => taggedUserId(message) ?? (message as any).id).filter(Boolean))
             const checkpoint = promptMessages.findLast(isCheckpointMessage)
             const folded = checkpointUndelivered(checkpoint, activeProfile.id, bridge.getStoredClaudeSessionId(activeProfile.id, sessionID))
-              .filter((entry) => !skip(entry.id) && !inPrompt.has(entry.id))
+              // One still held here is sent whole, with its files: the checkpoint has only its text.
+              .filter((entry) => !skip(entry.id) && !inPrompt.has(entry.id) && !session.unsentMessages?.has(entry.id))
               .map((entry) => ({ role: "user", content: [{ type: "text", text: entry.text }], providerOptions: { claudeMultiuser: { messageId: entry.id } } }))
             // With the wake-ups still in it: they tell a report on one from an answer.
             const undelivered = undeliveredForClaude(rawPrompt, activeProfile.id, skip)
@@ -3772,7 +3774,7 @@ export class ClaudeBridgeManager {
             compactPath = path
           }
           session.followingCompaction = undefined
-        } else if (session.followingCompaction === "admitted") {
+        } else if (!ephemeral && session.followingCompaction === "admitted") {
           session.followingCompaction = undefined
         }
 

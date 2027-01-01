@@ -420,6 +420,21 @@ describe("Claude Code compacts first", () => {
     it.bridge.disposeAll()
   })
 
+  test("so it does when the step ends for a message of yours", async () => {
+    const it = setup()
+    const prompt: any[] = [...userPrompt("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>by codex</summary>\n</conversation-checkpoint>"), ...userPrompt("go")]
+    prompt[0].id = "cpX"
+    annotateForeignCheckpoint(prompt, "claude1")
+    const first = drain((await it.model().doStream(it.request(prompt))).stream)
+    await tick()
+    line(it.procs[0], init)
+    it.bridge.requestDelivery(SID, "u2")
+    for (const part of text("On it.")) line(it.procs[0], part)
+    expect((await first).at(-1)).toMatchObject({ finishReason: { raw: "steer" } })
+    expect(it.bridge.isCheckpointHandled("claude1", SID, "cpX")).toBe(true)
+    it.bridge.disposeAll()
+  })
+
   test("with its process gone since, a new one isn't made to follow it either", async () => {
     const it = await ownCompaction(async () => {})
     it.bridge.interruptSession(SID, "claude1")
@@ -429,6 +444,24 @@ describe("Claude Code compacts first", () => {
     expect(it.procs).toHaveLength(2)
     expect(sent(it.procs[1])).toEqual(["and now?"])
     expect(it.procs.flatMap(sent)).not.toContain("/compact")
+    it.bridge.disposeAll()
+    await next
+  })
+
+  test("a title request in between doesn't make Claude Code follow it after all", async () => {
+    const it = await ownCompaction(async () => {})
+    it.bridge.interruptSession(SID, "claude1")
+    await tick()
+    const title = drain((await it.model().doStream({ ...it.request("title this"), headers: { "x-opencode-session-id": SID, "x-opencode-request-kind": "title" } })).stream)
+    await tick()
+    line(it.procs[1], result("Title"))
+    it.procs[1].stdout.end()
+    it.procs[1].exitCode = 0
+    it.procs[1].emit("close", 0)
+    await title
+    const next = drain((await it.model().doStream(it.request(checkpoint(it.bridge, "cp1", userPrompt("and now?"))))).stream)
+    await tick()
+    expect(sent(it.procs[2])).toEqual(["and now?"])
     it.bridge.disposeAll()
     await next
   })
@@ -452,6 +485,7 @@ describe("Claude Code compacts first", () => {
 })
 
 describe("Claude Code's own summary for other models", () => {
+  const digestText = `## Important Context\n- ${COMPACTION_NOTE}\n\n[User]: newest`
   const digest = (rest = "") => [
     { role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n## Important Context\n- ${COMPACTION_NOTE}\n\n[User]: newest\n</summary>${rest}\n</conversation-checkpoint>` }] },
     ...userPrompt("go on"),
@@ -470,6 +504,8 @@ describe("Claude Code's own summary for other models", () => {
     line(it.procs[0], claudeSummary("not one: nothing was compacted"))
     line(it.procs[0], result("done"))
     await first
+    // The compaction hook's record: whose the digest is.
+    it.bridge.rememberOwnedSummary("claude1", SID, digestText, "cs-size")
     return it
   }
 
@@ -496,6 +532,17 @@ describe("Claude Code's own summary for other models", () => {
     expect(await read(bridge, "claude1", own)).toBe(digest()[0].content[0].text)
     const other = userPrompt("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>by codex</summary>\n</conversation-checkpoint>") as any[]
     expect(await read(bridge, "codex", other)).not.toContain("ship it")
+    bridge.disposeAll()
+  })
+
+  test("isn't another profile's: only the one of the Claude session the checkpoint is of", async () => {
+    const { bridge } = await compacted()
+    const other = digest()
+    other[0].content[0].text = other[0].content[0].text.replace("newest", "asked of claude2")
+    expect(await read(bridge, "codex", other)).not.toContain("ship it")
+    // Marked as its own by OpenCode's record of it, with this plugin's records gone.
+    other[0].metadata = { [CLAUDE_COMPACTION_METADATA_KEY]: { profileId: "claude1", claudeSessionId: "cs-size" } }
+    expect(await read(bridge, "codex", other)).toContain("ship it")
     bridge.disposeAll()
   })
 

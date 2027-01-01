@@ -877,6 +877,26 @@ describe("a Claude Code left running for a background command", () => {
     ],
   }) as any
 
+  test("a slash command sent while background work's OpenCode tool runs is run, not left behind", async () => {
+    const { bridge, procs, model, request } = await parkedWithAgent()
+    const pending = (bridge as any).handleRelayCall("claude1|s-park", "subagent", { prompt: "x" }, new AbortController().signal)
+    await tick()
+    const woken = await drain((await model().doStream(request(RELAY_WAKE_TEXT))).stream)
+    const call = woken.find((p) => p.type === "tool-call")
+    const step: any = continuation(call.toolCallId, [
+      { role: "user", content: [{ type: "text", text: "/context" }], providerOptions: { claudeMultiuser: { messageId: "u2" } } },
+    ])
+    step.prompt[1].providerOptions = { claude1: { claudeMultiuser: true } }
+    const next = drain((await model().doStream(step)).stream)
+    expect(await pending).toMatchObject({ isError: false })
+    await tick()
+    expect(procs[0].written.join("")).toContain('"/context"')
+    line(procs[0], result("Context: 10%"))
+    expect(textOf(await next)).toContain("Context: 10%")
+    expect(procs).toHaveLength(1)
+    bridge.disposeAll()
+  })
+
   test("an OpenCode tool call during Claude's own run after a wake doesn't cut that run short", async () => {
     const { bridge, procs, wakes, model, request } = await parkedWithAgent()
     // The subagent finished: Claude Code reacts on its own, and that run calls an OpenCode tool.

@@ -768,6 +768,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       this.sendQueued()
       this.handOver()
       this.reparkAfterRelay()
+      // The run may have ended while no step was open.
+      this.settleAfterResult()
     }
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (next) => { this.serial(() => {
@@ -1270,9 +1272,14 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   parkForFollowUp() {
     const target = this.ctrl
     if (!target || !this.parkable || !this.steerMessages.length) return
+    this.settleReply()
+    this.runParked(target)
+  }
+
+  /** Parks, and runs the waiting messages on the parked process, in the reply `target` streams. */
+  runParked(target: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
     const prompt = buildFollowUpPrompt(this.latestOptions.prompt, this.steerMessages)
     this.steerMessages.length = 0
-    this.settleReply()
     const carriedOutput = Math.max(0, this.translator.totalOutputTokens - this.reportedOutput)
     this.reportedOutput = this.translator.totalOutputTokens
     this.enterParked()
@@ -1549,6 +1556,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     if (!this.stepShown || this.awaitingCompactResult) return
     if (this.relayPending.size || this.translator.hasOpenToolCalls) return
     this.translator.closeOpenBlocks()
+    this.markHandedOff()
     this.endStep(true, "steer")
     this.detachStep(true)
   }
@@ -1626,6 +1634,11 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.relayWake = false
     const current = this.ctrl
     this.translator.closeOpenBlocks()
+    // A slash command that came with the results: nothing else would run it.
+    if (this.steerMessages.length) {
+      this.runParked(current)
+      return true
+    }
     this.endStep(this.stepShown, "background_relay")
     this.enterParked(current)
     return true

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { QUIET_TEXT } from "../src/bridge-shared.js"
-import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager } from "../src/claude-bridge.js"
+import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, checkpointUndelivered } from "../src/claude-bridge.js"
 
 // Messages sent while Claude works reach it: with files, behind background work, around a compaction.
 
@@ -330,6 +330,45 @@ describe("messages a turn couldn't pass on", () => {
     expect(users(procs[2])).toEqual(["thanks"])
     bridge.disposeAll()
   })
+})
+
+test("a message kept whole goes with its files, though a checkpoint has its text", async () => {
+  const { bridge, procs, model, request } = setup()
+  const first = drain((await model().doStream(request([tagged("u1", "go")]))).stream)
+  await tick()
+  line(procs[0], { type: "system", subtype: "init", session_id: "cs-1" })
+  await tick()
+  ;(bridge as any).relayTurns.get(KEY).steerMessages.push(withImage("u2", "FILTER"))
+  bridge.interruptSession(SID)
+  await first
+  const folded: any = tagged("cp", "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>")
+  folded.providerOptions.claudeMultiuser.undelivered = { profileId: "claude1", claudeSessionId: "cs-1", messages: [{ id: "u2", text: "FILTER\n[1 attached file(s) not available after the compaction]" }] }
+  expect(checkpointUndelivered(folded, "claude1", "cs-1")).toHaveLength(1)
+  void drain((await model().doStream(request([folded, tagged("u3", "did you miss it?")]))).stream)
+  await tick()
+  const given = users(procs[1]).at(-1)!
+  expect(given).toMatch(/FILTER[\s\S]*filter\.png[\s\S]*did you miss it\?/)
+  expect(given).not.toContain("not available after the compaction")
+  bridge.disposeAll()
+})
+
+test("a run that ended between two steps still lets the chat go idle", async () => {
+  const { bridge, procs, model, request } = setup()
+  const first = drain((await model().doStream(request([tagged("u1", "go")]))).stream)
+  await tick()
+  line(procs[0], server)
+  say(procs[0], "Working.")
+  await tick()
+  expect(bridge.steerSession(SID, "u2", "quick one")).toBe(true)
+  await first
+  // Claude Code answers before OpenCode's next request comes.
+  line(procs[0], result("Both done."))
+  await tick(60)
+  const second = settled(drain((await model().doStream(request([tagged("u1", "go"), reply("a1", "Working."), tagged("u2", "quick one")]))).stream))
+  await tick(120)
+  expect(second.done).toBe(true)
+  expect((bridge as any).relayTurns.get(KEY)?.parked).toBe(true)
+  bridge.disposeAll()
 })
 
 describe("/compact sent while Claude Code is in a run of its own", () => {
