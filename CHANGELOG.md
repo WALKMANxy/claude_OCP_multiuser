@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Claude now compacts just before OpenCode would (at 328k for a 400k profile), whatever the profile's `autoCompactWindow`, and OpenCode then compacts its copy of the chat at once, without a model call. Long turns go on through it, and your next message rarely has to wait for a compaction.
+- When you switch to another model or Claude profile after a compaction, it also gets the summary Claude wrote itself, not only the digest of the newest turns.
+
+### Fixed
+- A message with files or images sent while Claude works now reaches it during its turn, like a text message. It used to wait until Claude and all its background work were done.
+- Messages that couldn't go to Claude at once (with files, or sent while it compacts) no longer wait for background commands to end, and are no longer lost when the turn ends first: the next turn gets them.
+- OpenCode 2.7 treats a reply step that showed nothing as an empty answer and asks for a visible one. With a message just sent, that stopped the running Claude, cut off what it was starting, and lost messages still waiting. Steps no longer end empty, and that request no longer stops a running turn.
+- `/compact` sent while Claude Code was already in a run of its own (background work just ended) was taken as done when that run ended. That showed "compaction timed out" and kept your messages out meanwhile.
+- In a long turn, OpenCode compacted the chat after every step, over and over, without freeing anything. OpenCode compacts a 400k profile at 340k, but Claude only compacted at 367k, and it can't be asked to in the middle of a turn. Claude now goes first (see Changed), and a compaction by OpenCode that it hasn't followed yet no longer sets off another.
+- Claude was made to compact a second time, minutes after it had compacted by itself in a turn.
+- Chats were compacted too early after long turns: all of a turn's output was added to a context size that already held most of it (397k reported for a real 324k, in one case).
+- When OpenCode compacted the chat in the middle of a turn, the answers of OpenCode tools that had just run (a subagent's result, your reply to a question) could be lost, and Claude was told they couldn't be recovered. OpenCode often prepares its summary ahead of time, so the plugin never saw them. They are now kept as soon as each tool ends.
+- A switch to this plugin's models right after a compaction could lose the whole summary when the recent messages OpenCode keeps were long. The summary now keeps part of the room.
+- When Claude took over a chat from another model and OpenCode compacted it during that first turn, your next message started a new Claude session from the digest, without what Claude had just done.
+
 ## 0.5.6 (2026-12-31)
 
 ### Fixed
