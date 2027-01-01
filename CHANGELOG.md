@@ -19,6 +19,9 @@
 - When Claude took over a chat from another model and OpenCode compacted it during that first turn, your next message started a new Claude session from the digest, without what Claude had just done.
 - A chat could stay busy after Claude had answered, when it finished just before OpenCode asked for the next step and background work was still running.
 - A slash command sent while background work used an OpenCode tool in an idle chat was left unanswered.
+- Several slash commands sent while Claude works now run one after the other, in the same reply, and each shows its answer. Later ones could be dropped, and an answer could stay hidden when background work had just reported.
+- The context size could drop too low after a slash command that needs no model call (`/context`), so a compaction came late.
+- A long handoff to this plugin's models could drop the newest part of the summary, and an emoji cut in two could end up in it.
 
 ## 0.5.6 (2026-12-31)
 
