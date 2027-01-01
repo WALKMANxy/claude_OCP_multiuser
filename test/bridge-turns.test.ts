@@ -91,9 +91,9 @@ function makeBridge(script: (proc: any, args: string[]) => void, extra: Record<s
 }
 
 describe("turn usage", () => {
-  test("keeps the configured meter with Claude's trigger above the OpenCode ceiling", () => {
+  test("keeps the configured meter with Claude's trigger just below the OpenCode ceiling", () => {
     const env = buildClaudeSpawnEnv({ configDir: root, autoCompactWindow: 100_000 }, {})
-    expect(Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) - 33_000).toBeGreaterThan(84_000)
+    expect(Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) - 33_000).toBe(81_000)
   })
 
   test("shows automatic compaction and uses the post-boundary context even with a zero-usage result", async () => {
@@ -107,7 +107,7 @@ describe("turn usage", () => {
     const result = await bridge.createLanguageModel("claude1", "claude-opus-5-5").doStream({ prompt: userPrompt("go") } as any)
     const parts = await readAll(result.stream)
     expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta.trim())).toEqual(["Compacting context…", "Context compacted"])
-    expect(parts.at(-1).usage.inputTokens.total).toBe(13_037)
+    expect(parts.at(-1).usage.inputTokens.total).toBe(13_032) // 13,037 in all, with the 5 tokens of output
   })
   test("reports the last main-thread call's context, not the sum of all calls", async () => {
     const { bridge } = makeBridge((proc) => {
@@ -128,7 +128,8 @@ describe("turn usage", () => {
       prompt: userPrompt("go"),
     } as any)
     const finish = (await readAll(stream)).find((p) => p.type === "finish")
-    expect(finish.usage.inputTokens).toEqual({ total: 10_703, noCache: 3, cacheRead: 10_500, cacheWrite: 200 })
+    // The first call's output is in the last call's input: with the whole output added, the sum is its real size.
+    expect(finish.usage.inputTokens).toEqual({ total: 10_663, noCache: 3, cacheRead: 10_460, cacheWrite: 200 })
     expect(finish.usage.outputTokens.total).toBe(47)
   })
 

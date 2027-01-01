@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
+import { QUIET_TEXT } from "../src/bridge-shared.js"
 import { BACKGROUND_WAKE_TEXT, ClaudeBridgeManager, RELAY_WAKE_TEXT, annotateForeignCheckpoint } from "../src/claude-bridge.js"
 
 // Behaviours of the per-process turn in doStreamInner that the host extraction must keep.
@@ -256,16 +257,21 @@ describe("host pins: requests that touch no process", () => {
     const { bridge, procs, model, request } = setup({ steerAttachMs: 30 })
     const first = drain((await model().doStream(request([tagged("u1", "go")]))).stream)
     await tick()
+    let handedOver = false
+    void first.then(() => (handedOver = true))
     expect(bridge.steerSession(SID, "u2", "and this")).toBe(true)
-    // A hand-over that showed nothing ends as "tool-calls": OpenCode 2.6 asks the model again after an empty "stop".
-    expect((await first).at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "steer" } })
+    // Nothing shown yet: ending the step now would make OpenCode ask Claude again for a visible reply.
+    await tick()
+    expect(handedOver).toBe(false)
+    for (const part of text("On it.")) line(procs[0], part)
+    expect((await first).at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steer" } })
     // Nobody attached for the steer: the turn is abandoned.
     await tick(60)
     expect((bridge as any).relayTurns.size).toBe(0)
     const before = procs[0].written.length
     const parts = await drain((await model().doStream(request([tagged("u2", "and this")]))).stream)
-    expect(parts.map((p) => p.type)).toEqual(["stream-start", "finish"])
-    expect(parts.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "already_steered" })
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual([QUIET_TEXT])
+    expect(parts.at(-1).finishReason).toEqual({ unified: "stop", raw: "already_steered" })
     expect(procs).toHaveLength(1)
     expect(procs[0].written.length).toBe(before)
     bridge.disposeAll()
@@ -274,15 +280,15 @@ describe("host pins: requests that touch no process", () => {
   test("a stale wake ends as background_wake_idle: with no process, and with a parked one not waiting for a wake", async () => {
     const { bridge, procs, killed, model, request, parked } = setup()
     const idle = await drain((await model().doStream(request(BACKGROUND_WAKE_TEXT))).stream)
-    expect(idle.map((p) => p.type)).toEqual(["stream-start", "finish"])
-    expect(idle.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "background_wake_idle" })
+    expect(idle.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual([QUIET_TEXT])
+    expect(idle.at(-1).finishReason).toEqual({ unified: "stop", raw: "background_wake_idle" })
     expect(procs).toHaveLength(0)
 
     await parked()
     const before = procs[0].written.length
     for (const wake of [BACKGROUND_WAKE_TEXT, RELAY_WAKE_TEXT]) {
       const stale = await drain((await model().doStream(request(wake))).stream)
-      expect(stale.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "background_wake_idle" })
+      expect(stale.at(-1).finishReason).toEqual({ unified: "stop", raw: "background_wake_idle" })
     }
     expect(procs).toHaveLength(1)
     expect(procs[0].written.length).toBe(before)
@@ -476,33 +482,19 @@ describe("host pins: coverage gaps", () => {
     bridge.disposeAll()
   })
 
-  test("a message queued while a relayed tool ran keeps the step from parking, and reaches Claude after the run", async () => {
+  test("a message that came with a relayed tool's result reaches Claude at once, and doesn't keep the chat from going idle", async () => {
     const { bridge, procs, model, request, detached } = setup()
     const { pending, call } = await detached()
     const step = drain((await model().doStream(request(resultStep(call, [tagged("u2", "also check tests")])))).stream)
-    const state = settled(step)
     await pending
+    expect(procs[0].written.join("")).toContain("also check tests")
     line(procs[0], server)
+    for (const part of text("Tests checked.")) line(procs[0], part)
     line(procs[0], result("Done."))
-    await tick(100)
-    // Parking would end the reply and drop the queued message.
-    expect(state.done).toBe(false)
-    expect((bridge as any).relayTurns.get(KEY)?.parked).toBe(false)
-    // The command ends: Claude Code exits, and the message goes on in a follow-up turn.
-    line(procs[0], { type: "system", subtype: "background_tasks_changed", tasks: [] })
-    await tick(80)
-    expect(procs[0].stdinEnded).toBe(true)
-    exit(procs[0])
-    await tick()
-    expect(procs).toHaveLength(2)
-    expect(procs[1].written.join("")).toContain("also check tests")
-    for (const part of text("Tests checked.")) line(procs[1], part)
-    line(procs[1], result("Tests checked."))
-    await tick(80)
-    exit(procs[1])
     const parts = await step
     expect(textOf(parts)).toContain("Tests checked.")
-    expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
+    expect((bridge as any).relayTurns.get(KEY)?.parked).toBe(true)
+    expect(procs).toHaveLength(1)
     bridge.disposeAll()
   })
 

@@ -261,6 +261,22 @@ export function extractToolResultsFromPrompt(
 }
 
 /**
+ * A tool call that just ended (OpenCode's `execute.after` event), as a stored session message. Kept at
+ * once for the turn that waits for it: a compaction can hide the result from the next request, and
+ * OpenCode may apply a summary it prepared before the call ended, without asking the plugin again.
+ */
+export function endedToolMessage(event: any): { content: unknown[] } {
+  const { content, output } = event?.result ?? {}
+  const text = (value: unknown) => [{ type: "text", text: typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value) }]
+  return { content: [{
+    type: "tool", id: event?.id,
+    state: event?.status === "completed"
+      ? { status: "completed", content: Array.isArray(content) ? content : text(content ?? output) }
+      : { status: "error", error: event?.error },
+  }] }
+}
+
+/**
  * How long a relayed call may run (OpenCode subagents can take long). As the server's own
  * `timeout`, it raises Claude Code's per-request limit (60 s for HTTP servers) and its idle limit
  * (5 min without a response or progress) for this server only.

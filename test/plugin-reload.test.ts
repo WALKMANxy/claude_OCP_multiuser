@@ -175,6 +175,50 @@ afterEach(() => {
 })
 
 describe("plugin hot-reload & RPC lifecycle", () => {
+  test("OpenCode compacts its copy between two steps when Claude Code did, and other models get Claude's summary", async () => {
+    const added = spyOn(ClaudeBridgeManager.prototype, "addClaudeSummary").mockImplementation(async (_sessionID, messages) => {
+      messages[0] = { ...messages[0], content: [{ type: "text", text: "with Claude's summary" }] }
+    })
+    const harness = createHarness({ homeDir: tempRoot })
+    const compacts: any[] = []
+    harness.mockCtx.session.compact = async (input: any) => void compacts.push(input)
+    let bridge: any
+    const follow = spyOn(ClaudeBridgeManager.prototype, "getProfiles").mockImplementation(function (this: any) { bridge = this; return this.profileList })
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      const hook = [...harness.activeHooks.values()].find((item) => item.name === "context")!.fn
+      const input = { sessionID: "chat", model: { providerID: "openai", id: "gpt" }, tools: {}, messages: [{ id: "m", role: "user", content: [{ type: "text", text: "checkpoint" }] }] }
+      await hook(input)
+      expect(added.mock.calls[0]?.[2]).toBe("openai")
+      expect(input.messages[0].content[0].text).toBe("with Claude's summary")
+      bridge.followCompaction("chat", {})
+      expect(compacts).toEqual([{ sessionID: "chat", delivery: "steer" }])
+    } finally {
+      added.mockRestore()
+      follow.mockRestore()
+      await cleanup?.()
+    }
+  })
+
+  test("a tool's answer is kept when it ends: a compaction can hide it from the next request", async () => {
+    const kept = spyOn(ClaudeBridgeManager.prototype, "captureToolResults")
+    const harness = createHarness({ homeDir: tempRoot })
+    const hooks = new Map<string, any>()
+    harness.mockCtx.tool = {
+      transform: async () => ({ dispose: async () => {} }),
+      hook: async (name: string, fn: any) => { hooks.set(name, fn); return { dispose: async () => { hooks.delete(name) } } },
+    }
+    const cleanup = await plugin.setup(harness.mockCtx)
+    try {
+      hooks.get("execute.after")({ tool: "question", sessionID: "chat", id: "call-1", status: "completed", result: { output: "yes" } })
+      expect(kept.mock.calls).toEqual([["chat", [{ content: [{ type: "tool", id: "call-1", state: { status: "completed", content: [{ type: "text", text: "yes" }] } }] }]]] as any)
+    } finally {
+      kept.mockRestore()
+      await cleanup?.()
+    }
+    expect(hooks.size).toBe(0)
+  })
+
   test("recovers a matching applied checkpoint's ownership when the context wrapper omits it", async () => {
     const harness = createHarness({ homeDir: tempRoot })
     let storedSummary = "speculative digest"
@@ -660,6 +704,10 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       inbox.enqueue(event("result", { text: "<background-result>RESULT-ALPHA</background-result>" }, tempRoot, "synthetic"))
       inbox.enqueue(event("steer", { text: "send now" }))
       inbox.close()
+      await new Promise((r) => setTimeout(r, 10))
+      for (const event of [{ type: "content_block_start", index: 0, content_block: { type: "text" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "on it" } }]) {
+        proc.stdout.write(`${JSON.stringify({ type: "stream_event", event })}\n`)
+      }
       const parts: any[] = []
       for await (const part of stream) parts.push(part)
       expect(parts.at(-1)?.finishReason.raw).toBe("steer")
@@ -673,6 +721,7 @@ describe("plugin hot-reload & RPC lifecycle", () => {
       hook("model.request")(delivery)
       expect(delivery.headers).toMatchObject({ "x-opencode-user-message-id": "steer" })
       const next = await lm.doStream({ headers: delivery.headers, prompt: delivery.messages.map(({ role, content }) => ({ role, content })) })
+      proc.stdout.write(`${JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "same turn" } } })}\n`)
       proc.stdout.write(`${JSON.stringify({ type: "result", result: "same turn" })}\n`)
       proc.exitCode = 0
       proc.emit("close", 0)

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
+import { QUIET_TEXT } from "../src/bridge-shared.js"
 import { BACKGROUND_WAKE_TEXT, CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, RELAY_WAKE_TEXT, WAITING_WAKE_TEXT, parseSideQuestion } from "../src/claude-bridge.js"
 
 function makeProc() {
@@ -334,7 +335,7 @@ describe("a Claude Code left running for a background command", () => {
       headers: { "x-opencode-session-id": "s-park", "x-opencode-variant": "medium" },
       prompt: userPrompt(BACKGROUND_WAKE_TEXT),
     } as any)).stream)
-    expect(stale.map((p) => p.type)).toEqual(["stream-start", "finish"])
+    expect(textOf(stale)).toBe(QUIET_TEXT)
     expect(killed).toHaveLength(0)
     expect(procs).toHaveLength(1)
     expect(procs[0].written.join("")).not.toContain(BACKGROUND_WAKE_TEXT)
@@ -370,7 +371,7 @@ describe("a Claude Code left running for a background command", () => {
       headers: { "x-opencode-session-id": "s-gone", "x-opencode-variant": "medium" },
       prompt: userPrompt(BACKGROUND_WAKE_TEXT),
     } as any)).stream)
-    expect(parts.map((p) => p.type)).toEqual(["stream-start", "finish"])
+    expect(textOf(parts)).toBe(QUIET_TEXT)
     expect(procs).toHaveLength(0)
     bridge.disposeAll()
   })
@@ -839,8 +840,9 @@ describe("a Claude Code left running for a background command", () => {
       ],
     } as any)).stream)
     expect(await pending).toMatchObject({ isError: false, content: [{ text: "subagent answer" }] })
-    // Nothing shown in that step: "tool-calls" without calls, or OpenCode 2.6 would ask Claude again.
-    expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "background_relay" } })
+    // Nothing to show in that step: an invisible text, or OpenCode would ask Claude again.
+    expect(next.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual([QUIET_TEXT])
+    expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "background_relay" } })
     // Idle again, same process: the next message goes to it.
     expect(procs).toHaveLength(1)
     expect(killed).toHaveLength(0)
@@ -1173,7 +1175,7 @@ describe("/btw: a side question beside the conversation", () => {
     expect(textOf(parts)).toContain("The test run hasn't printed anything for 5 minutes.")
     // OpenCode delivers the message after the reply: shown already, so nothing more.
     const delivered = await drain((await model().doStream({ ...request(""), prompt: [tagged("u1", "run the tests"), { role: "assistant", content: [{ type: "text", text: "Tests done." }] }, tagged("u2", "/btw is everything okay?")] })).stream)
-    expect(textOf(delivered)).toBe("")
+    expect(textOf(delivered)).toBe(QUIET_TEXT)
     expect(procs[0].written.join("")).not.toContain("\"content\":\"/btw")
     // Delivered after the reply: no new process for it either.
     expect(procs).toHaveLength(1)

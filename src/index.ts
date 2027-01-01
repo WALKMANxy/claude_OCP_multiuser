@@ -1,5 +1,5 @@
 import * as childProcess from "node:child_process"
-import { CLAUDE_APPROVAL_ACTIONS, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
+import { CLAUDE_APPROVAL_ACTIONS, endedToolMessage, insertDefaultAsk, isRelayedTool } from "./code-mode.js"
 import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
 import { blockedSessionTool, insertSessionLinkAsk, sessionLinkTools } from "./session-link.js"
 import { redactSecrets } from "./debug-stream.js"
@@ -374,6 +374,11 @@ export default Plugin.define({
             await ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true } as any)
           }
         : undefined,
+      compactSession: ctx.session.compact
+        ? async (sessionID) => {
+            await ctx.session.compact({ sessionID, delivery: "steer" })
+          }
+        : undefined,
       // Live quota: Claude Code reports rate-limit data on every turn; tell the GUI to refresh.
       onRateLimit: (profileId, snapshot) => {
         void emitRpcEvent("usageChanged", { profileId, live: liveQuotaFromSnapshot(snapshot) as any })
@@ -608,6 +613,11 @@ export default Plugin.define({
             if (reason) throw new Error(reason)
           })) as any,
         )
+        hookRegs.push(
+          (await ctx.tool.hook("execute.after", (event) => {
+            bridge.captureToolResults(String(event.sessionID), [endedToolMessage(event)])
+          })) as any,
+        )
       } catch {}
     }
     hookRegs.push(
@@ -673,6 +683,8 @@ export default Plugin.define({
             bridge.isCheckpointHandled(profileId, input.sessionID, checkpointId),
           )
           bridge.annotateOwnedCheckpoint(profileId, input.sessionID, input.messages as any[])
+          const addedSummary = bridge.addClaudeSummary(input.sessionID, input.messages as any[], profileId)
+          if (addedSummary) await addedSummary
           // A message's metadata doesn't reach the model call: what a checkpoint recorded as not
           // given to Claude Code goes with it here (read by doStream), as the message IDs do. In a
           // marker text part: OpenCode 2.6 passes only a message's text and files on to the model.
@@ -710,6 +722,7 @@ export default Plugin.define({
             input.messages as any[],
             new Set(bridge.getProfiles().map((p) => p.id)),
           )
+          await bridge.addClaudeSummary(input.sessionID, input.messages as any[], input.model.providerID)
         }
       }),
     )
@@ -1399,14 +1412,17 @@ export default Plugin.define({
                 if (item.type === "synthetic" && typeof payload.text === "string") {
                   bridge.rememberPrompt(sid, { id: inboxID, text: payload.text, attachments: Boolean(payload.files?.length) })
                 }
-                if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string" && !payload.files?.length &&
-                    !payload.skills?.length && !payload.agents?.length) {
-                  bridge.steerSession(sid, inboxID, payload.text)
+                if ((item.type === "user" || item.type === "synthetic") && item.delivery === "steer" && typeof payload.text === "string") {
+                  if (payload.files?.length || payload.skills?.length || payload.agents?.length) bridge.requestDelivery(sid, inboxID)
+                  else bridge.steerSession(sid, inboxID, payload.text)
                 }
-              } else if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivery.changed") {
+              } else if (evt.type === "session.inbox.cancelled") {
+                bridge.cancelSteerBoundary(sid, evt.data.inboxID)
+              } else if (evt.type === "session.inbox.delivery.changed") {
                 // A message Claude already took can't be taken back: switched to "queue", OpenCode
                 // delivers it after this run and that request continues the same Claude turn.
-                if (evt.type === "session.inbox.cancelled") bridge.cancelSteerBoundary(sid, evt.data.inboxID)
+                if ((evt.data as { delivery?: unknown }).delivery === "steer") bridge.requestDelivery(sid, evt.data.inboxID)
+                else bridge.cancelSteerBoundary(sid, evt.data.inboxID, true)
               } else if (!bridge.hasSession(sid)) {
                 continue
               } else if (evt.type === "session.deleted") {

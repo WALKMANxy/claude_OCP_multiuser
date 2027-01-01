@@ -224,7 +224,7 @@ describe("ClaudeBridgeManager", () => {
     expect(s1.opts.windowsHide).toBe(true)
     expect(s1.opts.stdio).toEqual(["pipe", "pipe", "pipe"])
     expect(s1.opts.env.CLAUDE_CONFIG_DIR).toBe(join(tempRoot, ".claude1"))
-    expect(s1.opts.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("400000")
+    expect(s1.opts.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("361000")
     expect(s1.opts.env.DISABLE_TELEMETRY).toBe("1")
     expect(s1.opts.env.DISABLE_ERROR_REPORTING).toBe("1")
     expect("ANTHROPIC_API_KEY" in s1.opts.env).toBe(false)

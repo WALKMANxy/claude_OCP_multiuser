@@ -7,7 +7,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { CLAUDE_COMPACTION_METADATA_KEY, ClaudeBridgeManager, buildClaudePrompt, codeModeNote, type ClaudeBridgeManagerOptions } from "../src/claude-bridge.js"
-import { buildRelayToolSnapshot, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults, writeClaudeSettings } from "../src/code-mode.js"
+import { buildRelayToolSnapshot, endedToolMessage, extractSteerAfterResults, extractToolResultsFromPrompt, isRelayedTool, buildFollowUpPrompt, steerMessagesAfterResults, writeClaudeSettings } from "../src/code-mode.js"
+import { QUIET_TEXT } from "../src/bridge-shared.js"
 import { spawnResolvedClaude } from "../src/claude-binary.js"
 import { ClaudeStreamTranslator } from "../src/stream-translator.js"
 
@@ -125,7 +126,7 @@ describe("Send now", () => {
     }
   })
 
-  test("a step attached after the hand-over that holds only the turn's end finishes \"tool-calls\" (no OpenCode 2.6 nudge)", async () => {
+  test("a step attached after the hand-over that holds only the turn's end shows nothing, and OpenCode isn't left with an empty step", async () => {
     const { bridge, procs } = makeBridge()
     try {
       const headers = { "x-opencode-session-id": "steer-empty-end" }
@@ -141,8 +142,8 @@ describe("Send now", () => {
       line(proc, { type: "result", subtype: "success", result: "on it" })
       exit(proc)
       const next = await readAll((await lm.doStream({ headers, prompt: [taggedUser("original", "go"), taggedUser("msg", "and this")] } as any)).stream)
-      expect(next.some((p) => p.type === "text-delta")).toBe(false)
-      expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "success" } })
+      expect(next.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual([QUIET_TEXT])
+      expect(next.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "success" } })
     } finally {
       bridge.disposeAll()
     }
@@ -224,6 +225,8 @@ describe("Send now", () => {
         const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
         const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
         const writes = captureNextInputs(procs[0])
+        text(procs[0], "on it")
+        await tick()
         expect(bridge.steerSession("steer-handoff", "msg", "now")).toBe(true)
         expect((await readAll(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
         if (end === "interrupt") bridge.interruptSession("steer-handoff")
@@ -251,6 +254,8 @@ describe("Send now", () => {
         const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
         const first = await lm.doStream({ headers, prompt: [taggedUser("original", "go")] } as any)
         const writes = captureNextInputs(procs[0])
+        text(procs[0], "on it")
+        await tick()
         expect(bridge.steerSession(`steer-${change}`, "msg", "now")).toBe(true)
         expect((await readAll(first.stream)).at(-1)?.finishReason.raw).toBe("steer")
         // "queue" is not forwarded to the bridge (Claude already has the message); a cancel is.
@@ -529,8 +534,16 @@ describe("profile removal", () => {
   })
 })
 
+test("an ended tool call is read in every shape a tool can answer with", () => {
+  const read = (event: any) => extractToolResultsFromPrompt([endedToolMessage({ id: "c1", ...event })], new Set(["c1"])).get("c1")
+  expect(read({ status: "completed", result: { content: "plain" } })).toEqual({ text: "plain", isError: false })
+  expect(read({ status: "completed", result: { output: { a: 1 } } })).toEqual({ text: '{"a":1}', isError: false })
+  expect(read({ status: "completed", result: {} })).toEqual({ text: "", isError: false })
+  expect(read({ status: "error", error: { message: "boom" } })).toEqual({ text: "boom", isError: true })
+})
+
 describe("Code Mode turns", () => {
-  for (const source of ["compaction", "context", "timeout"] as const) {
+  for (const source of ["compaction", "ended", "context", "timeout"] as const) {
     test(`a checkpoint continuation handles missing tool results via ${source}`, async () => {
       let contextReads = 0
       let history: any[] = []
@@ -553,6 +566,9 @@ describe("Code Mode turns", () => {
           bridge.captureToolResults("compacted-relay", [{
             role: "assistant", content: [{ type: "tool-result", id: call.toolCallId, name: "subagent", result: { type: "text", value: "captured" } }],
           }])
+        } else if (source === "ended") {
+          // A summary OpenCode had ready before the call ended: no compaction hook has the result.
+          bridge.captureToolResults("compacted-relay", [endedToolMessage({ id: call.toolCallId, status: "completed", result: { content: [{ type: "text", text: "ended" }] } })])
         } else if (source === "context") {
           history = [{ content: [{ type: "tool", id: call.toolCallId, state: { status: "completed", content: [{ type: "text", text: "stored" }] } }] }]
         }
@@ -564,9 +580,9 @@ describe("Code Mode turns", () => {
         if (source === "timeout") {
           expect(await pending).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("may already have run") }] })
         } else {
-          expect(await pending).toEqual({ isError: false, content: [{ type: "text", text: source === "compaction" ? "captured" : "stored" }] })
+          expect(await pending).toEqual({ isError: false, content: [{ type: "text", text: { compaction: "captured", ended: "ended", context: "stored" }[source] }] })
         }
-        expect(contextReads).toBe(source === "compaction" ? 0 : 1)
+        expect(contextReads).toBe(source === "compaction" || source === "ended" ? 0 : 1)
         exit(procs[0])
         await readAll(next.stream)
       } finally {
@@ -801,6 +817,7 @@ describe("Code Mode review fixes", () => {
     const lm = bridge.createLanguageModel("claude1", "claude-opus-5-5")
     const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "s6" }, prompt: [user("go")] } as any)).stream)
     await tick()
+    const writes = captureNextInputs(procs[0])
     const relayed = callFor(bridge, "s6")
     const call = (await r1).find((p) => p.type === "tool-call")
     const r2 = readAll(
@@ -808,22 +825,16 @@ describe("Code Mode review fixes", () => {
     )
     // The result goes back unchanged (Claude distrusts instructions inside tool results)...
     expect(await relayed).toEqual({ content: [{ type: "text", text: "res" }], isError: false })
+    // ...and the user's message goes to the running Claude as a message of its own, at once.
+    expect(writes).toEqual(["also check tests"])
     line(procs[0], { type: "system", subtype: "init", session_id: "cs-s6" })
     text(procs[0], "Here is the result.")
-    line(procs[0], { type: "result", subtype: "success", is_error: false, result: "x" })
+    text(procs[0], "Tests checked.")
+    line(procs[0], { type: "result", subtype: "success", is_error: false, result: "y" })
     exit(procs[0])
-    // ...and the user's message runs as a real follow-up turn on the same Claude session,
-    // streamed into the same reply.
-    await tick(30)
-    expect(spawns).toHaveLength(2)
-    expect(spawns[1]).toContain("--resume")
-    expect(spawns[1][spawns[1].indexOf("--resume") + 1]).toBe("cs-s6")
-    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("also check tests")
-    text(procs[1], "Tests checked.")
-    line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
-    exit(procs[1])
     const parts = await r2
     expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Here is the result.Tests checked.")
+    expect(spawns).toHaveLength(1)
     expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
     expect(parts.filter((p) => p.type === "stream-start")).toHaveLength(1)
     bridge.disposeAll()
@@ -857,14 +868,13 @@ describe("Code Mode review fixes", () => {
       await relayed
       line(procs[1], { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", post_tokens: 900 } })
       line(procs[1], { type: "result", usage: { input_tokens: 0 } })
-      expect(writes).toEqual(["next"])
+      // The held results follow the message that came with the compaction.
+      expect(writes).toEqual(["next", "<result 1>\n\n<result 2>"])
       text(procs[1], "Done.")
       line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
       exit(procs[1])
-      await tick(30)
-      expect(spawns[2]?.[spawns[2].indexOf("-p") + 1]).toBe("<result 1>\n<result 2>")
-      exit(procs[2])
       await r2
+      expect(spawns).toHaveLength(2)
     } finally {
       bridge.disposeAll()
     }
@@ -1039,6 +1049,7 @@ describe("follow-up turn fixes", () => {
     expect(last.content).toContainEqual(file)
   })
 
+  // Slash commands: what still waits for the end of the run (anything else is written at once).
   async function relayWithSteer(endOriginal: (proc: any) => void) {
     const { bridge, procs, spawns } = makeBridge()
     bridge.updateToolSnapshot("claude1", "f1", TOOLS)
@@ -1048,7 +1059,7 @@ describe("follow-up turn fixes", () => {
     line(procs[0], { type: "system", subtype: "init", session_id: "cs-f1" })
     const relayed = (bridge as any).handleRelayCall("claude1|f1", "subagent", {}, new AbortController().signal)
     const call = (await r1).find((p) => p.type === "tool-call")
-    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f1" }, prompt: marked(call.toolCallId, [user("one"), user("two")]) } as any)).stream)
+    const r2 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f1" }, prompt: marked(call.toolCallId, [user("/context one"), user("/context two")]) } as any)).stream)
     await relayed
     endOriginal(procs[0])
     await tick(30)
@@ -1062,7 +1073,7 @@ describe("follow-up turn fixes", () => {
       line(proc, { type: "result", subtype: "success", is_error: false, result: "x" })
       exit(proc)
     })
-    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("one\ntwo")
+    expect(spawns[1][spawns[1].indexOf("-p") + 1]).toBe("/context one\n/context two")
     line(procs[1], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
     line(procs[1], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } })
     line(procs[1], { type: "result", subtype: "success", is_error: false, result: "y" })
@@ -1096,7 +1107,7 @@ describe("follow-up turn fixes", () => {
     expect(spawns).toHaveLength(1)
     bridge.disposeAll()
   })
-  test("after Claude exited, a file-only message or one from an earlier round still starts the resumed turn", async () => {
+  test("after Claude exited, a file-only message still starts the resumed turn, without one Claude had in an earlier round", async () => {
     const file = { type: "file", data: "aGk=", mediaType: "text/plain", filename: "notes.txt" }
     const { bridge, procs, spawns } = makeBridge()
     bridge.updateToolSnapshot("claude1", "f2", TOOLS)
@@ -1104,6 +1115,7 @@ describe("follow-up turn fixes", () => {
     // Round 1: a relayed call; the user sends a text message while it runs.
     const r1 = readAll((await lm.doStream({ headers: { "x-opencode-session-id": "f2" }, prompt: [user("go")] } as any)).stream)
     await tick()
+    const writes = captureNextInputs(procs[0])
     line(procs[0], { type: "system", subtype: "init", session_id: "cs-f2" })
     const c1 = (bridge as any).handleRelayCall("claude1|f2", "subagent", { n: 1 }, new AbortController().signal)
     const call1 = (await r1).find((p) => p.type === "tool-call")
@@ -1129,7 +1141,8 @@ describe("follow-up turn fixes", () => {
     const prompt = spawns[1][spawns[1].indexOf("-p") + 1]
     expect(spawns[1]).toContain("--resume")
     expect(prompt).toContain("[Result of the OpenCode tool `subagent`")
-    expect(prompt).toContain("round one note")
+    expect(writes).toEqual(["round one note"])
+    expect(prompt).not.toContain("round one note")
     expect(prompt).toContain("notes.txt")
     line(procs[1], { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } } })
     line(procs[1], { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } })

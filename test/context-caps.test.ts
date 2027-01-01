@@ -43,12 +43,13 @@ describe("claudeContextWindow under OpenCode's cap", () => {
     expect(claudeContextWindow(1_000_000)).toBe(1_000_000)
   })
 
-  test("with the cap a 1M profile reports 432k and Claude Code compacts just above it", () => {
+  test("with the cap a 1M profile reports 432k and Claude Code compacts just below OpenCode's trigger", () => {
     expect(setClaudeContextCap(CLAUDE_CONTEXT_CAP)).toBe(true)
     expect(setClaudeContextCap(CLAUDE_CONTEXT_CAP)).toBe(false)
     expect(claudeContextWindow(1_000_000)).toBe(432_000)
     const env = buildClaudeSpawnEnv({ configDir: "/tmp/x", autoCompactWindow: 1_000_000 }, {})
-    expect(Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)).toBe(432_000)
+    // OpenCode: 15% below 432k (367.2k). Claude Code: 33k below the value it gets.
+    expect(Number(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) - 33_000).toBe(354_240)
   })
 
   test("profiles under the cap are unchanged", () => {

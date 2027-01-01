@@ -33,7 +33,10 @@ import {
   taggedUserId,
   latestUserId,
   isVisiblePart,
-  pluginStop,
+  stepEnd,
+  isEmptyStepNudge,
+  isWakeText,
+  isCliSlashCommand,
   readWithin,
   LIVE_PERMISSION_MODES,
   controlLine,
@@ -46,6 +49,7 @@ import {
   PLUGIN_RELOAD_NOTICE,
   silenceNotice,
   saveCompactedCheckpoint,
+  checkpointIdentity,
   emptyUsage,
   extractCurrentUserPromptText,
   createAttachmentSaver,
@@ -112,6 +116,10 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   awaitingCompactResult!: boolean
   promptSent!: boolean
   sawCompactBoundary = false
+  /** The main agent is in a run: it printed output, and the run's result hasn't come yet. */
+  runActive = false
+  /** A run Claude Code was already in when it got /compact: its result comes first, and isn't /compact's. */
+  runBeforeCompact = false
   compactTimer: ReturnType<typeof setTimeout> | undefined
   /** The message a parked process gets once its compaction ends (see resumeParked). */
   compactPrompt: string | undefined
@@ -179,6 +187,18 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   relayStepSince: number | undefined
   /** Output tokens already reported in earlier steps' finish parts. */
   reportedOutput = 0
+  /** The context size the last step reported. */
+  reportedSize = 0
+  /**
+   * The most a step reports as its context size, from a compaction by OpenCode that Claude Code
+   * couldn't follow (a run is going) until its own: OpenCode would compact after every step again.
+   */
+  sizeCap: number | undefined
+  /** Claude Code compacted since a step last reported the context size: OpenCode still has the old one. */
+  compactedSinceReport = false
+  handedOff = false
+  /** Claude Code compacted: the next synthetic message has its summary. */
+  summaryDue = false
   stepsEnded = 0
   /** Whether the current step (or the output buffered for the next) showed anything: OpenCode 2.6 nudges an empty "stop" step. */
   stepShown = false
@@ -186,7 +206,10 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   stepAfterSteer = false
   /** False once OpenCode's step limit is reached (toolChoice none): no more relayed calls. */
   toolsAllowedFlag!: boolean
-  /** Messages the user sent during relayed tool rounds (all rounds): a follow-up turn later. */
+  /**
+   * Messages OpenCode delivered into this turn that Claude Code hasn't had: written to it at once
+   * (see sendQueued), or held while it compacts. A slash command waits for the end of the run.
+   */
   readonly steerMessages: any[] = []
   /** The latest step's request options (the follow-up reuses them). */
   latestOptions!: LanguageModelV3CallOptions
@@ -211,6 +234,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   }
 
   isContinuation(nextOptions: LanguageModelV3CallOptions): boolean {
+    // Handed over while Claude works on: whatever OpenCode asks next (the message it was handed over
+    // for, its own "no visible output" one) belongs to that run, which must not be stopped for it.
+    if (this.detachedForSteer && !this.closed) return true
     const prompt = nextOptions.prompt
     const latest = latestUserId(nextOptions)
     if ((latest && this.awaitingDelivery.has(latest)) ||
@@ -221,11 +247,31 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       Array.isArray(message.content) && message.content.some((part: any) =>
         part.type === "tool-call" && this.dispatched.has(part.toolCallId),
       ),
-    ) || prompt.some((message) => isCheckpointMessage(message) &&
+    ) || this.hasNewCheckpoint(prompt)
+  }
+
+  /** OpenCode compacted the chat since this process's last request. */
+  private hasNewCheckpoint(prompt: LanguageModelV3Prompt): boolean {
+    return prompt.some((message) => isCheckpointMessage(message) &&
       !this.latestOptions.prompt.some((previous) =>
-        isCheckpointMessage(previous) && plainMessageText(previous) === plainMessageText(message),
+        isCheckpointMessage(previous) && checkpointIdentity(previous) === checkpointIdentity(message),
       ),
     )
+  }
+
+  /** The process's next request: one OpenCode compacted before sets how its size is reported (see sizeCap). */
+  private takeOptions(next: LanguageModelV3CallOptions): void {
+    if (!this.ctx.ephemeral && this.hasNewCheckpoint(next.prompt)) {
+      if (this.compactedSinceReport || this.ctx.session.followingCompaction) {
+        this.ctx.session.followingCompaction = undefined
+        // Set off by a size from before Claude Code compacted: there is nothing left to shrink.
+        this.ctx.bridge.noteCompacted(this.ctx.activeProfile, this.ctx.sessionID, this.ctx.session, next.prompt)
+      } else if (this.reportedSize > 0) {
+        // Below what set it off, with room for the results and messages OpenCode adds to it.
+        this.sizeCap = Math.round(this.reportedSize * 0.85)
+      }
+    }
+    this.latestOptions = next
   }
 
   get detached(): boolean {
@@ -326,7 +372,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         next.enqueue({ type: "stream-start", warnings: [] })
         if (abortSignal?.aborted && !this.closed && this.parkedFlag) {
           // Stopped before it started: the parked process stays as it is.
-          next.enqueue({ type: "finish", finishReason: pluginStop(false, "interrupted"), usage: emptyUsage(), providerMetadata: localStatusMeta })
+          for (const part of stepEnd(false, "interrupted", { usage: emptyUsage(), providerMetadata: localStatusMeta }, localStatusMeta)) next.enqueue(part)
           next.close()
           return
         }
@@ -337,13 +383,15 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         }
         this.parkedFlag = false
         this.wakeRequested = false
+        // This request brought every message that was waiting: no step has to end for them any more.
+        this.forgetDeliveries()
         clearTimeout(this.parkedTimer)
         this.parkedTimer = undefined
         clearTimeout(this.parkedIdleTimer)
         this.parkedIdleTimer = undefined
         this.cancelOwner = next
         this.ctrl = next
-        this.latestOptions = stepOptions
+        this.takeOptions(stepOptions)
         this.toolsAllowedFlag = stepOptions.toolChoice?.type !== "none"
         for (const part of this.buffered) next.enqueue(part)
         this.buffered.length = 0
@@ -381,7 +429,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
               liveSettings.mode = settings.mode
             }
             if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
-            if (compact?.first) {
+            if (compact?.first && !this.compactedSinceReport) {
               // OpenCode compacted the chat: this process compacts its own conversation first and
               // gets the message after, as a new one would. Its background work runs on.
               this.child.stdin.write(userInputLine("/compact"), "utf8")
@@ -390,8 +438,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
               this.sawCompactBoundary = false
               this.compactPrompt = userText
               this.compactIds = givenIds
-              this.compactTimer = setTimeout(() => this.serial(() => this.sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), bridge.compactWaitMs)
-              this.compactTimer.unref?.()
+              // Claude Code may be in a run of its own (background work finished): that one ends first.
+              this.runBeforeCompact = this.runActive
+              if (!this.runBeforeCompact) this.armCompactTimer()
             } else {
               this.writeGiven(userInputLine(userText), givenIds)
             }
@@ -486,12 +535,18 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       }))
       return true
     }
-    if (this.closed || this.finished || this.terminatedExternally || this.inputClosed || this.awaitingCompactResult || this.pendingResult || this.parkedFlag) return false
+    if (this.awaitingCompactResult) {
+      // Nothing can go in between /compact and its message: this one follows right after.
+      this.requestDelivery(id)
+      return false
+    }
+    const waiting = this.waitingOnWork
+    if (this.closed || this.finished || this.terminatedExternally || this.inputClosed || (this.pendingResult && !waiting) || this.parkedFlag) return false
     const seen = session.steeredMessages ??= new Set()
     if (seen.has(id)) return true
     let accepted = false
     this.serial(() => {
-      if (this.closed || this.finished || this.inputClosed || this.awaitingCompactResult || this.pendingResult ||
+      if (this.closed || this.finished || this.inputClosed || this.awaitingCompactResult || (this.pendingResult && !waiting) ||
           !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return
       try {
         // Failed after all: no longer steered, so the next request sends it as a message.
@@ -503,18 +558,104 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         return
       }
       accepted = true
+      if (waiting) this.runAgain()
       seen.add(id)
-      this.awaitingDelivery.add(id)
       if (seen.size > MAX_STEER_IDS) seen.delete(seen.values().next().value!)
-      if (this.awaitingDelivery.size > MAX_STEER_IDS) this.awaitingDelivery.delete(this.awaitingDelivery.values().next().value!)
-      const now = Date.now()
-      if (this.steerDeadline <= now) this.steerDeadline = now + bridge.steerWaitMs
-      this.handOver()
+      this.awaitDelivery(id)
     })
     return accepted
   }
 
-  cancelSteerBoundary(id: string): void {
+  requestDelivery(id: string): void {
+    this.serial(() => {
+      // Parked, or about to end: OpenCode hands the message over with its next request anyway.
+      if (this.closed || this.finished || this.terminatedExternally || this.inputClosed || this.parkedFlag || (this.pendingResult && !this.waitingOnWork)) return
+      // Delivered already (its event came late): another boundary would bring nothing.
+      if (this.queuedUsers.has(id) || this.ctx.session.steeredMessages?.has(id) || this.latestOptions.prompt.some((message) => taggedUserId(message) === id)) return
+      this.awaitDelivery(id)
+    })
+  }
+
+  /** Ends the step at its next good moment, so that OpenCode delivers this message. */
+  awaitDelivery(id: string) {
+    this.awaitingDelivery.add(id)
+    if (this.awaitingDelivery.size > MAX_STEER_IDS) this.awaitingDelivery.delete(this.awaitingDelivery.values().next().value!)
+    const now = Date.now()
+    if (this.steerDeadline <= now) this.steerDeadline = now + this.ctx.bridge.steerWaitMs
+    this.handOver()
+  }
+
+  forgetDeliveries() {
+    this.awaitingDelivery.clear()
+    this.steerDeadline = 0
+  }
+
+  /** A subagent's chat whose answer is done: it can't park, so it waits for its background work. */
+  get waitingOnWork(): boolean {
+    return Boolean(this.ctx.subagent && this.pendingResult && !this.inputClosed && !this.translator.backgroundIdle)
+  }
+
+  /** A message was written after a result: a new run answers it, and that result no longer ends the turn. */
+  runAgain() {
+    this.pendingResult = null
+    clearTimeout(this.closeTimer)
+    this.closeTimer = undefined
+  }
+
+  /**
+   * Writes the messages OpenCode delivered into this turn to the running Claude Code, which takes
+   * them mid-run as it does a steered one. Files are saved and passed by path, as in any prompt.
+   * True when something was written.
+   */
+  sendQueued(): boolean {
+    const { ephemeral, attachmentDir, session } = this.ctx
+    if (!this.steerMessages.length || ephemeral || this.closed || this.finished || this.terminatedExternally || this.inputClosed ||
+        this.awaitingCompactResult || !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return false
+    const batch = this.steerMessages.filter((message) => !isCliSlashCommand(plainMessageText(message)))
+    if (!batch.length) return false
+    const saver = createAttachmentSaver(attachmentDir, () => {})
+    const text = batch
+      .map((message) => (Array.isArray(message.content) ? extractCurrentUserPromptText(message.content, saver) : plainMessageText(message)))
+      .filter(Boolean)
+      .join(PARA)
+    const ids = batch.map((message) => taggedUserId(message)).filter((id): id is string => Boolean(id))
+    const seen = session.steeredMessages ??= new Set()
+    if (text) {
+      try {
+        // Failed after all: the next turn has them.
+        this.writeGiven(userInputLine(text), ids, () => {
+          for (const id of ids) seen.delete(id)
+          this.keepUnsent(batch)
+        })
+      } catch {
+        return false
+      }
+      for (const id of ids) {
+        seen.add(id)
+        if (seen.size > MAX_STEER_IDS) seen.delete(seen.values().next().value!)
+      }
+      this.relayWake = false
+      this.runAgain()
+      this.armSilence()
+    }
+    const held = this.steerMessages.filter((message) => !batch.includes(message))
+    this.steerMessages.length = 0
+    this.steerMessages.push(...held)
+    return Boolean(text)
+  }
+
+  /** The turn ends with messages Claude Code never got: the chat's next turn has them (see unsentMessages). */
+  keepUnsent(messages: readonly any[]) {
+    const { ephemeral, session } = this.ctx
+    if (ephemeral) return
+    for (const message of messages) {
+      const id = taggedUserId(message)
+      if (id && !isCliSlashCommand(plainMessageText(message))) (session.unsentMessages ??= new Map()).set(id, message)
+    }
+  }
+
+  cancelSteerBoundary(id: string, unwrittenOnly = false): void {
+    if (unwrittenOnly && this.ctx.session.steeredMessages?.has(id)) return
     this.serial(() => {
       this.awaitingDelivery.delete(id)
       if (!this.awaitingDelivery.size) this.steerDeadline = 0
@@ -598,7 +739,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     stepOptions: LanguageModelV3CallOptions,
     allowed: boolean,
   ): ReadableStream<LanguageModelV3StreamPart> {
-    const { bridge, profileMeta, sessionID, session, ephemeral, initialOptions } = this.ctx
+    const { bridge, profileMeta, localStatusMeta, sessionID, session, ephemeral, initialOptions } = this.ctx
     let owner: ReadableStreamDefaultController<LanguageModelV3StreamPart>
     const delivered = new Set(this.dispatched)
     const recovered = new Map(this.capturedResults)
@@ -624,6 +765,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       }
       if (!this.toolsAllowedFlag) this.failPendingRelays("OpenCode's step limit for this turn is reached: finish the answer without OpenCode tools.")
       if ([...this.relayPending.values()].some((p) => !p.emitted && !p.resolved)) this.scheduleFlush()
+      this.sendQueued()
       this.handOver()
       this.reparkAfterRelay()
     }
@@ -648,9 +790,16 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         for (const { id, message } of tagged.slice(priorIndex + 1)) {
           if (isCheckpointMessage(message) || session.steeredMessages?.has(id) || this.queuedUsers.has(id)) continue
           this.queuedUsers.add(id)
+          // OpenCode's own notes to an idle or silent chat: Claude is at work, they tell it nothing.
+          if (isEmptyStepNudge(message)) {
+            // It took the place of the message the step was handed over for: that one still needs a boundary.
+            if (this.awaitingDelivery.size) this.steerDeadline = Date.now() + bridge.steerWaitMs
+            continue
+          }
+          if (isWakeText(plainMessageText(message))) continue
           this.steerMessages.push(message)
         }
-        this.latestOptions = stepOptions
+        this.takeOptions(stepOptions)
         this.steerMessages.push(...steers.filter((message) => !taggedUserId(message)))
         // Claude finished normally while the tools ran, and the user sent messages
         // meanwhile: its remaining output, then one follow-up turn with the late
@@ -681,13 +830,10 @@ export class ClaudeSessionHost implements RelayTurnHandle {
         }
         if (this.closed) {
           // The turn ended while OpenCode was running the tools.
+          this.keepUnsent(this.steerMessages)
+          this.steerMessages.length = 0
           if (!sawEnd) {
-            next.enqueue({
-              type: "finish",
-              finishReason: pluginStop(this.stepShown, "interrupted"),
-              usage: emptyUsage(),
-              providerMetadata: profileMeta,
-            })
+            for (const part of stepEnd(this.stepShown, "interrupted", { usage: emptyUsage(), providerMetadata: profileMeta }, localStatusMeta)) next.enqueue(part)
           }
           this.ctrl = undefined
           this.stepShown = false
@@ -852,8 +998,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       options.abortSignal.addEventListener("abort", host.onAbort, { once: true })
     }
     if (host.awaitingCompactResult) {
-      host.compactTimer = setTimeout(() => host.serial(() => host.sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), bridge.compactWaitMs)
-      host.compactTimer.unref?.()
+      host.armCompactTimer()
     }
 
     host.child.stderr?.on("data", (chunk: Buffer | string) => host.onStderr(chunk))
@@ -920,6 +1065,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
 
   cleanupProc() {
     const { bridge, activeProfile, sessionID, session, ephemeral } = this.ctx
+    this.keepUnsent(this.steerMessages)
     this.stopped.abort()
     for (const side of this.sideQuestions.values()) side.reject(new Error("Claude Code ended before it answered the side question."))
     this.sideQuestions.clear()
@@ -1020,7 +1166,12 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     const total = this.translator.totalOutputTokens
     const delta = total - this.reportedOutput
     this.reportedOutput = total
-    return buildTurnUsage(this.translator.lastCallUsage, delta, this.stepsEnded > 0 ? undefined : resultUsage, this.stepsEnded > 0)
+    const usage = buildTurnUsage(this.translator.lastCallUsage, delta, this.stepsEnded > 0 ? undefined : resultUsage, this.stepsEnded > 0, this.sizeCap)
+    if (this.translator.lastCallUsage && usage.inputTokens.total) {
+      this.reportedSize = usage.inputTokens.total + (usage.outputTokens.total ?? 0)
+      this.compactedSinceReport = false
+    }
+    return usage
   }
 
   onAbort = () => {
@@ -1063,9 +1214,11 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     // A result of a run that started after input closed: the exit grace starts again.
     if (this.inputClosed) return this.startGrace()
     if (this.parkedFlag) return
-    if (!this.translator.backgroundIdle && !this.canPark()) {
+    if (!this.translator.backgroundIdle && !this.parkable) {
       if (this.closeTimer) clearTimeout(this.closeTimer)
       this.closeTimer = undefined
+      // A message may have waited for this answer to show.
+      this.handOver()
       return
     }
     if (this.closeTimer) return
@@ -1076,6 +1229,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       if (this.sideQuestions.size > 0) return
       if (this.translator.backgroundIdle) this.closeInput()
       else if (this.canPark()) this.park()
+      else if (this.parkable) this.parkForFollowUp()
     }), bridge.idleCloseMs)
   }
 
@@ -1085,11 +1239,15 @@ export class ClaudeSessionHost implements RelayTurnHandle {
    * in a run of its own, once it finishes (that run wakes the chat).
    */
   canPark() {
+    return this.parkable && this.steerMessages.length === 0
+  }
+
+  /** As canPark, with a slash command perhaps still waiting for the run to end (see parkForFollowUp). */
+  get parkable(): boolean {
     const { ephemeral, subagent } = this.ctx
     // A subagent's parent takes the turn's end as the subagent's: it waits for the work instead.
     return !ephemeral && !subagent && Boolean(this.ctrl) && Boolean(this.pendingResult) && !this.translator.backgroundIdle &&
-      this.steerMessages.length === 0 && this.relayPending.size === 0 &&
-      this.dispatched.size === 0 && !this.awaitingCompactResult
+      this.relayPending.size === 0 && this.dispatched.size === 0 && !this.awaitingCompactResult
   }
 
   /**
@@ -1097,29 +1255,61 @@ export class ClaudeSessionHost implements RelayTurnHandle {
    * background work lives on. Claude Code wakes itself when that work finishes.
    */
   park() {
-    const { bridge, profileMeta, activeProfile, sessionID, session, ephemeral, handoffCheckpoint } = this.ctx
-    const msg = this.pendingResult
     const current = this.ctrl
-    if (!msg || !current || !this.canPark()) return
+    if (!current || !this.canPark()) return
+    const msg = this.pendingResult
+    this.settleReply()
+    this.endStep(this.stepShown, typeof msg.subtype === "string" ? msg.subtype : "parked", msg.usage)
+    this.enterParked(current)
+  }
+
+  /**
+   * As park, with a slash command that waited for the run to end: it runs now, as a request of its
+   * own on the parked process, in the same reply. The background work doesn't hold it up.
+   */
+  parkForFollowUp() {
+    const target = this.ctrl
+    if (!target || !this.parkable || !this.steerMessages.length) return
+    const prompt = buildFollowUpPrompt(this.latestOptions.prompt, this.steerMessages)
+    this.steerMessages.length = 0
+    this.settleReply()
+    const carriedOutput = Math.max(0, this.translator.totalOutputTokens - this.reportedOutput)
+    this.reportedOutput = this.translator.totalOutputTokens
+    this.enterParked()
+    this.pipeFollowUp(target, prompt, carriedOutput, false)
+  }
+
+  /** Claude has the other model's checkpoint this turn was started with: later ones build on it. */
+  markHandedOff() {
+    const { bridge, activeProfile, sessionID, handoffCheckpoint } = this.ctx
+    if (handoffCheckpoint === undefined || this.handedOff) return
+    this.handedOff = true
+    bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
+  }
+
+  /** The reply is complete: closes it, with the result's own text when nothing was streamed. */
+  settleReply() {
+    const { profileMeta, session, ephemeral } = this.ctx
+    const msg = this.pendingResult
     this.translator.closeOpenBlocks()
-    if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
-    if (!this.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
+    this.markHandedOff()
+    if (!this.translator.emittedAnyText && typeof msg?.result === "string" && msg.result.length > 0) {
       const id = `text-result-${++this.blockCounter}`
       this.safeEnqueue({ type: "text-start", id, providerMetadata: profileMeta })
       this.safeEnqueue({ type: "text-delta", id, delta: msg.result, providerMetadata: profileMeta })
       this.safeEnqueue({ type: "text-end", id, providerMetadata: profileMeta })
     }
     if (!ephemeral) session.lastError = null
-    this.safeEnqueue({
-      type: "finish",
-      finishReason: pluginStop(this.stepShown, typeof msg.subtype === "string" ? msg.subtype : "parked"),
-      usage: this.stepUsage(msg.usage),
-      providerMetadata: profileMeta,
-    })
-    this.enterParked(current)
   }
 
-  enterParked(current: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
+  /** Ends the current step (see stepEnd for one that showed nothing). */
+  endStep(shown: boolean, raw: string, resultUsage?: unknown) {
+    const { profileMeta, localStatusMeta } = this.ctx
+    for (const part of stepEnd(shown, raw, { usage: this.stepUsage(resultUsage), providerMetadata: profileMeta }, localStatusMeta)) this.safeEnqueue(part)
+  }
+
+  /** `current`: the step's stream, closed here (not when a follow-up goes on in it). */
+  enterParked(current?: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
     this.pendingResult = null
     this.parkedFlag = true
     this.runSinceParked = false
@@ -1138,7 +1328,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.stepShown = false
     this.stepAfterSteer = false
     try {
-      current.close()
+      current?.close()
     } catch {}
     this.armParkedTimer()
     this.watchParked()
@@ -1193,14 +1383,12 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   }
 
   finishFromResult(rawFallback: string, allowFollowUp = true) {
-    const { bridge, profileMeta, activeProfile, sessionID, session, ephemeral, handoffCheckpoint } = this.ctx
+    const { profileMeta, session, ephemeral } = this.ctx
     if (this.finished || this.closed) return
     this.finished = true
     const msg = this.pendingResult ?? {}
     this.translator.finalize("completed")
-    if (handoffCheckpoint !== undefined) {
-      bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
-    }
+    this.markHandedOff()
 
     if (!this.translator.emittedAnyText && typeof msg.result === "string" && msg.result.length > 0) {
       const id = `text-result-${++this.blockCounter}`
@@ -1212,14 +1400,9 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     if (!ephemeral) session.lastError = null
     this.cleanEnd = allowFollowUp
     if (allowFollowUp && this.chainFollowUp()) return
-    this.safeEnqueue({
-      type: "finish",
-      // A step attached after a hand-over can hold only the turn's end: Claude already finished.
-      // (An answer that is empty on its own still gets OpenCode's nudge.)
-      finishReason: pluginStop(this.stepShown || !this.stepAfterSteer, typeof msg.subtype === "string" ? msg.subtype : rawFallback),
-      usage: this.stepUsage(msg.usage),
-      providerMetadata: profileMeta,
-    })
+    // A step attached after a hand-over can hold only the turn's end: Claude already finished.
+    // (An answer that is empty on its own still gets OpenCode's nudge.)
+    this.endStep(this.stepShown || !this.stepAfterSteer, typeof msg.subtype === "string" ? msg.subtype : rawFallback, msg.usage)
     this.safeClose()
   }
 
@@ -1253,11 +1436,13 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     target: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
     prompt: LanguageModelV3Prompt,
     carriedOutput: number,
+    /** This turn ended: cancelling the step cancels the follow-up. A parked one stops by its abort signal. */
+    ended = true,
   ) {
     const run = () => this.ctx.runFollowUp({ ...this.latestOptions, prompt })
     let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
     let cancelled = false
-    this.cancelFollowUp = () => {
+    if (ended) this.cancelFollowUp = () => {
       cancelled = true
       void reader?.cancel()
     }
@@ -1281,6 +1466,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
           target.enqueue(value)
         }
       } catch (err) {
+        void reader?.cancel().catch(() => {})
         try {
           target.enqueue({ type: "error", error: err instanceof Error ? err : new Error(String(err)) })
         } catch {}
@@ -1299,6 +1485,12 @@ export class ClaudeSessionHost implements RelayTurnHandle {
     this.safeEnqueue({ type: "error", error: new Error(text) })
     this.safeClose()
     bridge.killProc(this.child)
+  }
+
+  armCompactTimer() {
+    clearTimeout(this.compactTimer)
+    this.compactTimer = setTimeout(() => this.serial(() => this.sendAfterCompaction(COMPACTION_TIMEOUT_NOTICE)), this.ctx.bridge.compactWaitMs)
+    this.compactTimer.unref?.()
   }
 
   sendAfterCompaction(notice?: string) {
@@ -1349,19 +1541,15 @@ export class ClaudeSessionHost implements RelayTurnHandle {
   }
 
   handOver() {
-    const { profileMeta } = this.ctx
-    // Claude already has the message: waiting for a safe boundary only delays where it
-    // shows, so there's no deadline here. A native tool that never settles keeps the
-    // step streaming as usual; the turn's end delivers the message instead.
-    if (this.closed || !this.ctrl || this.recovering || this.pendingResult || !this.steerDeadline) return
+    // No deadline: a native tool that never settles keeps the step streaming as usual; the turn's
+    // end delivers the message instead. (A message without files is with Claude already, so waiting
+    // only delays where it shows.)
+    if (this.closed || !this.ctrl || this.recovering || (this.pendingResult && !this.waitingOnWork) || !this.steerDeadline) return
+    // A step that showed nothing yet isn't ended: it would leave an empty reply (see stepEnd).
+    if (!this.stepShown || this.awaitingCompactResult) return
     if (this.relayPending.size || this.translator.hasOpenToolCalls) return
     this.translator.closeOpenBlocks()
-    this.safeEnqueue({
-      type: "finish",
-      finishReason: pluginStop(this.stepShown, "steer"),
-      usage: this.stepUsage(undefined),
-      providerMetadata: profileMeta,
-    })
+    this.endStep(true, "steer")
     this.detachStep(true)
   }
 
@@ -1392,6 +1580,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       this.translator.settleOpenToolCalls("Still running when Claude called an OpenCode tool; its result went to Claude directly.")
     }
     this.translator.closeOpenBlocks()
+    // It answered: a compaction before the turn ends must not hand the chat over again.
+    this.markHandedOff()
     this.safeEnqueue({
       type: "finish",
       finishReason: { unified: "tool-calls", raw: "tool_calls" },
@@ -1427,36 +1617,16 @@ export class ClaudeSessionHost implements RelayTurnHandle {
 
   /**
    * A turn woken only for background work's OpenCode tools whose calls are all answered:
-   * the chat goes idle again. User messages that came with the results start a run
-   * instead (the turn then ends with its result). True when the turn was parked.
+   * the chat goes idle again. Not when user messages came with the results (see sendQueued): they
+   * start a run, and the turn ends with its result. True when the turn was parked.
    */
   reparkAfterRelay(): boolean {
-    const { profileMeta, attachmentDir } = this.ctx
     if (!this.relayWake || !this.ctrl || this.closed || this.pendingResult) return false
     if ([...this.relayPending.values()].some((p) => !p.resolved) || this.dispatched.size > 0) return false
     this.relayWake = false
-    if (this.steerMessages.length > 0) {
-      // Files are saved and passed by path, as in any prompt.
-      const saver = createAttachmentSaver(attachmentDir, () => {})
-      const text = this.steerMessages
-        .map((message) => (Array.isArray(message.content) ? extractCurrentUserPromptText(message.content, saver) : plainMessageText(message)))
-        .filter(Boolean)
-        .join(PARA)
-      const ids = this.steerMessages.map((message) => taggedUserId(message))
-      this.steerMessages.length = 0
-      try {
-        if (!text || !this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) throw new Error("Claude stdin closed")
-        // Only once written: messages that couldn't be sent are caught up by the next turn.
-        this.writeGiven(userInputLine(text), ids.filter((id): id is string => Boolean(id)))
-        this.armSilence()
-        return false
-      } catch {
-        // Fall through: nothing could be sent, so the turn just ends.
-      }
-    }
     const current = this.ctrl
     this.translator.closeOpenBlocks()
-    this.safeEnqueue({ type: "finish", finishReason: pluginStop(this.stepShown, "background_relay"), usage: this.stepUsage(undefined), providerMetadata: profileMeta })
+    this.endStep(this.stepShown, "background_relay")
     this.enterParked(current)
     return true
   }
@@ -1488,21 +1658,22 @@ export class ClaudeSessionHost implements RelayTurnHandle {
    * the process being killed. False when this doesn't apply.
    */
   tryInterrupt(): boolean {
-    const { bridge, profileMeta, activeProfile, sessionID, ephemeral, handoffCheckpoint } = this.ctx
+    const { ephemeral } = this.ctx
     const current = this.ctrl
     if (this.relayWake && current && !this.closed && !this.finished && !this.parkedFlag && !this.pendingResult) {
       // A turn woken only for background work's OpenCode tools: no run to interrupt.
       this.failPendingRelays("The user stopped this OpenCode tool call. Continue without its result.")
       this.dispatched.clear()
+      this.keepUnsent(this.steerMessages)
       this.steerMessages.length = 0
       this.relayWake = false
       this.translator.closeOpenBlocks()
-      this.safeEnqueue({ type: "finish", finishReason: pluginStop(this.stepShown, "interrupted"), usage: this.stepUsage(undefined), providerMetadata: profileMeta })
+      this.endStep(this.stepShown, "interrupted")
       this.enterParked(current)
       return true
     }
     // A stopped subagent is stopped with its background work (its parent cancelled it).
-    if (ephemeral || this.ctx.subagent || !current || this.closed || this.finished || this.inputClosed || this.parkedFlag || this.awaitingCompactResult || this.steerMessages.length > 0) return false
+    if (ephemeral || this.ctx.subagent || !current || this.closed || this.finished || this.inputClosed || this.parkedFlag || this.awaitingCompactResult) return false
     if (this.translator.backgroundIdle || this.relayPending.size > 0 || this.dispatched.size > 0) return false
     if (!this.child.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return false
     try {
@@ -1520,13 +1691,10 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       return false
     }
     this.translator.settleOpenToolCalls("Interrupted.")
-    if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(activeProfile, sessionID, handoffCheckpoint)
-    this.safeEnqueue({
-      type: "finish",
-      finishReason: pluginStop(this.stepShown, "interrupted"),
-      usage: this.stepUsage(undefined),
-      providerMetadata: profileMeta,
-    })
+    this.markHandedOff()
+    this.keepUnsent(this.steerMessages)
+    this.steerMessages.length = 0
+    this.endStep(this.stepShown, "interrupted")
     this.enterParked(current)
     return true
   }
@@ -1649,8 +1817,42 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       return
     }
 
-    if (msg?.type === "system" && msg.subtype === "compact_boundary" && msg.compact_metadata?.trigger === "manual") {
-      this.sawCompactBoundary = true
+    const mainOutput = (msg?.type === "assistant" || msg?.type === "stream_event") && !msg?.parent_tool_use_id
+    if (msg?.type === "result") this.runActive = false
+    else if (mainOutput || (msg?.type === "system" && msg.subtype === "init")) this.runActive = true
+    if (this.awaitingCompactResult && !this.sawCompactBoundary) {
+      if (msg?.type === "system" && msg.subtype === "status" && msg.status === "compacting") {
+        // /compact is running now: the next result is its own.
+        this.runBeforeCompact = false
+        if (!this.promptSent) this.armCompactTimer()
+      } else if (msg?.type === "assistant" && mainOutput && msg.message?.model !== "<synthetic>") {
+        // A run that got in just ahead of it: /compact itself has no answer from the model.
+        this.runBeforeCompact = true
+        clearTimeout(this.compactTimer)
+      }
+    }
+    if (this.summaryDue && msg?.type === "user" && msg.isSynthetic && !msg.parent_tool_use_id) {
+      this.summaryDue = false
+      if (!this.ctx.ephemeral) this.ctx.bridge.keepClaudeSummary(this.ctx.activeProfile, this.ctx.sessionID, this.ctx.session, msg.message?.content)
+    }
+    if (msg?.type === "system" && msg.subtype === "compact_boundary" && !msg.parent_tool_use_id) {
+      if (msg.compact_metadata?.trigger === "manual") this.sawCompactBoundary = true
+      // OpenCode compacted first when the size is capped, or `/compact` was asked for its checkpoint.
+      const follows = this.awaitingCompactResult || this.sizeCap !== undefined
+      this.sizeCap = undefined
+      this.compactedSinceReport = true
+      this.summaryDue = true
+      if (!this.ctx.ephemeral && !follows) this.ctx.bridge.followCompaction(this.ctx.sessionID, this.ctx.session)
+      // For the checkpoint the chat is at now, too: the next turn needn't ask for it.
+      if (!this.ctx.ephemeral) this.ctx.bridge.noteCompacted(this.ctx.activeProfile, this.ctx.sessionID, this.ctx.session, this.latestOptions.prompt)
+    }
+    if (this.awaitingCompactResult && msg?.type === "result" && this.runBeforeCompact && !this.sawCompactBoundary) {
+      // That run's own result (perhaps one the user stopped): /compact comes next.
+      this.runBeforeCompact = false
+      this.interruptPending = false
+      if (!this.promptSent) this.armCompactTimer()
+      this.armSilence()
+      return
     }
     if (this.awaitingCompactResult && msg?.type === "result") {
       // Even after the timeout queued the user input, this is the slash command's
@@ -1658,6 +1860,8 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       clearTimeout(this.compactTimer)
       this.awaitingCompactResult = false
       this.sendAfterCompaction(msg.is_error || !this.sawCompactBoundary ? COMPACTION_FAILED_NOTICE : undefined)
+      // Delivered while it compacted.
+      this.sendQueued()
       return
     }
 
@@ -1820,12 +2024,7 @@ export class ClaudeSessionHost implements RelayTurnHandle {
       if (!ephemeral) session.lastError = errMsg
       this.safeEnqueue({ type: "error", error: new Error(errMsg) })
     } else {
-      this.safeEnqueue({
-        type: "finish",
-        finishReason: pluginStop(this.stepShown, "eof"),
-        usage: this.stepUsage(undefined),
-        providerMetadata: profileMeta,
-      })
+      this.endStep(this.stepShown, "eof")
     }
     this.safeClose()
   }

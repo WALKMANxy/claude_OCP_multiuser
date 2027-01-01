@@ -4,6 +4,7 @@ import type {
   LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3Usage,
+  SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
 import type { ChildProcess } from "node:child_process"
 import { lstatSync, writeFileSync } from "node:fs"
@@ -61,11 +62,18 @@ export interface ManagedSession {
    */
   keptProcess?: object
   attemptedCheckpoint?: string
+  /**
+   * Claude Code compacted by itself and OpenCode is asked to compact too: its next checkpoint needs no
+   * `/compact`. "admitted" once OpenCode took the request: a new turn without a checkpoint then ends it.
+   */
+  followingCompaction?: "asked" | "admitted"
   compactWrite?: Promise<void>
   /** Inbox IDs already sent to Claude, including the last turn if it completed before delivery. */
   steeredMessages?: Set<string>
   /** User messages (OpenCode IDs) given to Claude Code as a turn's input, newest last; bounded. */
   deliveredUsers?: Set<string>
+  /** Messages OpenCode delivered into a turn that ended before Claude Code got them, by ID: the next turn has them. */
+  unsentMessages?: Map<string, any>
   /**
    * Side questions (/btw) sent with "send now", by inbox ID: answered by the live process at
    * once; shown in the running reply, or else when OpenCode delivers the message.
@@ -85,7 +93,9 @@ export interface RelayTurnHandle {
   readonly capturedResults: Map<string, { text: string; isError: boolean }>
   isContinuation(options: LanguageModelV3CallOptions): boolean
   steer(id: string, text: string): boolean
-  cancelSteerBoundary(id: string): void
+  /** Ends the step soon for a message only OpenCode can hand over (it has files): Claude gets it in the next one. */
+  requestDelivery(id: string): void
+  cancelSteerBoundary(id: string, unwrittenOnly?: boolean): void
   /** Asks the live process a side question (Claude Code's side_question): its run and work go on untouched. */
   sideQuestion(question: string): Promise<string>
   /** A relayed tool call from Claude Code (through the MCP relay). */
@@ -132,10 +142,10 @@ export interface RelayTurnHandle {
 
   /**
    * The next step: hands OpenCode's results to the waiting MCP calls and streams on.
-   * `steers` (messages the user sent while the tools ran) are kept for a real follow-up turn on
-   * the same Claude session once this one ends, streamed into the same reply (Claude treats
-   * instructions inside tool results as untrusted, so they can't ride along there); `options`
-   * are this request's, which the follow-up reuses with its combined prompt.
+   * `steers` (messages the user sent while the tools ran) are written to the running Claude at once
+   * (never inside tool results, whose instructions it treats as untrusted). What it can't take now
+   * (a slash command, or the turn just ended) runs as a follow-up turn streamed into the same reply;
+   * `options` are this request's, which that follow-up reuses with its combined prompt.
    * `toolsAllowed` is false when OpenCode's step limit is reached (toolChoice none): further
    * relayed calls then fail at once.
    */
@@ -197,20 +207,63 @@ export const argsKeyOf = (args: unknown): string => {
   }
 }
 
-/** Whether OpenCode 2.6 counts this part as visible output of its step (reasoning doesn't). */
+/** Whether OpenCode counts this part as visible output of its step (reasoning doesn't). */
 export function isVisiblePart(part: LanguageModelV3StreamPart): boolean {
   return (part.type === "text-delta" && part.delta.trim().length > 0) ||
     part.type === "tool-input-start" || part.type === "tool-call"
 }
 
+/** Text that shows as nothing, though OpenCode counts it as visible output (see {@link stepEnd}). */
+export const QUIET_TEXT = "\u200B"
+
 /**
- * The finish of a step the plugin ends itself (a hand-over, a park, an interrupt). OpenCode 2.6
- * answers a "stop" step that showed nothing with "Your previous response had no visible output"
- * and asks the model again (a duplicate reply). A "tool-calls" step without calls just ends the
- * turn, so an empty step ends with that instead ("unknown" finish reasons fail the run).
+ * The end of a step the plugin closes itself (a hand-over, a park, an interrupt). OpenCode answers a
+ * step that showed nothing with "Your previous response had no visible output" and asks the model
+ * again (a duplicate reply); 2.7 does so for "tool-calls" without calls too, and fails the run at the
+ * third in a row. So a step with nothing to show gets an invisible text first, marked as the
+ * plugin's own (`localMeta`): never part of the conversation.
  */
-export function pluginStop(shown: boolean, raw: string): { unified: "stop" | "tool-calls"; raw: string } {
-  return { unified: shown ? "stop" : "tool-calls", raw }
+export function stepEnd(
+  shown: boolean,
+  raw: string,
+  rest: { usage: LanguageModelV3Usage; providerMetadata: SharedV3ProviderMetadata },
+  localMeta: SharedV3ProviderMetadata,
+): LanguageModelV3StreamPart[] {
+  const finish: LanguageModelV3StreamPart = { type: "finish", finishReason: { unified: "stop", raw }, ...rest }
+  if (shown) return [finish]
+  const id = `text-quiet-${randomUUID()}`
+  return [
+    { type: "text-start", id, providerMetadata: localMeta },
+    { type: "text-delta", id, delta: QUIET_TEXT, providerMetadata: localMeta },
+    { type: "text-end", id, providerMetadata: localMeta },
+    finish,
+  ]
+}
+
+/** OpenCode's own message after a step that showed nothing (see {@link stepEnd}). */
+const EMPTY_STEP_NUDGE = "Your previous response had no visible output."
+
+export function isEmptyStepNudge(message: unknown): boolean {
+  return plainMessageText(message as any).startsWith(EMPTY_STEP_NUDGE)
+}
+
+/** The wake-up text of 0.4.5, still in older chats' history. */
+const LEGACY_WAKE_TEXTS: ReadonlySet<string> = new Set([
+  "A background command Claude Code started has finished. Its follow-up is below.",
+])
+
+/** The synthetic message that wakes an idle chat (never Claude's input as such). */
+export function isWakeText(text: string): boolean {
+  return text === BACKGROUND_WAKE_TEXT || text === WAITING_WAKE_TEXT || text === RELAY_WAKE_TEXT || LEGACY_WAKE_TEXTS.has(text)
+}
+
+/**
+ * True when the request looks like a Claude Code slash command or skill (`/name args`).
+ * Paths such as `/usr/bin/foo` don't match because the name must be followed by
+ * whitespace or the end of the text.
+ */
+export function isCliSlashCommand(text: string): boolean {
+  return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
 }
 
 export const relayError = (text: string): McpCallToolResult => ({ content: [{ type: "text", text }], isError: true })
@@ -311,6 +364,10 @@ export const KEPT_PROCESS_NOTICE =
  * Turn usage for OpenCode. Input is the last main-thread API call's input (the real context
  * size); `result.usage` from Claude Code sums every call of the turn, which inflates the
  * context several-fold on tool-heavy turns and makes OpenCode compact far too early.
+ *
+ * OpenCode takes input + output as the context size. The output reported is the whole step's, and
+ * all but the last call's is in that call's input already: it is taken off the cached input, so
+ * the sum stays the real size. `maxContext` bounds that sum (see SessionHost.sizeCap).
  */
 export function buildTurnUsage(
   lastCall: MainCallUsage | null,
@@ -318,16 +375,26 @@ export function buildTurnUsage(
   resultUsage: any,
   /** The output count is exact (a later step of a relayed turn): no fallback for 0. */
   exactOutput = false,
+  maxContext = Infinity,
 ): LanguageModelV3Usage {
   if (lastCall) {
-    const total = lastCall.inputTokens + lastCall.cacheReadTokens + lastCall.cacheWriteTokens
+    const full = lastCall.inputTokens + lastCall.cacheReadTokens + lastCall.cacheWriteTokens
     const output = exactOutput ? totalOutputTokens : totalOutputTokens || lastCall.outputTokens
+    const total = full && Math.min(full, Math.max(1, Math.min(full + lastCall.outputTokens, maxContext) - output))
+    let over = full - total
+    const less = (tokens: number) => {
+      const taken = Math.min(tokens, over)
+      over -= taken
+      return tokens - taken
+    }
+    const cacheRead = less(lastCall.cacheReadTokens)
+    const cacheWrite = less(lastCall.cacheWriteTokens)
     return {
       inputTokens: {
         total: total || undefined,
-        noCache: lastCall.inputTokens,
-        cacheRead: lastCall.cacheReadTokens,
-        cacheWrite: lastCall.cacheWriteTokens,
+        noCache: less(lastCall.inputTokens),
+        cacheRead,
+        cacheWrite,
       },
       outputTokens: { total: output, text: output, reasoning: undefined },
     }
@@ -450,6 +517,23 @@ export function isLocalNoticePart(part: any, profileId?: string): boolean {
   return text === PLUGIN_RELOAD_NOTICE || text === COMPACTION_FAILED_NOTICE ||
     text === COMPACTION_TIMEOUT_NOTICE || LIMIT_NOTICE_RE.test(text) || SILENCE_NOTICE_RE.test(text) ||
     text === KEPT_PROCESS_NOTICE
+}
+
+const CLAUDE_SUMMARY_START =
+  "<summary>\n# Claude Code's own summary\nWritten when it last compacted this conversation. The digest and messages after it may be newer.\n\n"
+const CLAUDE_SUMMARY_END = "\n\n# Digest\n"
+
+/** A checkpoint's text with Claude Code's own summary in front of its digest. */
+export function withClaudeSummary(text: string, summary: string): string {
+  return text.replace(/<summary>\n?/, () => `${CLAUDE_SUMMARY_START}${summary}${CLAUDE_SUMMARY_END}`)
+}
+
+/** What tells a checkpoint from another one: its text, without the summary of Claude Code's that may be added to it. */
+export function checkpointIdentity(message: unknown): string {
+  const text = plainMessageText(message)
+  const start = text.indexOf(CLAUDE_SUMMARY_START)
+  const end = text.indexOf(CLAUDE_SUMMARY_END, start)
+  return start < 0 || end < 0 ? text.replace(/<summary>\n?/, "<summary>") : `${text.slice(0, start)}<summary>${text.slice(end + CLAUDE_SUMMARY_END.length)}`
 }
 
 export async function saveCompactedCheckpoint(path: string, checkpoint: string): Promise<void> {

@@ -16,7 +16,14 @@ test("a handoff that shortens a checkpoint cuts its summary, not the newest mess
   expect(cut).toContain("[User]: NEWEST REQUEST")
   const huge = buildHandoffHistory([checkpoint("summary", `[User]: ${"r".repeat(20_000)} NEWEST REQUEST`)], { maxChars: 8_000 }).join("\n")
   expect(huge.length).toBeLessThanOrEqual(8_000)
-  expect(huge).toContain("NEWEST REQUEST")
+  expect(huge).toEndWith("NEWEST REQUEST\n</recent-context>\n</conversation-checkpoint>")
+  expect(huge).toContain("summary\n</summary>")
+  // Both too long: the summary keeps its start, 40% of the room.
+  const both = buildHandoffHistory([checkpoint("S".repeat(20_000), `[User]: ${"r".repeat(20_000)} NEWEST REQUEST`)], { maxChars: 8_000 }).join("\n")
+  expect(both.length).toBeLessThanOrEqual(8_000)
+  expect(both).toContain("NEWEST REQUEST")
+  expect(both.match(/S{9,}/)![0].length).toBeGreaterThan(2_500)
+  expect(both.match(/r{9,}/)![0].length).toBeGreaterThan(3_500)
 })
 
 test("Claude's report on a wake-up doesn't hide another model's turn from it", () => {
