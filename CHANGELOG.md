@@ -17,6 +17,8 @@
 - When OpenCode compacted the chat in the middle of a turn, the answers of OpenCode tools that had just run (a subagent's result, your reply to a question) could be lost, and Claude was told they couldn't be recovered. OpenCode often prepares its summary ahead of time, so the plugin never saw them. They are now kept as soon as each tool ends.
 - A switch to this plugin's models right after a compaction could lose the whole summary when the recent messages OpenCode keeps were long. The summary now keeps part of the room.
 - When Claude took over a chat from another model and OpenCode compacted it during that first turn, your next message started a new Claude session from the digest, without what Claude had just done.
+- A chat could stay busy after Claude had answered, when it finished just before OpenCode asked for the next step and background work was still running.
+- A slash command sent while background work used an OpenCode tool in an idle chat was left unanswered.
 
 ## 0.5.6 (2026-12-31)
 
