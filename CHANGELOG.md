@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.7 (2027-01-01)
 
 ### Changed
 - Claude now compacts just before OpenCode would (at 328k for a 400k profile), whatever the profile's `autoCompactWindow`, and OpenCode then compacts its copy of the chat at once, without a model call. Long turns go on through it, and your next message rarely has to wait for a compaction.
